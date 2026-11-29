@@ -25,6 +25,7 @@ from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
+from app.services.project_service import ProjectService
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,13 @@ def get_membership_service(
 ) -> MembershipService:
     """Provide a MembershipService instance scoped to the current request session."""
     return MembershipService(db=db)
+
+
+def get_project_service(
+    db: Annotated[Session, Depends(get_db)],
+) -> ProjectService:
+    """Provide a ProjectService instance scoped to the current request session."""
+    return ProjectService(db=db)
 
 
 def verify_csrf(

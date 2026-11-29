@@ -1,6 +1,5 @@
 """Pydantic v2 schemas for Organization and Membership management."""
 
-import re
 import uuid
 from datetime import datetime
 from typing import Literal
@@ -8,17 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.models.membership import MembershipRole
-
-SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-
-
-def _validate_slug_value(value: str) -> str:
-    normalized = value.strip().lower()
-    if len(normalized) < 2 or len(normalized) > 120 or not SLUG_PATTERN.match(normalized):
-        raise ValueError(
-            "Slug must be 2-120 characters using lowercase letters, numbers, and single hyphens."
-        )
-    return normalized
+from app.schemas.common import validate_slug_value
 
 
 class OrganizationCreateRequest(BaseModel):
@@ -40,7 +29,7 @@ class OrganizationCreateRequest(BaseModel):
     def validate_slug(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return _validate_slug_value(value)
+        return validate_slug_value(value)
 
 
 class OrganizationUpdateRequest(BaseModel):
@@ -64,7 +53,7 @@ class OrganizationUpdateRequest(BaseModel):
     def validate_slug(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return _validate_slug_value(value)
+        return validate_slug_value(value)
 
     @model_validator(mode="after")
     def ensure_at_least_one_field(self) -> "OrganizationUpdateRequest":

@@ -1,7 +1,6 @@
 """Business workflows for Organization creation, retrieval, updates, and deletion."""
 
 import logging
-import re
 import secrets
 import uuid
 
@@ -12,6 +11,7 @@ from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.user import User
 from app.repositories.organization_repository import OrganizationRepository
+from app.schemas.common import slugify_label
 from app.schemas.organization import (
     OrganizationCreateRequest,
     OrganizationDeleteRequest,
@@ -35,13 +35,6 @@ class OrganizationDeleteConfirmationError(OrganizationError):
     """Raised when the confirmation slug does not match the organization slug."""
 
 
-def _slugify_name(name: str) -> str:
-    normalized = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    if len(normalized) < 2:
-        normalized = "org"
-    return normalized[:80]
-
-
 class OrganizationService:
     """Coordinates organization lifecycle operations with strict owner/admin rules."""
 
@@ -50,7 +43,7 @@ class OrganizationService:
         self._organizations = OrganizationRepository(db)
 
     def _generate_unique_slug(self, name: str) -> str:
-        base_slug = _slugify_name(name)
+        base_slug = slugify_label(name, fallback="org")
         if not self._organizations.slug_exists(base_slug):
             return base_slug
         for _ in range(5):
