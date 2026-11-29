@@ -1,0 +1,105 @@
+"""Application settings loaded from environment variables."""
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, computed_field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
+
+
+class Settings(BaseSettings):
+    """Environment-driven configuration for the OpsPilot backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_name: str = "OpsPilot API"
+    app_version: str = "0.1.0"
+    app_env: Literal["development", "test", "staging", "production"] = "development"
+    debug: bool = False
+    api_v1_prefix: str = "/api/v1"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:5173"])
+
+    # Database connection parameters (loaded from environment / .env)
+    postgres_user: str = "opspilot"
+    postgres_password: str = Field(default="", repr=False)
+    postgres_db: str = "opspilot"
+    postgres_test_db: str = "opspilot_test"
+    postgres_host: str = "127.0.0.1"
+    postgres_port: int = 5432
+
+    # Optional explicit DSN overrides (useful in CI or specialized environments)
+    database_url: str | None = Field(default=None, repr=False)
+    test_database_url: str | None = Field(default=None, repr=False)
+
+    # SQLAlchemy connection pool settings
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    db_pool_timeout: int = Field(default=30, ge=1, le=300)
+    db_echo: bool = False
+
+    # Redis settings (local rate limiting and future queue/pubsub)
+    redis_host: str = "127.0.0.1"
+    redis_port: int = 6379
+    redis_db: int = 0
+
+    # Authentication & security settings
+    auth_jwt_secret_key: str = Field(default="", repr=False)
+    auth_csrf_secret_key: str = Field(default="", repr=False)
+    auth_jwt_algorithm: str = "HS256"
+    auth_jwt_issuer: str = "opspilot"
+    auth_jwt_audience: str = "opspilot-api"
+    auth_access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
+    auth_refresh_token_expire_days: int = Field(default=7, ge=1, le=90)
+    auth_refresh_grace_seconds: int = Field(default=10, ge=0, le=60)
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_access_cookie_name: str = "opspilot_access_token"
+    auth_refresh_cookie_name: str = "opspilot_refresh_token"
+    auth_csrf_cookie_name: str = "opspilot_csrf"
+    auth_csrf_header_name: str = "X-CSRF-Token"
+
+    # Rate limiting for authentication endpoints
+    auth_rate_limit_enabled: bool = True
+    auth_login_rate_limit: int = Field(default=10, ge=1, le=1000)
+    auth_register_rate_limit: int = Field(default=5, ge=1, le=1000)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
+    def build_database_url(self, database_name: str) -> URL:
+        """Build a PostgreSQL psycopg connection URL safely without string interpolation."""
+        return URL.create(
+            drivername="postgresql+psycopg",
+            username=self.postgres_user,
+            password=self.postgres_password or None,
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=database_name,
+        )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def sqlalchemy_database_url(self) -> str | URL:
+        """Return the primary application SQLAlchemy connection target."""
+        if self.database_url:
+            return self.database_url
+        return self.build_database_url(self.postgres_db)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def sqlalchemy_test_database_url(self) -> str | URL:
+        """Return the isolated test database SQLAlchemy connection target."""
+        if self.test_database_url:
+            return self.test_database_url
+        return self.build_database_url(self.postgres_test_db)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
