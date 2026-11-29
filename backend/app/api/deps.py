@@ -1,6 +1,8 @@
-"""FastAPI dependencies for authentication, CSRF protection, and rate limiting."""
+"""FastAPI dependencies for authentication, CSRF protection, rate limiting, and org RBAC."""
 
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
@@ -14,9 +16,25 @@ from app.core.security import (
     verify_csrf_tokens,
 )
 from app.db.session import get_db
+from app.models.membership import Membership, MembershipRole
+from app.models.organization import Organization
 from app.models.user import User
+from app.repositories.membership_repository import MembershipRepository
+from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.membership_service import MembershipService
+from app.services.organization_service import OrganizationService
+
+
+@dataclass(frozen=True)
+class OrgAccessContext:
+    """Verified organization and caller membership injected by RBAC dependencies."""
+
+    organization: Organization
+    membership: Membership
+    role: MembershipRole
+    user: User
 
 
 def get_auth_service(
@@ -25,6 +43,20 @@ def get_auth_service(
 ) -> AuthService:
     """Provide an AuthService instance scoped to the current request session."""
     return AuthService(db=db, settings=settings)
+
+
+def get_organization_service(
+    db: Annotated[Session, Depends(get_db)],
+) -> OrganizationService:
+    """Provide an OrganizationService instance scoped to the current request session."""
+    return OrganizationService(db=db)
+
+
+def get_membership_service(
+    db: Annotated[Session, Depends(get_db)],
+) -> MembershipService:
+    """Provide a MembershipService instance scoped to the current request session."""
+    return MembershipService(db=db)
 
 
 def verify_csrf(
@@ -115,7 +147,7 @@ def get_current_user(
             detail="Invalid or expired access token.",
         ) from exc
 
-    user = UserRepository(db).get_by_id_with_memberships(user_id)
+    user = UserRepository(db).get_by_id(user_id)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -127,3 +159,51 @@ def get_current_user(
             detail="User account is inactive.",
         )
     return user
+
+
+def get_org_context(
+    org_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> OrgAccessContext:
+    """Verify the organization exists and the current user holds a membership.
+
+    Returns 404 for both missing organizations and organizations the user does
+    not belong to, preventing cross-tenant UUID enumeration.
+    """
+    organization = OrganizationRepository(db).get_by_id(org_id)
+    if organization is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found.",
+        )
+
+    membership = MembershipRepository(db).get_membership(org_id, current_user.id)
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found.",
+        )
+
+    return OrgAccessContext(
+        organization=organization,
+        membership=membership,
+        role=MembershipRole(membership.role),
+        user=current_user,
+    )
+
+
+def require_org_role(*allowed_roles: MembershipRole) -> Callable[..., OrgAccessContext]:
+    """Build a dependency requiring the caller to hold one of the allowed org roles."""
+
+    def _dependency(
+        ctx: Annotated[OrgAccessContext, Depends(get_org_context)],
+    ) -> OrgAccessContext:
+        if ctx.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions in this organization.",
+            )
+        return ctx
+
+    return _dependency

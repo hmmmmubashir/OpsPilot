@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy.orm import Session
 
 from app.api.deps import (
     get_auth_service,
@@ -13,7 +14,9 @@ from app.api.deps import (
 )
 from app.core.config import Settings, get_settings
 from app.core.security import generate_csrf_token, verify_csrf_tokens
+from app.db.session import get_db
 from app.models.user import User
+from app.repositories.user_repository import UserRepository
 from app.schemas.auth import (
     AuthenticatedUserResponse,
     AuthStatusResponse,
@@ -281,6 +284,8 @@ def logout(
 )
 def get_me(
     current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
 ) -> AuthenticatedUserResponse:
     """Return the authenticated user's profile and organization memberships."""
-    return to_authenticated_user_response(current_user)
+    hydrated = UserRepository(db).get_by_id_with_memberships(current_user.id)
+    return to_authenticated_user_response(hydrated or current_user)
