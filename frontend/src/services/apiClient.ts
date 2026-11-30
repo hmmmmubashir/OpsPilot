@@ -105,13 +105,23 @@ async function parseErrorBody(response: Response): Promise<unknown> {
 }
 
 function extractErrorMessage(status: number, details: unknown): string {
-  if (
-    typeof details === "object" &&
-    details !== null &&
-    "detail" in details &&
-    typeof (details as { detail: unknown }).detail === "string"
-  ) {
-    return (details as { detail: string }).detail;
+  if (typeof details === "object" && details !== null && "detail" in details) {
+    const rawDetail = (details as { detail: unknown }).detail;
+    if (typeof rawDetail === "string") {
+      return rawDetail;
+    }
+    if (Array.isArray(rawDetail)) {
+      const messages = rawDetail
+        .map((item) =>
+          typeof item === "object" && item !== null && "msg" in item
+            ? String((item as { msg: unknown }).msg)
+            : null,
+        )
+        .filter((msg): msg is string => Boolean(msg));
+      if (messages.length > 0) {
+        return messages.join(" ");
+      }
+    }
   }
   return `Request failed with status ${status}`;
 }
@@ -193,7 +203,11 @@ export const apiClient = {
   ): Promise<T> {
     return request<T>(path, { ...init, method: "PATCH", body });
   },
-  delete<T>(path: string, init?: Omit<RequestOptions, "method" | "body">): Promise<T> {
-    return request<T>(path, { ...init, method: "DELETE" });
+  delete<T>(
+    path: string,
+    body?: unknown,
+    init?: Omit<RequestOptions, "method" | "body">,
+  ): Promise<T> {
+    return request<T>(path, { ...init, method: "DELETE", body });
   },
 };

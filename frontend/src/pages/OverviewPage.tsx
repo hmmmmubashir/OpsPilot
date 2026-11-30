@@ -1,8 +1,11 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Activity,
-  CheckCircle2,
+  ArrowUpRight,
   FolderGit2,
   FolderKanban,
+  Plus,
   RefreshCw,
   SearchCode,
   ShieldCheck,
@@ -21,59 +24,103 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusIndicator } from "@/components/ui/status-indicator";
+import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
+import { CreateProjectDialog } from "@/features/projects/CreateProjectDialog";
+import { ProjectStatusBadge } from "@/features/projects/ProjectStatusBadge";
 import { useHealthStatus } from "@/hooks/useHealthStatus";
+import { useActiveOrganization } from "@/hooks/useOrganizations";
+import { useProjects } from "@/hooks/useProjects";
 import { env } from "@/lib/env";
 
-const METRIC_SLOTS = [
+const PLACEHOLDER_METRIC_SLOTS = [
   {
     label: "Connected Repositories",
     icon: FolderGit2,
     note: "Awaiting GitHub integration",
   },
   {
-    label: "Total Investigations",
+    label: "Active Investigations",
     icon: SearchCode,
-    note: "Awaiting investigation engine",
-  },
-  {
-    label: "Verification Coverage",
-    icon: CheckCircle2,
-    note: "Available once investigations run",
+    note: "Awaiting LangGraph investigation engine",
   },
   {
     label: "Pending Approvals",
     icon: ShieldCheck,
-    note: "No queued external writes",
+    note: "Human-in-the-loop gate inactive",
   },
 ] as const;
 
 export function OverviewPage() {
   const healthQuery = useHealthStatus();
+  const { activeOrganization, isLoading: orgLoading } = useActiveOrganization();
+  const activeOrgId = activeOrganization?.id ?? null;
+
+  const activeProjectsQuery = useProjects(activeOrgId, { status: "active", limit: 1 });
+  const archivedProjectsQuery = useProjects(activeOrgId, { status: "archived", limit: 1 });
+  const recentProjectsQuery = useProjects(activeOrgId, { limit: 5 });
+
+  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+
+  const canCreateProject =
+    activeOrganization?.role === "owner" ||
+    activeOrganization?.role === "admin" ||
+    activeOrganization?.role === "member";
+
+  const activeCount = activeProjectsQuery.data?.total;
+  const archivedCount = archivedProjectsQuery.data?.total;
+  const recentProjects = recentProjectsQuery.data?.items ?? [];
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Overview Dashboard"
-        description="Operational readiness and workspace overview. Real project, repository, and investigation metrics will appear here as backend capabilities come online."
+        description={
+          activeOrganization
+            ? `Workspace summary for ${activeOrganization.name}. Real project counts and recent projects are live; repository and investigation metrics remain offline until later tasks.`
+            : "Operational readiness and workspace overview. Select or create an organization workspace to manage projects and members."
+        }
         badge={
-          <Badge variant="info" className="font-mono">
-            Foundation Shell
-          </Badge>
+          activeOrganization ? (
+            <div className="flex items-center gap-2">
+              <Badge variant="info" className="font-mono">
+                {activeOrganization.name}
+              </Badge>
+              <Badge variant="secondary" className="capitalize">
+                {activeOrganization.role}
+              </Badge>
+            </div>
+          ) : (
+            <Badge variant="info" className="font-mono">
+              Workspace Setup
+            </Badge>
+          )
         }
         actions={
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => healthQuery.refetch()}
-            disabled={healthQuery.isFetching}
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${healthQuery.isFetching ? "animate-spin" : ""}`}
-              aria-hidden="true"
-            />
-            Check API
-          </Button>
+          <div className="flex items-center gap-2">
+            {activeOrganization && canCreateProject && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setCreateProjectOpen(true)}
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                New Project
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => healthQuery.refetch()}
+              disabled={healthQuery.isFetching}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${healthQuery.isFetching ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              Check API
+            </Button>
+          </div>
         }
       />
 
@@ -156,61 +203,172 @@ export function OverviewPage() {
         </CardContent>
       </Card>
 
-      {/* Structural Telemetry Slots (Zero Fabricated Metrics) */}
-      <section aria-label="Workspace telemetry slots" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {METRIC_SLOTS.map((slot) => {
-          const Icon = slot.icon;
-          return (
-            <Card key={slot.label}>
+      {!orgLoading && !activeOrganization ? (
+        <NoOrganizationState />
+      ) : (
+        <>
+          {/* Live Project Metric + Honest Future Telemetry Slots */}
+          <section
+            aria-label="Workspace telemetry slots"
+            className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"
+          >
+            <Card>
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <CardTitle className="text-xs font-medium text-[var(--text-secondary)]">
-                  {slot.label}
+                  Active Projects
                 </CardTitle>
-                <Icon className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+                <FolderKanban className="h-4 w-4 text-sky-400" aria-hidden="true" />
               </CardHeader>
               <CardContent>
-                <p className="font-mono text-2xl font-semibold text-[var(--text-muted)]">—</p>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">{slot.note}</p>
+                {activeProjectsQuery.isLoading || orgLoading ? (
+                  <Skeleton className="h-8 w-16" />
+                ) : activeProjectsQuery.isError ? (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-muted)]">—</p>
+                ) : (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-primary)]">
+                    {activeCount ?? 0}
+                  </p>
+                )}
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {archivedProjectsQuery.isSuccess
+                    ? `${archivedCount ?? 0} archived in workspace`
+                    : "Tenant-scoped projects"}
+                </p>
               </CardContent>
             </Card>
-          );
-        })}
-      </section>
 
-      {/* Recent Activity & Project Summaries */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Recent Activity</CardTitle>
-            <CardDescription>
-              Live investigation runs, repository sync events, and approval actions.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              icon={Activity}
-              title="No activity recorded yet"
-              description="Investigation runs and repository indexing events will stream here once workspace workflows are enabled."
-            />
-          </CardContent>
-        </Card>
+            {PLACEHOLDER_METRIC_SLOTS.map((slot) => {
+              const Icon = slot.icon;
+              return (
+                <Card key={slot.label}>
+                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                    <CardTitle className="text-xs font-medium text-[var(--text-secondary)]">
+                      {slot.label}
+                    </CardTitle>
+                    <Icon className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+                  </CardHeader>
+                  <CardContent>
+                    <p className="font-mono text-2xl font-semibold text-[var(--text-muted)]">—</p>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">{slot.note}</p>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </section>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>Project Summaries</CardTitle>
-            <CardDescription>
-              Organization-scoped projects and linked knowledge bases.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              icon={FolderKanban}
-              title="No projects available yet"
-              description="The PostgreSQL projects schema is ready. Project creation and listing endpoints will be added in an upcoming task."
-            />
-          </CardContent>
-        </Card>
-      </div>
+          {/* Recent Activity & Live Project Summaries */}
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Activity</CardTitle>
+                <CardDescription>
+                  Live investigation runs, repository sync events, and approval actions.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <EmptyState
+                  icon={Activity}
+                  title="No activity recorded yet"
+                  description="Investigation runs and repository indexing events will stream here once workspace workflows are enabled."
+                />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
+                <div>
+                  <CardTitle>Recent Projects</CardTitle>
+                  <CardDescription>
+                    Projects inside {activeOrganization?.name ?? "your workspace"}.
+                  </CardDescription>
+                </div>
+                <Link
+                  to="/projects"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-sky-400 hover:text-sky-300"
+                >
+                  View all
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </CardHeader>
+              <CardContent>
+                {recentProjectsQuery.isLoading || orgLoading ? (
+                  <div className="space-y-2.5">
+                    <Skeleton className="h-14 w-full rounded-md" />
+                    <Skeleton className="h-14 w-full rounded-md" />
+                    <Skeleton className="h-14 w-full rounded-md" />
+                  </div>
+                ) : recentProjectsQuery.isError ? (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-3 rounded-md border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+                  >
+                    <span>Failed to load projects: {recentProjectsQuery.error.message}</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => recentProjectsQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                ) : recentProjects.length === 0 ? (
+                  <EmptyState
+                    icon={FolderKanban}
+                    title="No projects in this workspace yet"
+                    description={
+                      canCreateProject
+                        ? "Create your first project to organize repositories, docs, and investigations."
+                        : "Members, admins, or owners can create projects inside this organization."
+                    }
+                    action={
+                      canCreateProject ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => setCreateProjectOpen(true)}
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          Create project
+                        </Button>
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <ul className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                    {recentProjects.map((project) => (
+                      <li key={project.id}>
+                        <Link
+                          to={`/projects/${project.id}`}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-surface-elevated)]/60"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                              {project.name}
+                            </p>
+                            <p className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                              {project.slug}
+                            </p>
+                          </div>
+                          <ProjectStatusBadge status={project.status} />
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </CardContent>
+            </Card>
+          </div>
+        </>
+      )}
+
+      {activeOrganization && (
+        <CreateProjectDialog
+          orgId={activeOrganization.id}
+          open={createProjectOpen}
+          onOpenChange={setCreateProjectOpen}
+        />
+      )}
     </div>
   );
 }

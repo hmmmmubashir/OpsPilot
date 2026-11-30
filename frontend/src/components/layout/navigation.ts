@@ -1,6 +1,7 @@
 import {
   CheckSquare,
   FolderGit2,
+  FolderKanban,
   History,
   LayoutDashboard,
   Plug,
@@ -21,7 +22,13 @@ export const NAV_ITEMS: NavItem[] = [
     label: "Overview",
     to: "/",
     icon: LayoutDashboard,
-    description: "Platform status, workspace readiness, and upcoming telemetry slots.",
+    description: "Platform status, workspace readiness, and active organization projects.",
+  },
+  {
+    label: "Projects",
+    to: "/projects",
+    icon: FolderKanban,
+    description: "Organization-scoped projects for repositories, docs, and investigations.",
   },
   {
     label: "Repositories",

@@ -8,6 +8,9 @@ import { routes } from "@/router";
 import { apiClient, clearClientCsrfCache } from "@/services/apiClient";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
+import * as organizationService from "@/services/organizationService";
+import * as projectService from "@/services/projectService";
+import { useWorkspaceStore } from "@/stores/useWorkspaceStore";
 import type { AuthenticatedUser } from "@/types/auth";
 
 const SAMPLE_USER: AuthenticatedUser = {
@@ -50,6 +53,24 @@ describe("Authentication Pages & Session Client", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     clearClientCsrfCache();
+    useWorkspaceStore.getState().clearActiveOrganization();
+    vi.spyOn(organizationService, "listOrganizations").mockResolvedValue([
+      {
+        id: "22222222-2222-2222-2222-222222222222",
+        name: "Dev Workspace",
+        slug: "dev-workspace",
+        role: "owner",
+        project_count: 0,
+        created_at: "2026-11-26T00:00:00Z",
+        updated_at: "2026-11-26T00:00:00Z",
+      },
+    ]);
+    vi.spyOn(projectService, "listProjects").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 12,
+      offset: 0,
+    });
   });
 
   it("submits login credentials and navigates to the protected Overview page", async () => {

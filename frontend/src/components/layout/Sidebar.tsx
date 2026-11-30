@@ -1,18 +1,16 @@
 import { useEffect } from "react";
 import { NavLink } from "react-router-dom";
-import { Building2, ChevronLeft, ChevronRight, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
 
 import { NAV_ITEMS } from "@/components/layout/navigation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { useCurrentUser } from "@/hooks/useAuth";
+import { OrganizationSwitcher } from "@/features/organizations/OrganizationSwitcher";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/useUiStore";
 
 function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
-  const { data: user } = useCurrentUser();
-  const primaryOrg = user?.organizations[0] ?? null;
   return (
     <div className="flex h-full flex-col bg-[var(--bg-surface)]">
       {/* Brand header */}
@@ -25,7 +23,7 @@ function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavig
         <NavLink
           to="/"
           onClick={onNavigate}
-          className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded-md"
+          className="flex items-center gap-2.5 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
         >
           <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-sky-500/30 bg-sky-500/15 font-mono text-xs font-semibold text-sky-400">
             OP
@@ -48,28 +46,8 @@ function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavig
         </NavLink>
       </div>
 
-      {/* Active Workspace / Organization */}
-      <div className={cn("p-3", collapsed && "px-2")}>
-        <div
-          title={primaryOrg ? `${primaryOrg.organization_name} (${primaryOrg.role})` : "Workspace"}
-          className={cn(
-            "flex items-center gap-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 py-2",
-            collapsed && "justify-center px-0",
-          )}
-        >
-          <Building2 className="h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />
-          {!collapsed && (
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-medium text-[var(--text-primary)]">
-                {primaryOrg ? primaryOrg.organization_name : "Personal Workspace"}
-              </p>
-              <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                {primaryOrg ? `role: ${primaryOrg.role}` : "No organization"}
-              </p>
-            </div>
-          )}
-        </div>
-      </div>
+      {/* Functional Organization Switcher */}
+      <OrganizationSwitcher collapsed={collapsed} onSelect={onNavigate} />
 
       <Separator />
 

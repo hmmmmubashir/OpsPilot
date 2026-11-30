@@ -10,6 +10,8 @@ import { InvestigationsPage } from "@/pages/InvestigationsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { OverviewPage } from "@/pages/OverviewPage";
+import { ProjectDetailPage } from "@/pages/ProjectDetailPage";
+import { ProjectsPage } from "@/pages/ProjectsPage";
 import { RegisterPage } from "@/pages/RegisterPage";
 import { RepositoriesPage } from "@/pages/RepositoriesPage";
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -30,6 +32,8 @@ export const routes = [
         element: <AppShell />,
         children: [
           { index: true, element: <OverviewPage /> },
+          { path: "projects", element: <ProjectsPage /> },
+          { path: "projects/:projectId", element: <ProjectDetailPage /> },
           { path: "repositories", element: <RepositoriesPage /> },
           { path: "investigations", element: <InvestigationsPage /> },
           { path: "history", element: <HistoryPage /> },
