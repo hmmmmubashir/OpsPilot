@@ -112,6 +112,37 @@ class GitHubOAuthExchangeError(GitHubAPIError):
     http_status = 400
 
 
+class GitHubRepositoryNotAccessibleError(GitHubAPIError):
+    """Raised when a repository does not exist or is not granted to the installation."""
+
+    code = "github_repository_not_accessible"
+    http_status = 404
+
+
+@dataclass(frozen=True)
+class GitHubRepositoryMetadata:
+    """Authoritative read-only GitHub repository metadata."""
+
+    github_repo_id: int
+    owner_name: str
+    repo_name: str
+    full_name: str
+    default_branch: str
+    is_private: bool
+    description: str | None
+    html_url: str
+
+
+@dataclass(frozen=True)
+class GitHubRepositoryPage:
+    """Paginated slice of repositories granted to a GitHub App installation."""
+
+    items: list[GitHubRepositoryMetadata]
+    total_count: int
+    page: int
+    per_page: int
+
+
 @dataclass(frozen=True)
 class GitHubInstallationMetadata:
     """Authoritative GitHub App installation metadata returned by GitHub."""
@@ -521,6 +552,100 @@ class GitHubAppClient:
             token=payload["token"],
             expires_at=expires_at,
             permissions=permissions,
+        )
+
+    def list_installation_repositories(
+        self,
+        installation_token: str,
+        *,
+        page: int = 1,
+        per_page: int = 30,
+    ) -> GitHubRepositoryPage:
+        """List repositories granted to the installation via GET /installation/repositories."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/installation/repositories?per_page={per_page}&page={page}",
+            headers={
+                "Authorization": f"Bearer {installation_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="installation_token",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError(
+                "Unexpected repository listing payload from GitHub."
+            )
+
+        raw_repos = payload.get("repositories")
+        if not isinstance(raw_repos, list):
+            raise GitHubUpstreamServerError("GitHub response omitted repositories list.")
+
+        items = [
+            self._parse_repository(repo)
+            for repo in raw_repos
+            if isinstance(repo, dict)
+        ]
+        raw_total = payload.get("total_count")
+        total_count = int(raw_total) if isinstance(raw_total, int) else len(items)
+        return GitHubRepositoryPage(
+            items=items,
+            total_count=total_count,
+            page=page,
+            per_page=per_page,
+        )
+
+    def get_installation_repository(
+        self,
+        installation_token: str,
+        *,
+        github_repo_id: int,
+        max_pages: int = 20,
+    ) -> GitHubRepositoryMetadata:
+        """Verify repo access under this installation and return authoritative metadata."""
+        page = 1
+        seen = 0
+        while page <= max_pages:
+            repo_page = self.list_installation_repositories(
+                installation_token,
+                page=page,
+                per_page=100,
+            )
+            if not repo_page.items:
+                break
+            for item in repo_page.items:
+                if item.github_repo_id == github_repo_id:
+                    return item
+            seen += len(repo_page.items)
+            if seen >= repo_page.total_count or len(repo_page.items) < 100:
+                break
+            page += 1
+
+        raise GitHubRepositoryNotAccessibleError(
+            "Repository was not found or is not accessible through this GitHub installation."
+        )
+
+    @staticmethod
+    def _parse_repository(data: dict[str, Any]) -> GitHubRepositoryMetadata:
+        """Parse GitHub repository JSON into an authoritative read-only metadata DTO."""
+        owner = data.get("owner") or {}
+        if not isinstance(owner, dict):
+            owner = {}
+        repo_name = str(data.get("name", ""))
+        owner_login = str(owner.get("login", ""))
+        full_name = str(data.get("full_name") or f"{owner_login}/{repo_name}")
+        raw_desc = data.get("description")
+        description = str(raw_desc) if isinstance(raw_desc, str) and raw_desc else None
+        return GitHubRepositoryMetadata(
+            github_repo_id=int(data["id"]),
+            owner_name=owner_login,
+            repo_name=repo_name,
+            full_name=full_name,
+            default_branch=str(data.get("default_branch") or "main"),
+            is_private=bool(data.get("private", False)),
+            description=description,
+            html_url=str(data.get("html_url", "")),
         )
 
     @staticmethod

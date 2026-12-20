@@ -16,7 +16,7 @@ from app.core.security import (
     verify_csrf_tokens,
 )
 from app.db.session import get_db
-from app.integrations.github import GitHubAppClient
+from app.integrations.github import GitHubAPIError, GitHubAppClient, GitHubRateLimitError
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.user import User
@@ -29,6 +29,7 @@ from app.services.integration_service import IntegrationService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
+from app.services.repository_service import RepositoryService
 
 
 @dataclass(frozen=True)
@@ -93,21 +94,33 @@ def get_github_redis_client(
     )
 
 
+def get_github_token_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+    github_client: Annotated[GitHubAppClient, Depends(get_github_client)],
+    redis_client: Annotated[object, Depends(get_github_redis_client)],
+) -> GitHubTokenService:
+    """Provide a GitHubTokenService wired to settings, client, and optional Redis cache."""
+    from redis import Redis
+
+    resolved_redis = redis_client if isinstance(redis_client, Redis) else None
+    return GitHubTokenService(
+        settings=settings,
+        github_client=github_client,
+        redis_client=resolved_redis,
+    )
+
+
 def get_integration_service(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     github_client: Annotated[GitHubAppClient, Depends(get_github_client)],
     redis_client: Annotated[object, Depends(get_github_redis_client)],
+    token_service: Annotated[GitHubTokenService, Depends(get_github_token_service)],
 ) -> IntegrationService:
     """Provide an IntegrationService wired to DB, Redis, and GitHubAppClient."""
     from redis import Redis
 
     resolved_redis = redis_client if isinstance(redis_client, Redis) else None
-    token_service = GitHubTokenService(
-        settings=settings,
-        github_client=github_client,
-        redis_client=resolved_redis,
-    )
     return IntegrationService(
         db=db,
         settings=settings,
@@ -115,6 +128,33 @@ def get_integration_service(
         redis_client=resolved_redis,
         token_service=token_service,
     )
+
+
+def get_repository_service(
+    db: Annotated[Session, Depends(get_db)],
+    github_client: Annotated[GitHubAppClient, Depends(get_github_client)],
+    token_service: Annotated[GitHubTokenService, Depends(get_github_token_service)],
+) -> RepositoryService:
+    """Provide a RepositoryService wired to DB, GitHubAppClient, and token service."""
+    return RepositoryService(
+        db=db,
+        github_client=github_client,
+        token_service=token_service,
+    )
+
+
+def raise_for_github_api_error(exc: GitHubAPIError) -> None:
+    """Convert an upstream GitHubAPIError into a sanitized FastAPI HTTPException."""
+    headers = (
+        {"Retry-After": str(exc.retry_after_seconds)}
+        if isinstance(exc, GitHubRateLimitError)
+        else None
+    )
+    raise HTTPException(
+        status_code=exc.http_status,
+        detail={"code": exc.code, "message": str(exc)},
+        headers=headers,
+    ) from exc
 
 
 def verify_csrf(

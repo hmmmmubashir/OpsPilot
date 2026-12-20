@@ -10,6 +10,11 @@ from app.api.routes.integrations import (
 )
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.projects import router as projects_router
+from app.api.routes.repositories import (
+    github_discovery_router,
+    org_repositories_router,
+    project_repositories_router,
+)
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -18,3 +23,6 @@ api_router.include_router(organizations_router)
 api_router.include_router(projects_router)
 api_router.include_router(org_integrations_router)
 api_router.include_router(github_callbacks_router)
+api_router.include_router(github_discovery_router)
+api_router.include_router(org_repositories_router)
+api_router.include_router(project_repositories_router)

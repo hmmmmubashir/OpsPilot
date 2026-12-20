@@ -12,6 +12,7 @@ from app.api.deps import (
     get_current_user,
     get_integration_service,
     get_org_context,
+    raise_for_github_api_error,
     require_org_role,
     verify_csrf,
 )
@@ -21,7 +22,6 @@ from app.integrations.github import (
     GitHubInstallationRevokedError,
     GitHubInstallationSuspendedError,
     GitHubInsufficientPermissionsError,
-    GitHubRateLimitError,
 )
 from app.models.membership import MembershipRole
 from app.models.user import User
@@ -66,20 +66,6 @@ def _frontend_redirect(
     )
 
 
-def _raise_for_github_api_error(exc: GitHubAPIError) -> None:
-    """Convert upstream GitHubAPIError into sanitized FastAPI HTTPException."""
-    headers = (
-        {"Retry-After": str(exc.retry_after_seconds)}
-        if isinstance(exc, GitHubRateLimitError)
-        else None
-    )
-    raise HTTPException(
-        status_code=exc.http_status,
-        detail={"code": exc.code, "message": str(exc)},
-        headers=headers,
-    ) from exc
-
-
 @org_integrations_router.post(
     "/github/authorize",
     response_model=GitHubAuthorizeResponse,
@@ -101,7 +87,7 @@ def authorize_github_app(
         )
         return GitHubAuthorizeResponse(authorize_url=authorize_url)
     except GitHubAPIError as exc:
-        _raise_for_github_api_error(exc)
+        raise_for_github_api_error(exc)
         raise  # pragma: no cover
     except IntegrationError as exc:
         raise HTTPException(
@@ -241,7 +227,7 @@ def refresh_integration(
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
     except GitHubAPIError as exc:
-        _raise_for_github_api_error(exc)
+        raise_for_github_api_error(exc)
 
 
 @org_integrations_router.delete(
