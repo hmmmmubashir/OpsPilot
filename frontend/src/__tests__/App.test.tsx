@@ -7,8 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { routes } from "@/router";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
+import * as integrationService from "@/services/integrationService";
 import * as organizationService from "@/services/organizationService";
 import * as projectService from "@/services/projectService";
+import * as repositoryService from "@/services/repositoryService";
 import { useWorkspaceStore } from "@/stores/useWorkspaceStore";
 import type { AuthenticatedUser } from "@/types/auth";
 import type { OrganizationSummary } from "@/types/organization";
@@ -68,7 +70,14 @@ describe("OpsPilot Application Shell & Protected Routing", () => {
     vi.restoreAllMocks();
     useWorkspaceStore.getState().clearActiveOrganization();
     vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(MOCK_ORGS);
+    vi.spyOn(integrationService, "listIntegrations").mockResolvedValue([]);
     vi.spyOn(projectService, "listProjects").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(repositoryService, "listOrganizationRepositories").mockResolvedValue({
       items: [],
       total: 0,
       limit: 12,
@@ -144,7 +153,7 @@ describe("OpsPilot Application Shell & Protected Routing", () => {
       {
         nav: "Repositories",
         heading: "Repositories",
-        expectedText: "No repositories have been connected yet",
+        expectedText: "No repositories connected yet",
       },
       {
         nav: "Investigations",

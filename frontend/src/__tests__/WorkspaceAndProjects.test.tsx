@@ -7,8 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { routes } from "@/router";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
+import * as integrationService from "@/services/integrationService";
 import * as organizationService from "@/services/organizationService";
 import * as projectService from "@/services/projectService";
+import * as repositoryService from "@/services/repositoryService";
 import { useWorkspaceStore } from "@/stores/useWorkspaceStore";
 import { ApiClientError } from "@/types/api";
 import type { AuthenticatedUser } from "@/types/auth";
@@ -123,6 +125,19 @@ describe("Workspace Switcher, Projects Management & RBAC Settings", () => {
       environment: "test",
     });
     vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(MOCK_ORGS);
+    vi.spyOn(integrationService, "listIntegrations").mockResolvedValue([]);
+    vi.spyOn(repositoryService, "listOrganizationRepositories").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(repositoryService, "listProjectRepositories").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
   });
 
   it("switches active organizations, isolates project queries, and enforces viewer read-only UI", async () => {

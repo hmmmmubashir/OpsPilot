@@ -8,8 +8,10 @@ import { routes } from "@/router";
 import { apiClient, clearClientCsrfCache } from "@/services/apiClient";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
+import * as integrationService from "@/services/integrationService";
 import * as organizationService from "@/services/organizationService";
 import * as projectService from "@/services/projectService";
+import * as repositoryService from "@/services/repositoryService";
 import { useWorkspaceStore } from "@/stores/useWorkspaceStore";
 import type { AuthenticatedUser } from "@/types/auth";
 
@@ -66,6 +68,13 @@ describe("Authentication Pages & Session Client", () => {
       },
     ]);
     vi.spyOn(projectService, "listProjects").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(integrationService, "listIntegrations").mockResolvedValue([]);
+    vi.spyOn(repositoryService, "listOrganizationRepositories").mockResolvedValue({
       items: [],
       total: 0,
       limit: 12,

@@ -6,11 +6,16 @@ import {
   ArchiveRestore,
   ArrowLeft,
   BookOpen,
+  ExternalLink,
   FolderGit2,
+  Lock,
   Pencil,
+  Plus,
   RefreshCw,
   SearchCheck,
   Trash2,
+  Unlink,
+  Unlock,
 } from "lucide-react";
 
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -29,9 +34,14 @@ import { NoOrganizationState } from "@/features/organizations/NoOrganizationStat
 import { DeleteProjectDialog } from "@/features/projects/DeleteProjectDialog";
 import { EditProjectDialog } from "@/features/projects/EditProjectDialog";
 import { ProjectStatusBadge } from "@/features/projects/ProjectStatusBadge";
+import { ConnectRepositoryDialog } from "@/features/repositories/ConnectRepositoryDialog";
+import { RemoveRepositoryDialog } from "@/features/repositories/RemoveRepositoryDialog";
+import { RepositoryStatusBadge } from "@/features/repositories/RepositoryStatusBadge";
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjectDetail, useUpdateProject } from "@/hooks/useProjects";
+import { useProjectRepositories } from "@/hooks/useRepositories";
 import { ApiClientError } from "@/types/api";
+import type { Repository } from "@/types/repository";
 
 function formatTimestamp(value: string): string {
   return new Date(value).toLocaleString(undefined, {
@@ -51,10 +61,13 @@ export function ProjectDetailPage() {
 
   const orgId = activeOrganization?.id ?? null;
   const projectQuery = useProjectDetail(orgId, projectId);
+  const projectReposQuery = useProjectRepositories(orgId, projectId, { limit: 100 });
   const updateMutation = useUpdateProject(orgId ?? "", projectId ?? "");
 
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [connectRepoOpen, setConnectRepoOpen] = useState(false);
+  const [repoToRemove, setRepoToRemove] = useState<Repository | null>(null);
 
   if (orgLoading || (orgId && projectQuery.isLoading)) {
     return (
@@ -153,6 +166,7 @@ export function ProjectDetailPage() {
     activeOrganization.role === "owner" || activeOrganization.role === "admin";
 
   const isArchived = project.status === "archived";
+  const linkedRepos = projectReposQuery.data?.items ?? [];
 
   async function handleToggleArchive() {
     try {
@@ -295,24 +309,132 @@ export function ProjectDetailPage() {
         </CardContent>
       </Card>
 
-      {/* Honest Future Capability Slots */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Card>
-          <CardHeader>
-            <CardTitle>Connected Repositories</CardTitle>
-            <CardDescription>
-              GitHub repositories linked to this project.
+      {/* Live Connected Repositories */}
+      <Card>
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <CardTitle>Connected Repositories</CardTitle>
+              {projectReposQuery.isSuccess && (
+                <Badge variant="secondary" className="font-mono">
+                  {linkedRepos.length}
+                </Badge>
+              )}
+            </div>
+            <CardDescription className="mt-1">
+              GitHub repositories linked to this project. Repository source indexing arrives in Task
+              07.
             </CardDescription>
-          </CardHeader>
-          <CardContent>
+          </div>
+          {canEdit && (
+            <Button type="button" size="sm" onClick={() => setConnectRepoOpen(true)}>
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Connect Repository
+            </Button>
+          )}
+        </CardHeader>
+        <CardContent>
+          {projectReposQuery.isLoading ? (
+            <div className="space-y-2" aria-label="Loading connected repositories">
+              <Skeleton className="h-14 w-full rounded-md" />
+              <Skeleton className="h-14 w-full rounded-md" />
+            </div>
+          ) : projectReposQuery.isError ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+            >
+              <span>Failed to load connected repositories: {projectReposQuery.error.message}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => projectReposQuery.refetch()}
+              >
+                Retry
+              </Button>
+            </div>
+          ) : linkedRepos.length === 0 ? (
             <EmptyState
               icon={FolderGit2}
               title="No repositories connected yet"
-              description="GitHub repository connection and source indexing will become available in Task 06."
+              description={
+                canEdit
+                  ? "Link a GitHub repository from one of your organization's connected GitHub App installations."
+                  : "Members, admins, or owners can link GitHub repositories to this project."
+              }
+              action={
+                canEdit ? (
+                  <Button type="button" size="sm" onClick={() => setConnectRepoOpen(true)}>
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Connect Repository
+                  </Button>
+                ) : undefined
+              }
             />
-          </CardContent>
-        </Card>
+          ) : (
+            <ul className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+              {linkedRepos.map((repo) => (
+                <li
+                  key={repo.id}
+                  className="flex flex-col justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={repo.html_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-[var(--text-primary)] hover:text-sky-300"
+                      >
+                        {repo.full_name}
+                        <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
+                      </a>
+                      <Badge variant="secondary" className="gap-1 text-[10px]">
+                        {repo.is_private ? (
+                          <>
+                            <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                            Private
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="h-2.5 w-2.5" aria-hidden="true" />
+                            Public
+                          </>
+                        )}
+                      </Badge>
+                      <Badge variant="secondary" className="font-mono text-[10px]">
+                        {repo.default_branch}
+                      </Badge>
+                      <RepositoryStatusBadge status={repo.index_status} />
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Owner: {repo.owner_name}
+                      {repo.description ? ` · ${repo.description}` : ""}
+                    </p>
+                  </div>
 
+                  {canEdit && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="self-start text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 sm:self-center"
+                      onClick={() => setRepoToRemove(repo)}
+                    >
+                      <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                      Disconnect
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Honest Future Capability Slots */}
+      <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle>Documentation Sources</CardTitle>
@@ -347,12 +469,30 @@ export function ProjectDetailPage() {
       </div>
 
       {canEdit && (
-        <EditProjectDialog
-          orgId={activeOrganization.id}
-          project={project}
-          open={editOpen}
-          onOpenChange={setEditOpen}
-        />
+        <>
+          <EditProjectDialog
+            orgId={activeOrganization.id}
+            project={project}
+            open={editOpen}
+            onOpenChange={setEditOpen}
+          />
+          <ConnectRepositoryDialog
+            orgId={activeOrganization.id}
+            projectId={project.id}
+            canManageIntegrations={canDelete}
+            open={connectRepoOpen}
+            onOpenChange={setConnectRepoOpen}
+          />
+          <RemoveRepositoryDialog
+            orgId={activeOrganization.id}
+            projectId={project.id}
+            repository={repoToRemove}
+            open={Boolean(repoToRemove)}
+            onOpenChange={(open) => {
+              if (!open) setRepoToRemove(null);
+            }}
+          />
+        </>
       )}
 
       {canDelete && (

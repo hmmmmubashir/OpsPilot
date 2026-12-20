@@ -104,11 +104,21 @@ async function parseErrorBody(response: Response): Promise<unknown> {
   return response.text().catch(() => undefined);
 }
 
-function extractErrorMessage(status: number, details: unknown): string {
+function extractErrorInfo(
+  status: number,
+  details: unknown,
+): { message: string; code?: string } {
   if (typeof details === "object" && details !== null && "detail" in details) {
     const rawDetail = (details as { detail: unknown }).detail;
     if (typeof rawDetail === "string") {
-      return rawDetail;
+      return { message: rawDetail };
+    }
+    if (typeof rawDetail === "object" && rawDetail !== null && !Array.isArray(rawDetail)) {
+      const detailObj = rawDetail as { message?: unknown; code?: unknown };
+      const code = typeof detailObj.code === "string" ? detailObj.code : undefined;
+      if (typeof detailObj.message === "string" && detailObj.message.trim()) {
+        return { message: detailObj.message, code };
+      }
     }
     if (Array.isArray(rawDetail)) {
       const messages = rawDetail
@@ -119,11 +129,11 @@ function extractErrorMessage(status: number, details: unknown): string {
         )
         .filter((msg): msg is string => Boolean(msg));
       if (messages.length > 0) {
-        return messages.join(" ");
+        return { message: messages.join(" ") };
       }
     }
   }
-  return `Request failed with status ${status}`;
+  return { message: `Request failed with status ${status}` };
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -163,7 +173,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!response.ok) {
     const details = await parseErrorBody(response);
-    throw new ApiClientError(extractErrorMessage(response.status, details), response.status, details);
+    const { message, code } = extractErrorInfo(response.status, details);
+    throw new ApiClientError(message, response.status, details, code);
   }
 
   const updatedCsrf = readCookie("opspilot_csrf");
