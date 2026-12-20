@@ -1,6 +1,7 @@
 """Local filesystem BlobStorageBackend with strict path-traversal protection."""
 
 import os
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 
@@ -135,12 +136,22 @@ def cleanup_orphaned_project_uploads(
     organization_id: uuid.UUID,
     project_id: uuid.UUID,
     active_storage_keys: set[str],
+    min_age_seconds: float = 0.0,
 ) -> int:
     """Idempotently delete project upload blobs that are no longer tracked in PostgreSQL."""
     prefix = build_project_uploads_prefix(organization_id, project_id)
+    now_ts = time.time()
     removed = 0
     for key in storage.list_keys(prefix):
         if key not in active_storage_keys:
+            if min_age_seconds > 0 and isinstance(storage, LocalBlobStorage):
+                target = storage._resolve_target(key)
+                try:
+                    mtime = target.stat().st_mtime
+                    if (now_ts - mtime) < min_age_seconds:
+                        continue
+                except OSError:
+                    continue
             if storage.delete(key):
                 removed += 1
     return removed

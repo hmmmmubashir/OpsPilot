@@ -25,6 +25,7 @@ from app.repositories.membership_repository import MembershipRepository
 from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.document_service import DocumentService
 from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
 from app.services.membership_service import MembershipService
@@ -32,6 +33,7 @@ from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
 from app.services.repository_service import RepositoryService
 from app.services.repository_sync_service import RepositorySyncService
+from app.storage import BlobStorageBackend, LocalBlobStorage
 from app.workers.celery_app import create_celery_app
 
 
@@ -53,11 +55,19 @@ def get_auth_service(
     return AuthService(db=db, settings=settings)
 
 
+def get_blob_storage(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> BlobStorageBackend:
+    """Provide the configured tenant-safe BlobStorageBackend."""
+    return LocalBlobStorage(settings.resolved_storage_root)
+
+
 def get_organization_service(
     db: Annotated[Session, Depends(get_db)],
+    storage: Annotated[BlobStorageBackend, Depends(get_blob_storage)],
 ) -> OrganizationService:
     """Provide an OrganizationService instance scoped to the current request session."""
-    return OrganizationService(db=db)
+    return OrganizationService(db=db, storage=storage)
 
 
 def get_membership_service(
@@ -69,9 +79,10 @@ def get_membership_service(
 
 def get_project_service(
     db: Annotated[Session, Depends(get_db)],
+    storage: Annotated[BlobStorageBackend, Depends(get_blob_storage)],
 ) -> ProjectService:
     """Provide a ProjectService instance scoped to the current request session."""
-    return ProjectService(db=db)
+    return ProjectService(db=db, storage=storage)
 
 
 def get_github_client(
@@ -166,6 +177,21 @@ def get_repository_sync_service(
         settings=settings,
         github_client=github_client,
         token_service=token_service,
+        celery_client=celery_client,
+    )
+
+
+def get_document_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    storage: Annotated[BlobStorageBackend, Depends(get_blob_storage)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> DocumentService:
+    """Provide a DocumentService wired to DB, BlobStorageBackend, and Celery."""
+    return DocumentService(
+        db=db,
+        settings=settings,
+        storage=storage,
         celery_client=celery_client,
     )
 

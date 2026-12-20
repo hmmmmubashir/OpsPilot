@@ -1,4 +1,4 @@
-"""Celery task definitions for asynchronous repository synchronization."""
+"""Celery task definitions for repository synchronization and document extraction."""
 
 from __future__ import annotations
 
@@ -8,20 +8,68 @@ import uuid
 from celery import Task
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from redis import Redis
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
+from app.models.document import DocumentStatus
 from app.models.ingestion_job import IngestionJobStatus
+from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
+from app.services.document_service import (
+    DocumentExtractionExecutor,
+    RetryableExtractionTaskError,
+)
 from app.services.github_token_service import GitHubTokenService
 from app.services.repository_sync_service import (
     RepositorySyncExecutor,
     RetryableSyncTaskError,
 )
+from app.storage import LocalBlobStorage
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+
+def _record_task_failure(
+    session_factory: sessionmaker[Session],
+    *,
+    organization_id: uuid.UUID,
+    job_id: uuid.UUID,
+    error_code: str,
+    retry_message: str,
+    final_message: str,
+) -> None:
+    """Record a soft time limit or unexpected crash cleanly in PostgreSQL."""
+    with session_factory() as db:
+        jobs = IngestionJobRepository(db)
+        job = jobs.get_by_id(organization_id, job_id)
+        if job is not None and job.status == IngestionJobStatus.RUNNING.value:
+            if job.attempt_count < job.max_attempts:
+                jobs.schedule_retry(
+                    organization_id,
+                    job_id,
+                    delay_seconds=15,
+                    error_code=error_code,
+                    error_message=retry_message,
+                    queued_via_celery=False,
+                )
+            else:
+                jobs.mark_terminal(
+                    organization_id,
+                    job_id,
+                    status=IngestionJobStatus.FAILED,
+                    error_code=error_code,
+                    error_message=final_message,
+                )
+                if job.document_id is not None:
+                    doc = DocumentRepository(db).get_by_id(organization_id, job.document_id)
+                    if doc is not None:
+                        doc.status = DocumentStatus.FAILED.value
+                        doc.error_code = error_code
+                        doc.error_message = final_message
+            db.commit()
 
 
 @celery_app.task(
@@ -89,55 +137,100 @@ def sync_repository_task(
         raise self.retry(exc=exc, countdown=exc.countdown_seconds) from exc
     except SoftTimeLimitExceeded:
         logger.error("Repository sync task hit soft time limit job_id=%s", job_uuid)
-        with session_factory() as db:
-            jobs = IngestionJobRepository(db)
-            job = jobs.get_by_id(org_uuid, job_uuid)
-            if job is not None and job.status == IngestionJobStatus.RUNNING.value:
-                if job.attempt_count < job.max_attempts:
-                    jobs.schedule_retry(
-                        org_uuid,
-                        job_uuid,
-                        delay_seconds=15,
-                        error_code="task_time_limit_exceeded",
-                        error_message="Sync task exceeded worker time limit; requeued.",
-                        queued_via_celery=False,
-                    )
-                else:
-                    jobs.mark_terminal(
-                        org_uuid,
-                        job_uuid,
-                        status=IngestionJobStatus.FAILED,
-                        error_code="task_time_limit_exceeded",
-                        error_message="Sync task exceeded worker time limit.",
-                    )
-                db.commit()
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Sync task exceeded worker time limit; requeued.",
+            final_message="Sync task exceeded worker time limit.",
+        )
         raise
     except Retry:
         raise
     except Exception:
         logger.exception("Unexpected error in sync_repository_task job_id=%s", job_uuid)
-        with session_factory() as db:
-            jobs = IngestionJobRepository(db)
-            job = jobs.get_by_id(org_uuid, job_uuid)
-            if job is not None and job.status == IngestionJobStatus.RUNNING.value:
-                if job.attempt_count < job.max_attempts:
-                    jobs.schedule_retry(
-                        org_uuid,
-                        job_uuid,
-                        delay_seconds=15,
-                        error_code="unexpected_worker_error",
-                        error_message="Unexpected worker failure; job requeued.",
-                        queued_via_celery=False,
-                    )
-                else:
-                    jobs.mark_terminal(
-                        org_uuid,
-                        job_uuid,
-                        status=IngestionJobStatus.FAILED,
-                        error_code="unexpected_worker_error",
-                        error_message="Repository synchronization encountered an unexpected error.",
-                    )
-                db.commit()
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; job requeued.",
+            final_message="Repository synchronization encountered an unexpected error.",
+        )
         raise
     finally:
         redis_client.close()
+
+
+@celery_app.task(
+    bind=True,
+    name="app.workers.ingestion_tasks.extract_document_task",
+    max_retries=5,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def extract_document_task(
+    self: Task,
+    *,
+    organization_id: str,
+    job_id: str,
+) -> dict[str, object]:
+    """Execute a PostgreSQL-backed uploaded document text extraction job."""
+    org_uuid = uuid.UUID(organization_id)
+    job_uuid = uuid.UUID(job_id)
+    settings = get_settings()
+    session_factory = get_session_factory()
+    storage = LocalBlobStorage(settings.resolved_storage_root)
+
+    executor = DocumentExtractionExecutor(
+        session_factory=session_factory,
+        settings=settings,
+        storage=storage,
+    )
+
+    try:
+        result = executor.execute_extraction_job(
+            org_uuid,
+            job_uuid,
+            celery_task_id=self.request.id,
+            queued_via_celery=not bool(self.request.is_eager),
+        )
+        return {
+            "outcome": result.outcome,
+            "job_id": str(result.job_id),
+            "document_id": str(result.document_id) if result.document_id else None,
+            "status": result.status,
+        }
+    except RetryableExtractionTaskError as exc:
+        logger.warning(
+            "Retrying extract_document_task job_id=%s countdown=%ds code=%s",
+            job_uuid,
+            exc.countdown_seconds,
+            exc.code,
+        )
+        raise self.retry(exc=exc, countdown=exc.countdown_seconds) from exc
+    except SoftTimeLimitExceeded:
+        logger.error("Document extraction task hit soft time limit job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Extraction task exceeded worker time limit; requeued.",
+            final_message="Document extraction exceeded worker time limit.",
+        )
+        raise
+    except Retry:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in extract_document_task job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; job requeued.",
+            final_message="Document extraction encountered an unexpected error.",
+        )
+        raise

@@ -24,13 +24,16 @@ from app.workers.celery_app import celery_app as default_celery_app
 logger = logging.getLogger(__name__)
 
 REPO_SYNC_TASK_NAME = "app.workers.ingestion_tasks.sync_repository_task"
+DOC_EXTRACT_TASK_NAME = "app.workers.ingestion_tasks.extract_document_task"
 
 
 def _task_name_for_job(job: IngestionJob) -> str:
     """Map an authoritative PostgreSQL job_type to its Celery task name."""
     if job.job_type == IngestionJobType.REPO_SYNC.value:
         return REPO_SYNC_TASK_NAME
-    raise ValueError(f"Unsupported ingestion job_type for Milestone 2 dispatcher: {job.job_type}")
+    if job.job_type == IngestionJobType.DOC_EXTRACT.value:
+        return DOC_EXTRACT_TASK_NAME
+    raise ValueError(f"Unsupported ingestion job_type: {job.job_type}")
 
 
 @dataclass(frozen=True, slots=True)

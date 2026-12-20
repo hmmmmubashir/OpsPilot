@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.models.document import Document, DocumentStatus
 from app.models.ingestion_job import (
     IngestionJob,
     IngestionJobStatus,
@@ -74,6 +75,89 @@ class IngestionJobRepository:
             ),
         )
         return self._db.scalar(stmt)
+
+    def list_project_jobs_paginated(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        *,
+        job_type: IngestionJobType | None = None,
+        status: IngestionJobStatus | None = None,
+        repository_id: uuid.UUID | None = None,
+        document_id: uuid.UUID | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[IngestionJob], int]:
+        """List project-scoped ingestion jobs newest-first alongside total count."""
+        conditions = [
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.project_id == project_id,
+        ]
+        if job_type is not None:
+            conditions.append(IngestionJob.job_type == job_type.value)
+        if status is not None:
+            conditions.append(IngestionJob.status == status.value)
+        if repository_id is not None:
+            conditions.append(IngestionJob.repository_id == repository_id)
+        if document_id is not None:
+            conditions.append(IngestionJob.document_id == document_id)
+
+        total = int(
+            self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0
+        )
+        items = list(
+            self._db.scalars(
+                select(IngestionJob)
+                .where(*conditions)
+                .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+        )
+        return items, total
+
+    def reset_job_for_manual_retry(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> tuple[str, IngestionJob | None]:
+        """Atomically reset an eligible failed/partial job back to queued for retry."""
+        job = self._db.scalar(
+            select(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.project_id == project_id,
+                IngestionJob.id == job_id,
+            )
+            .with_for_update()
+        )
+        if job is None:
+            return "not_found", None
+
+        if job.status not in {
+            IngestionJobStatus.FAILED.value,
+            IngestionJobStatus.PARTIAL.value,
+        }:
+            return "invalid_state", job
+
+        job.status = IngestionJobStatus.QUEUED.value
+        job.attempt_count = 0
+        job.total_items = 0
+        job.processed_items = 0
+        job.skipped_items = 0
+        job.failed_items = 0
+        job.dispatched_at = None
+        job.dispatch_claimed_by = None
+        job.dispatch_claim_expires_at = None
+        job.started_at = None
+        job.completed_at = None
+        job.last_heartbeat_at = None
+        job.error_code = None
+        job.error_message = None
+        job.idempotency_key = f"retry:{job.id}:{uuid.uuid4().hex[:12]}"
+        self._db.flush()
+        return "requeued", job
 
     def list_project_jobs(
         self,
@@ -578,28 +662,14 @@ class IngestionJobRepository:
                 job.error_message = "Worker heartbeat timed out; job requeued for recovery."
                 requeued += 1
             else:
-                job.status = IngestionJobStatus.FAILED.value
-                job.completed_at = current_time
-                job.last_heartbeat_at = current_time
-                job.dispatch_claimed_by = None
-                job.dispatch_claim_expires_at = None
-                job.error_code = "retry_exhausted"
-                job.error_message = (
-                    "Ingestion job exceeded maximum retry attempts after worker timeout."
+                self._mark_exhausted_job_and_target_failed(
+                    job,
+                    now=current_time,
+                    error_code="retry_exhausted",
+                    error_message=(
+                        "Ingestion job exceeded maximum retry attempts after worker timeout."
+                    ),
                 )
-                if job.repository_id is not None:
-                    self._db.execute(
-                        update(Repository)
-                        .where(
-                            Repository.organization_id == job.organization_id,
-                            Repository.id == job.repository_id,
-                            Repository.index_status == RepositoryIndexStatus.INDEXING.value,
-                        )
-                        .values(
-                            index_status=RepositoryIndexStatus.FAILED.value,
-                            last_error_message=job.error_message,
-                        )
-                    )
                 failed += 1
 
         # Also fail any queued jobs that somehow hit attempt_count >= max_attempts cleanly.
@@ -617,27 +687,61 @@ class IngestionJobRepository:
             ).all()
         )
         for job in exhausted_queued:
-            job.status = IngestionJobStatus.FAILED.value
-            job.completed_at = current_time
-            job.dispatch_claimed_by = None
-            job.dispatch_claim_expires_at = None
-            job.error_code = job.error_code or "retry_exhausted"
-            job.error_message = job.error_message or "Ingestion job exhausted retry budget."
-            if job.repository_id is not None:
-                self._db.execute(
-                    update(Repository)
-                    .where(
-                        Repository.organization_id == job.organization_id,
-                        Repository.id == job.repository_id,
-                        Repository.index_status == RepositoryIndexStatus.INDEXING.value,
-                    )
-                    .values(
-                        index_status=RepositoryIndexStatus.FAILED.value,
-                        last_error_message=job.error_message,
-                    )
-                )
+            self._mark_exhausted_job_and_target_failed(
+                job,
+                now=current_time,
+                error_code=job.error_code or "retry_exhausted",
+                error_message=job.error_message or "Ingestion job exhausted retry budget.",
+            )
             failed += 1
 
         if stale_jobs or exhausted_queued:
             self._db.flush()
         return requeued, failed
+
+    def _mark_exhausted_job_and_target_failed(
+        self,
+        job: IngestionJob,
+        *,
+        now: datetime,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        """Transition an exhausted job and its parent indexing/processing target to failed."""
+        job.status = IngestionJobStatus.FAILED.value
+        job.completed_at = now
+        job.last_heartbeat_at = now
+        job.dispatch_claimed_by = None
+        job.dispatch_claim_expires_at = None
+        job.error_code = error_code
+        job.error_message = error_message
+
+        if job.repository_id is not None:
+            self._db.execute(
+                update(Repository)
+                .where(
+                    Repository.organization_id == job.organization_id,
+                    Repository.id == job.repository_id,
+                    Repository.index_status == RepositoryIndexStatus.INDEXING.value,
+                )
+                .values(
+                    index_status=RepositoryIndexStatus.FAILED.value,
+                    last_error_message=error_message,
+                )
+            )
+        if job.document_id is not None:
+            self._db.execute(
+                update(Document)
+                .where(
+                    Document.organization_id == job.organization_id,
+                    Document.id == job.document_id,
+                    Document.status.in_(
+                        [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
+                    ),
+                )
+                .values(
+                    status=DocumentStatus.FAILED.value,
+                    error_code=error_code,
+                    error_message=error_message,
+                )
+            )

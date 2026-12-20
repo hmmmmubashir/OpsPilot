@@ -3,6 +3,10 @@
 from fastapi import APIRouter
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.documents import (
+    project_documents_router,
+    project_ingestion_jobs_router,
+)
 from app.api.routes.health import router as health_router
 from app.api.routes.integrations import (
     github_callbacks_router,
@@ -26,3 +30,5 @@ api_router.include_router(github_callbacks_router)
 api_router.include_router(github_discovery_router)
 api_router.include_router(org_repositories_router)
 api_router.include_router(project_repositories_router)
+api_router.include_router(project_documents_router)
+api_router.include_router(project_ingestion_jobs_router)

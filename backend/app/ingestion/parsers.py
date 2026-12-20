@@ -59,6 +59,18 @@ class DocumentParseError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class ValidatedUploadPreflight:
+    """Fast pre-storage upload validation result without full text extraction."""
+
+    sanitized_filename: str
+    extension: str
+    mime_type: str
+    language: str
+    raw_file_sha256: str
+    raw_file_size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedDocument:
     """Normalized extracted content and metadata from an uploaded document."""
 
@@ -336,6 +348,97 @@ def _extract_docx_text(
             "DOCX document contains no extractable text.",
         )
     return combined
+
+
+def validate_upload_preflight(
+    filename: str,
+    data: bytes,
+    *,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+    max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
+    max_docx_uncompressed_bytes: int = DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
+    precomputed_sha256: str | None = None,
+) -> ValidatedUploadPreflight:
+    """Validate filename, extension, upload size, magic bytes, and archive/UTF-8 structure.
+
+    Performs fast structural validation suitable for HTTP upload handlers without
+    extracting full PDF/DOCX text synchronously inside the request lifecycle.
+    """
+    sanitized = sanitize_filename(filename)
+    extension = PurePosixPath(sanitized).suffix.lower()
+
+    mime_type = SUPPORTED_DOCUMENT_MIME_BY_EXTENSION.get(extension)
+    if mime_type is None:
+        raise DocumentParseError(
+            "unsupported_media_type",
+            f"Unsupported document file extension: {extension or '(none)'}.",
+        )
+
+    if not data:
+        raise DocumentParseError("document_parse_failed", "Uploaded file is empty.")
+
+    if len(data) > max_upload_bytes:
+        raise DocumentParseError(
+            "file_too_large",
+            f"Uploaded file exceeds maximum allowed size ({max_upload_bytes} bytes).",
+        )
+
+    if extension == ".pdf":
+        if not data.startswith(b"%PDF-"):
+            raise DocumentParseError(
+                "invalid_magic_bytes",
+                "File does not have a valid PDF header signature.",
+            )
+        try:
+            reader = PdfReader(BytesIO(data), strict=False)
+            if reader.is_encrypted:
+                raise DocumentParseError(
+                    "document_parse_failed",
+                    "Encrypted or password-protected PDFs are not supported.",
+                )
+            page_count = len(reader.pages)
+        except DocumentParseError:
+            raise
+        except (PdfReadError, ValueError, RuntimeError, OSError) as exc:
+            raise DocumentParseError(
+                "document_parse_failed",
+                "Failed to read PDF structure.",
+            ) from exc
+        if page_count <= 0:
+            raise DocumentParseError(
+                "pdf_no_extractable_text",
+                "PDF contains no pages or extractable text.",
+            )
+        if page_count > max_pdf_pages:
+            raise DocumentParseError(
+                "pdf_too_many_pages",
+                f"PDF exceeds the maximum supported page count ({max_pdf_pages}).",
+            )
+        language = "pdf"
+    elif extension == ".docx":
+        _validate_docx_archive(data, max_uncompressed_bytes=max_docx_uncompressed_bytes)
+        language = "docx"
+    elif extension in SUPPORTED_TEXT_EXTENSIONS:
+        decoded = _decode_strict_utf8_text(data)
+        if not decoded.strip():
+            raise DocumentParseError(
+                "document_parse_failed",
+                "Text document contains no readable content.",
+            )
+        language = (
+            "markdown" if extension in {".md", ".markdown", ".mdx"} else extension.lstrip(".")
+        )
+    else:  # pragma: no cover
+        raise DocumentParseError("unsupported_media_type", "Unsupported document type.")
+
+    return ValidatedUploadPreflight(
+        sanitized_filename=sanitized,
+        extension=extension,
+        mime_type=mime_type,
+        language=language,
+        raw_file_sha256=precomputed_sha256 or compute_sha256_bytes(data),
+        raw_file_size_bytes=len(data),
+    )
 
 
 def parse_uploaded_document(

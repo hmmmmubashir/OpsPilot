@@ -108,13 +108,46 @@ All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) 
 
 ---
 
-## 5. Spring Boot Comparison & Interview Q&A
+## 5. Document Upload, Extraction Lifecycle & Retention Cleanup
+
+### Upload & Extraction Flow
+
+1. **Bounded Streaming & Hashing (`POST /api/v1/organizations/{org_id}/projects/{project_id}/documents`)**:
+   - Reads FastAPI `UploadFile` in `64 KiB` chunks while computing `raw_file_sha256` incrementally and aborting immediately with `413 Payload Too Large` if size exceeds `INGESTION_MAX_UPLOAD_BYTES` (`10 MiB` default).
+   - Runs `validate_upload_preflight()` (never trusting HTTP `Content-Type` headers): sanitizes single-segment filenames, enforces allowed extensions (`.pdf`, `.docx`, `.md`, `.markdown`, `.mdx`, `.txt`, `.rst`), checks magic bytes (`%PDF-`, `PK\x03\x04` + `[Content_Types].xml` + `word/`), rejects ZIP bombs (`INGESTION_MAX_DOCX_UNCOMPRESSED_BYTES`), encrypted/corrupt PDFs (`INGESTION_MAX_PDF_PAGES`), and NUL/non-UTF-8 text without executing full synchronous PDF/DOCX extraction inside FastAPI.
+2. **Duplicate Upload Prevention**:
+   - Checks `find_uploaded_by_raw_sha256` within `(organization_id, project_id)` and enforces PostgreSQL partial unique index `uq_documents_project_raw_upload_sha256`. Concurrent duplicate uploads commit at most once and compensate any losing blob immediately (`409 Conflict`). Identical files in separate projects remain allowed.
+3. **Opaque Storage & Transactional Outbox**:
+   - Writes raw bytes atomically via `LocalBlobStorage` under `orgs/{org_id}/projects/{project_id}/uploads/{doc_id}.bin`, commits `Document(status='pending')` + `IngestionJob(job_type='doc_extract', status='queued')`, and calls `dispatch_committed_job_best_effort()`. If DB commit fails, the newly stored blob is deleted immediately; if broker dispatch fails, the blob and queued PostgreSQL job stay intact for `IngestionDispatcher`.
+4. **Asynchronous Extraction (`extract_document_task` / `DocumentExtractionExecutor`)**:
+   - **Document status transitions**: `pending` → `processing` → `extracted` (or `failed` on permanent errors).
+   - **Job status transitions**: `queued` → `running` → `completed` / `failed` (with exponential backoff retries via Celery on transient `StorageError` / `SQLAlchemyError` up to `max_attempts`, and permanent `failed` without retries on `DocumentParseError` such as `pdf_no_extractable_text` for scanned/image-only PDFs or `zip_bomb_detected`).
+   - Re-checks `Document` and `IngestionJob` rows (`FOR UPDATE`) before inserting `DocumentVersion` so concurrent document deletion cancels cleanly without recreating deleted rows.
+
+### Document & Project Job APIs
+
+- `POST /api/v1/organizations/{org_id}/projects/{project_id}/documents` (`owner`/`admin`/`member`, CSRF) → `202 Accepted` (`DocumentUploadResponse`).
+- `GET /api/v1/organizations/{org_id}/projects/{project_id}/documents` (all 4 roles) → paginated metadata (`search`, `source_type`, `status`, `mime_type`); omits `raw_storage_key` and extracted content.
+- `GET /api/v1/organizations/{org_id}/projects/{project_id}/documents/{document_id}?include_preview=false` (all 4 roles) → metadata + opt-in `preview` truncated to `4000` chars (`preview_truncated`).
+- `DELETE /api/v1/organizations/{org_id}/projects/{project_id}/documents/{document_id}` (`owner`/`admin`/`member`, CSRF) → deletes uploaded document (`204`); returns `409 Conflict` for `repo_file` documents or any document with `is_pinned=True` historical versions.
+- `GET /api/v1/organizations/{org_id}/projects/{project_id}/ingestion-jobs` & `GET .../ingestion-jobs/{job_id}` (all 4 roles) → project-scoped job listing and polling.
+- `POST /api/v1/organizations/{org_id}/projects/{project_id}/ingestion-jobs/{job_id}/retry` (`owner`/`admin`/`member`, CSRF) → resets `failed`/`partial` jobs (`202 Accepted`) or rejects `queued`/`running`/`completed` with `409 Conflict`.
+
+### Retention, Cascade & Orphan Storage Recovery
+
+- **Document deletion**: Commits PostgreSQL delete first (capturing `raw_storage_key`), then deletes the blob via `LocalBlobStorage.delete()`. Failed disk unlinks are recoverable idempotently by `cleanup_orphaned_project_uploads()` (using `min_age_seconds` grace windows during background sweeps).
+- **Project & Organization deletion**: `ProjectService.delete_project()` and `OrganizationService.delete()` commit PostgreSQL cascades (removing tenant rows while preserving user accounts) and clean up scoped storage prefixes (`build_project_uploads_prefix` / `build_organization_prefix`) through validated `LocalBlobStorage.delete_prefix()` rather than raw recursive directory deletes.
+
+---
+
+## 6. Spring Boot Comparison & Interview Q&A
 
 | Concept | Java / Spring Boot Equivalent | OpsPilot (Python / FastAPI / Celery) |
 |---|---|---|
 | Async Worker Queue | `@Async` / Spring AMQP (`@RabbitListener`) / Kafka | Celery + Redis (`task_acks_late=True`, JSON serializer) |
 | Transactional Outbox / Dispatcher | `@Scheduled` + `SELECT ... FOR UPDATE SKIP LOCKED` outbox poller | `IngestionDispatcher` (`claim_jobs_for_dispatch` + `SKIP LOCKED`) |
 | Optimistic/Pessimistic Locking | `@Lock(PESSIMISTIC_WRITE)` / JPA `@Version` | `SELECT ... WITH FOR UPDATE` (`claim_for_running`, `add_new_version`) |
+| Multipart Upload & Validation | `MultipartFile` + Tika/PDFBox + `@Transactional` | Bounded `UploadFile.read(64KB)` + `pypdf`/`python-docx` + `LocalBlobStorage` |
 | Thread Pool Concurrency | `ExecutorService` / `CompletableFuture` | `concurrent.futures.ThreadPoolExecutor(max_workers=4)` |
 | Configuration Management | `@ConfigurationProperties` (`application.yml`) | Pydantic `BaseSettings` (`app.core.config.Settings`) |
 
@@ -126,5 +159,7 @@ All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) 
    - `SKIP LOCKED` allows multiple dispatcher instances to pull disjoint batches without blocking each other. Committing a short lease (`dispatch_claimed_by`, `dispatch_claim_expires_at`) **before** calling Redis avoids holding PostgreSQL connection-pool row locks across potentially slow network I/O or Redis timeouts.
 3. **Why does Celery need `--pool=solo` on native Windows, while Linux Docker uses prefork concurrency?**
    - Celery's default `prefork` pool relies on POSIX `os.fork()`, which Windows does not support. `--pool=solo` executes tasks sequentially inside the single worker process on Windows, while Linux containers in `docker-compose.yml` use `--concurrency=2`.
-4. **How do you guarantee idempotency when Celery delivers the same task twice?**
+4. **How do you handle duplicate concurrent uploads and storage-vs-DB consistency without distributed two-phase commit (2PC)?**
+   - Upload writes the binary under an opaque UUID key first, then relies on PostgreSQL's partial unique index `uq_documents_project_raw_upload_sha256` inside the DB transaction. If the transaction fails (e.g., concurrent `UniqueViolation`), compensating cleanup immediately deletes the losing blob, and any crash before deletion is swept idempotently by `cleanup_orphaned_project_uploads()` comparing disk keys against PostgreSQL.
+5. **How do you guarantee idempotency when Celery delivers the same extraction or sync task twice?**
    - Every task runs `claim_for_running` (`FOR UPDATE` row lock): terminal jobs immediately short-circuit, `upsert_repo_file` reuses `(repository_id, file_path)`, and `DocumentVersion` deduplicates by `content_hash` + partial unique index `uq_document_versions_single_current`.

@@ -142,6 +142,7 @@ class DocumentRepository:
         language: str | None,
         raw_file_sha256: str,
         raw_storage_key: str,
+        raw_file_size_bytes: int | None = None,
         created_by_user_id: uuid.UUID | None = None,
         status: DocumentStatus = DocumentStatus.PENDING,
     ) -> Document:
@@ -157,6 +158,7 @@ class DocumentRepository:
             mime_type=mime_type,
             language=language,
             raw_file_sha256=raw_file_sha256,
+            raw_file_size_bytes=raw_file_size_bytes,
             raw_storage_key=raw_storage_key,
             status=status.value,
             created_by_user_id=created_by_user_id,
@@ -533,3 +535,104 @@ class DocumentRepository:
         )
         self._db.flush()
         return int(result.rowcount or 0)
+
+    def list_project_documents_with_current_version(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        *,
+        source_type: DocumentSourceType | None = None,
+        status: DocumentStatus | None = None,
+        mime_type: str | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[tuple[Document, DocumentVersion | None]], int]:
+        """List project documents joined with current DocumentVersion (zero N+1)."""
+        conditions = [
+            Document.organization_id == organization_id,
+            Document.project_id == project_id,
+        ]
+        if source_type is not None:
+            conditions.append(Document.source_type == source_type.value)
+        if status is not None:
+            conditions.append(Document.status == status.value)
+        if mime_type is not None and mime_type.strip():
+            conditions.append(Document.mime_type == mime_type.strip())
+        if search is not None and search.strip():
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            conditions.append(
+                or_(
+                    Document.title.ilike(pattern, escape="\\"),
+                    Document.file_path.ilike(pattern, escape="\\"),
+                )
+            )
+
+        total = int(self._db.scalar(select(func.count(Document.id)).where(*conditions)) or 0)
+        stmt = (
+            select(Document, DocumentVersion)
+            .outerjoin(
+                DocumentVersion,
+                and_(
+                    DocumentVersion.organization_id == Document.organization_id,
+                    DocumentVersion.document_id == Document.id,
+                    DocumentVersion.is_current.is_(True),
+                ),
+            )
+            .where(*conditions)
+            .order_by(Document.created_at.desc(), Document.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = [(doc, version) for doc, version in self._db.execute(stmt).all()]
+        return rows, total
+
+    def get_document_with_current_version(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        document_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> tuple[Document, DocumentVersion | None] | None:
+        """Fetch a document scoped by org and project alongside its current version."""
+        doc_stmt = select(Document).where(
+            Document.organization_id == organization_id,
+            Document.project_id == project_id,
+            Document.id == document_id,
+        )
+        if for_update:
+            doc_stmt = doc_stmt.with_for_update()
+        doc = self._db.scalar(doc_stmt)
+        if doc is None:
+            return None
+        current_version = self.get_current_version(organization_id, doc.id)
+        return doc, current_version
+
+    def has_pinned_versions(
+        self,
+        organization_id: uuid.UUID,
+        document_id: uuid.UUID,
+    ) -> bool:
+        """Return True if any historical version of this document is pinned by evidence."""
+        stmt = (
+            select(DocumentVersion.id)
+            .where(
+                DocumentVersion.organization_id == organization_id,
+                DocumentVersion.document_id == document_id,
+                DocumentVersion.is_pinned.is_(True),
+            )
+            .limit(1)
+        )
+        return self._db.scalar(stmt) is not None
+
+    def delete_document(self, document: Document) -> None:
+        """Delete a Document inside the active transaction."""
+        self._db.delete(document)
+        self._db.flush()

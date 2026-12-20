@@ -18,6 +18,7 @@ from app.ingestion.parsers import (
     DocumentParseError,
     ParsedDocument,
     ParsedRepositoryFile,
+    ValidatedUploadPreflight,
     compute_sha256_bytes,
     compute_sha256_text,
     count_lines,
@@ -26,6 +27,7 @@ from app.ingestion.parsers import (
     parse_uploaded_document,
     sanitize_filename,
     truncate_preview,
+    validate_upload_preflight,
 )
 from app.ingestion.secrets import SecretScanResult, scan_content_for_secrets
 
@@ -43,6 +45,7 @@ __all__ = [
     "RepositoryFileFilter",
     "SUPPORTED_DOCUMENT_MIME_BY_EXTENSION",
     "SecretScanResult",
+    "ValidatedUploadPreflight",
     "compile_gitignore_spec",
     "compute_sha256_bytes",
     "compute_sha256_text",
@@ -55,4 +58,5 @@ __all__ = [
     "sanitize_filename",
     "scan_content_for_secrets",
     "truncate_preview",
+    "validate_upload_preflight",
 ]

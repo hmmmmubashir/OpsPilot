@@ -17,6 +17,11 @@ from app.schemas.project import (
     ProjectResponse,
     ProjectUpdateRequest,
 )
+from app.storage import (
+    BlobStorageBackend,
+    StorageError,
+    build_project_uploads_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +54,13 @@ def _to_project_response(project: Project) -> ProjectResponse:
 class ProjectService:
     """Coordinates project listing, creation, retrieval, updates, and deletion."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(
+        self,
+        db: Session,
+        storage: BlobStorageBackend | None = None,
+    ) -> None:
         self._db = db
+        self._storage = storage
         self._projects = ProjectRepository(db)
 
     def _generate_unique_slug(self, organization_id: uuid.UUID, name: str) -> str:
@@ -219,6 +229,17 @@ class ProjectService:
 
         self._projects.delete(project)
         self._db.commit()
+        if self._storage is not None:
+            prefix = build_project_uploads_prefix(organization.id, project_id)
+            try:
+                self._storage.delete_prefix(prefix)
+            except (StorageError, OSError):
+                logger.warning(
+                    "Post-commit upload cleanup failed for deleted project_id=%s org_id=%s",
+                    project_id,
+                    organization.id,
+                    exc_info=True,
+                )
         logger.info(
             "Deleted project id=%s in organization_id=%s by user_id=%s",
             project_id,

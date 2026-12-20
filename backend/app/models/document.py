@@ -93,6 +93,10 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(raw_file_sha256 IS NULL AND raw_storage_key IS NULL)",
             name="raw_upload_fields_only_for_uploaded_docs",
         ),
+        CheckConstraint(
+            "raw_file_size_bytes IS NULL OR raw_file_size_bytes >= 0",
+            name="non_negative_raw_file_size",
+        ),
         Index(
             "uq_documents_repo_file_path",
             "repository_id",
@@ -135,6 +139,7 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     mime_type: Mapped[str] = mapped_column(String(255), nullable=False)
     language: Mapped[str | None] = mapped_column(String(64), nullable=True)
     raw_file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    raw_file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     raw_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     status: Mapped[str] = mapped_column(
         String(32),

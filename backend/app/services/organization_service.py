@@ -19,6 +19,11 @@ from app.schemas.organization import (
     OrganizationSummaryResponse,
     OrganizationUpdateRequest,
 )
+from app.storage import (
+    BlobStorageBackend,
+    StorageError,
+    build_organization_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +43,13 @@ class OrganizationDeleteConfirmationError(OrganizationError):
 class OrganizationService:
     """Coordinates organization lifecycle operations with strict owner/admin rules."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(
+        self,
+        db: Session,
+        storage: BlobStorageBackend | None = None,
+    ) -> None:
         self._db = db
+        self._storage = storage
         self._organizations = OrganizationRepository(db)
 
     def _generate_unique_slug(self, name: str) -> str:
@@ -171,4 +181,14 @@ class OrganizationService:
         org_id = organization.id
         self._organizations.delete(organization)
         self._db.commit()
+        if self._storage is not None:
+            prefix = build_organization_prefix(org_id)
+            try:
+                self._storage.delete_prefix(prefix)
+            except (StorageError, OSError):
+                logger.warning(
+                    "Post-commit upload cleanup failed for deleted organization_id=%s",
+                    org_id,
+                    exc_info=True,
+                )
         logger.info("Deleted organization id=%s by owner user_id=%s", org_id, actor.id)

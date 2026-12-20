@@ -5,7 +5,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
-from app.models.document import DocumentStatus
+from app.models.document import DocumentSourceType, DocumentStatus
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
 
 
@@ -24,6 +24,7 @@ class IngestionJobResponse(BaseModel):
     organization_id: uuid.UUID
     project_id: uuid.UUID
     repository_id: uuid.UUID | None
+    document_id: uuid.UUID | None = None
     job_type: IngestionJobType
     status: IngestionJobStatus
     target_commit_sha: str | None
@@ -95,3 +96,68 @@ class SyncedRepositoryFileListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class DocumentVersionResponse(BaseModel):
+    """Current immutable extracted version metadata for a project document."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    version_number: int
+    content_hash: str
+    git_blob_sha: str | None
+    commit_sha: str | None
+    last_seen_commit_sha: str | None
+    size_bytes: int
+    line_count: int | None
+    page_count: int | None
+    is_pinned: bool
+    created_at: datetime
+
+
+class DocumentResponse(BaseModel):
+    """Sanitized document metadata response (never exposes raw_storage_key or paths)."""
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    repository_id: uuid.UUID | None
+    source_type: DocumentSourceType
+    title: str
+    filename: str
+    mime_type: str
+    language: str | None
+    file_size_bytes: int | None
+    raw_file_sha256: str | None
+    status: DocumentStatus
+    last_commit_sha: str | None
+    error_code: str | None
+    error_message: str | None
+    created_by_user_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+    current_version: DocumentVersionResponse | None = None
+
+
+class DocumentDetailResponse(DocumentResponse):
+    """Document detail response with opt-in 4,000-char truncated content preview."""
+
+    preview: str | None = None
+    preview_truncated: bool = False
+
+
+class DocumentListResponse(BaseModel):
+    """Paginated response of project documents."""
+
+    items: list[DocumentResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class DocumentUploadResponse(BaseModel):
+    """Accepted response returned immediately after persisting an upload and queueing extraction."""
+
+    document: DocumentResponse
+    ingestion_job: IngestionJobResponse
