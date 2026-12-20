@@ -1,6 +1,17 @@
 """SQLAlchemy ORM models exported for application use and Alembic discovery."""
 
 from app.db.base import Base
+from app.models.document import (
+    Document,
+    DocumentSourceType,
+    DocumentStatus,
+    DocumentVersion,
+)
+from app.models.ingestion_job import (
+    IngestionJob,
+    IngestionJobStatus,
+    IngestionJobType,
+)
 from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
@@ -11,6 +22,13 @@ from app.models.user import User
 
 __all__ = [
     "Base",
+    "Document",
+    "DocumentSourceType",
+    "DocumentStatus",
+    "DocumentVersion",
+    "IngestionJob",
+    "IngestionJobStatus",
+    "IngestionJobType",
     "Integration",
     "IntegrationProvider",
     "IntegrationStatus",

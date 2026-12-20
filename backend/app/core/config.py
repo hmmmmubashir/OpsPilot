@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables."""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, computed_field
@@ -95,6 +96,28 @@ class Settings(BaseSettings):
     # AES-256-GCM integration token/secret encryption (supports key rotation)
     integration_encryption_key: str | None = Field(default=None, repr=False)
     integration_encryption_previous_keys: list[str] = Field(default_factory=list, repr=False)
+
+    # Local blob storage & repository/document ingestion bounds
+    storage_backend: Literal["local"] = "local"
+    storage_local_root: str = ".local_storage"
+    ingestion_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    ingestion_max_pdf_pages: int = Field(default=500, ge=1, le=5000)
+    ingestion_max_docx_uncompressed_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    ingestion_max_repo_file_bytes: int = Field(default=262_144, ge=1024)
+    ingestion_max_repo_files: int = Field(default=1500, ge=1, le=20_000)
+    ingestion_max_repo_total_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
+    ingestion_version_retention_limit: int = Field(default=5, ge=1, le=100)
+    ingestion_preview_max_chars: int = Field(default=4000, ge=256, le=20_000)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def resolved_storage_root(self) -> Path:
+        """Resolve local storage path consistently across API & Celery worker processes."""
+        raw = Path(self.storage_local_root)
+        if raw.is_absolute():
+            return raw.resolve()
+        backend_root = Path(__file__).resolve().parents[2]
+        return (backend_root / raw).resolve()
 
     def build_database_url(self, database_name: str) -> URL:
         """Build a PostgreSQL psycopg connection URL safely without string interpolation."""

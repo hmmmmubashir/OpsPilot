@@ -1,0 +1,214 @@
+"""IngestionJob ORM model tracking durable background sync and document extraction jobs."""
+
+import uuid
+from datetime import datetime
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    Uuid,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.document import Document
+    from app.models.repository import Repository
+
+
+class IngestionJobType(StrEnum):
+    """Supported asynchronous ingestion job types."""
+
+    REPO_SYNC = "repo_sync"
+    DOC_EXTRACT = "doc_extract"
+
+
+class IngestionJobStatus(StrEnum):
+    """Authoritative PostgreSQL lifecycle states for background ingestion jobs."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Authoritative PostgreSQL record and durable dispatch state for ingestion jobs."""
+
+    __tablename__ = "ingestion_jobs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id"],
+            ["organizations.id"],
+            name="fk_ingestion_jobs_organization_id_organizations",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "project_id"],
+            ["projects.organization_id", "projects.id"],
+            name="fk_ingestion_jobs_org_project_projects",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "repository_id"],
+            ["repositories.organization_id", "repositories.id"],
+            name="fk_ingestion_jobs_org_repository_repositories",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "document_id"],
+            ["documents.organization_id", "documents.id"],
+            name="fk_ingestion_jobs_org_document_documents",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "job_type IN ('repo_sync', 'doc_extract')",
+            name="valid_job_type",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'partial', 'failed', 'cancelled')",
+            name="valid_status",
+        ),
+        CheckConstraint(
+            "(job_type = 'repo_sync' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
+            "(job_type = 'doc_extract' AND document_id IS NOT NULL AND repository_id IS NULL)",
+            name="valid_job_target",
+        ),
+        CheckConstraint("total_items >= 0", name="non_negative_total_items"),
+        CheckConstraint("processed_items >= 0", name="non_negative_processed_items"),
+        CheckConstraint("skipped_items >= 0", name="non_negative_skipped_items"),
+        CheckConstraint("failed_items >= 0", name="non_negative_failed_items"),
+        CheckConstraint("attempt_count >= 0", name="non_negative_attempt_count"),
+        CheckConstraint("max_attempts >= 1", name="positive_max_attempts"),
+        Index(
+            "uq_ingestion_jobs_active_repo_sync",
+            "repository_id",
+            unique=True,
+            postgresql_where=text("job_type = 'repo_sync' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_ingestion_jobs_active_doc_extract",
+            "document_id",
+            unique=True,
+            postgresql_where=text("job_type = 'doc_extract' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "ix_ingestion_jobs_org_project_created",
+            "organization_id",
+            "project_id",
+            "created_at",
+        ),
+        Index(
+            "ix_ingestion_jobs_durable_queue",
+            "status",
+            "dispatched_at",
+            "created_at",
+        ),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        index=True,
+        nullable=False,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    repository_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+    triggered_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    job_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=IngestionJobStatus.QUEUED.value,
+        server_default=text("'queued'"),
+    )
+    target_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    total_items: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    processed_items: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    skipped_items: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    failed_items: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=3,
+        server_default=text("3"),
+    )
+    dispatched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    celery_task_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    repository: Mapped["Repository | None"] = relationship(
+        back_populates="ingestion_jobs",
+        foreign_keys=[organization_id, repository_id],
+        overlaps="document,ingestion_jobs",
+    )
+    document: Mapped["Document | None"] = relationship(
+        back_populates="ingestion_jobs",
+        foreign_keys=[organization_id, document_id],
+        overlaps="repository,ingestion_jobs",
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"IngestionJob(id={self.id!r}, job_type={self.job_type!r}, "
+            f"status={self.status!r}, attempts={self.attempt_count!r})"
+        )

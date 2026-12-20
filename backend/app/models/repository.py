@@ -24,6 +24,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.document import Document
+    from app.models.ingestion_job import IngestionJob
     from app.models.integration import Integration
     from app.models.organization import Organization
     from app.models.project import Project
@@ -119,6 +121,8 @@ class Repository(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=RepositoryIndexStatus.PENDING.value,
         server_default=text("'pending'"),
     )
+    last_indexed_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -137,6 +141,18 @@ class Repository(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="repositories",
         foreign_keys=[organization_id, integration_id],
         overlaps="organization,project,repositories",
+    )
+    documents: Mapped[list["Document"]] = relationship(
+        back_populates="repository",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        overlaps="organization,project",
+    )
+    ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
+        back_populates="repository",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        overlaps="document,ingestion_jobs",
     )
 
     def __repr__(self) -> str:

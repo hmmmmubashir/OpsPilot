@@ -8,6 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.document import Document
     from app.models.integration import Integration
     from app.models.membership import Membership
     from app.models.project import Project
@@ -47,6 +48,12 @@ class Organization(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         overlaps="repositories",
+    )
+    documents: Mapped[list["Document"]] = relationship(
+        back_populates="organization",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        overlaps="documents",
     )
 
     def __repr__(self) -> str:

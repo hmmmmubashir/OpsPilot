@@ -33,6 +33,10 @@ npm-debug.log*
 .secrets/
 backend/.secrets/
 
+# Local storage & ingestion artifacts
+.local_storage/
+backend/.local_storage/
+
 # Editor / OS
 .DS_Store
 Thumbs.db
