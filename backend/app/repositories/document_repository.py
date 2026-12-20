@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.ingestion.parsers import DEFAULT_PREVIEW_MAX_CHARS, truncate_preview
@@ -427,3 +427,109 @@ class DocumentRepository:
             preview=snippet,
             truncated=truncated,
         )
+
+    def get_repo_file_map_with_current_versions(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+    ) -> dict[str, tuple[Document, DocumentVersion | None]]:
+        """Bulk-load all repository Documents paired with their current DocumentVersion."""
+        stmt = (
+            select(Document, DocumentVersion)
+            .outerjoin(
+                DocumentVersion,
+                and_(
+                    DocumentVersion.organization_id == Document.organization_id,
+                    DocumentVersion.document_id == Document.id,
+                    DocumentVersion.is_current.is_(True),
+                ),
+            )
+            .where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.repository_id == repository_id,
+                Document.source_type == DocumentSourceType.REPO_FILE.value,
+            )
+        )
+        rows = self._db.execute(stmt).all()
+        return {doc.file_path: (doc, version) for doc, version in rows}
+
+    def list_repo_files_with_current_version(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        *,
+        status: DocumentStatus | None = None,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[tuple[Document, DocumentVersion | None]], int]:
+        """List synced repository file metadata joined with current version (zero N+1)."""
+        conditions = [
+            Document.organization_id == organization_id,
+            Document.project_id == project_id,
+            Document.repository_id == repository_id,
+            Document.source_type == DocumentSourceType.REPO_FILE.value,
+        ]
+        if status is not None:
+            conditions.append(Document.status == status.value)
+        if search is not None and search.strip():
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            conditions.append(
+                or_(
+                    Document.file_path.ilike(pattern, escape="\\"),
+                    Document.language.ilike(pattern, escape="\\"),
+                )
+            )
+
+        total = int(self._db.scalar(select(func.count(Document.id)).where(*conditions)) or 0)
+        stmt = (
+            select(Document, DocumentVersion)
+            .outerjoin(
+                DocumentVersion,
+                and_(
+                    DocumentVersion.organization_id == Document.organization_id,
+                    DocumentVersion.document_id == Document.id,
+                    DocumentVersion.is_current.is_(True),
+                ),
+            )
+            .where(*conditions)
+            .order_by(Document.file_path.asc(), Document.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = [(doc, version) for doc, version in self._db.execute(stmt).all()]
+        return rows, total
+
+    def mark_repo_files_deleted(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        missing_paths: set[str],
+    ) -> int:
+        """Mark removed repository files deleted while preserving historical versions."""
+        if not missing_paths:
+            return 0
+        result = self._db.execute(
+            update(Document)
+            .where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.repository_id == repository_id,
+                Document.source_type == DocumentSourceType.REPO_FILE.value,
+                Document.status != DocumentStatus.DELETED.value,
+                Document.file_path.in_(missing_paths),
+            )
+            .values(status=DocumentStatus.DELETED.value)
+        )
+        self._db.flush()
+        return int(result.rowcount or 0)

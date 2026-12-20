@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.ingestion_job import (
@@ -13,6 +13,7 @@ from app.models.ingestion_job import (
     IngestionJobStatus,
     IngestionJobType,
 )
+from app.models.repository import Repository, RepositoryIndexStatus
 
 
 def _utcnow() -> datetime:
@@ -96,6 +97,55 @@ class IngestionJobRepository:
         stmt = stmt.order_by(IngestionJob.created_at.desc()).limit(limit).offset(offset)
         return list(self._db.scalars(stmt).all())
 
+    def get_repo_job_by_id(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> IngestionJob | None:
+        """Fetch an IngestionJob strictly scoped by org, project, repository, and job ID."""
+        stmt = select(IngestionJob).where(
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.project_id == project_id,
+            IngestionJob.repository_id == repository_id,
+            IngestionJob.id == job_id,
+        )
+        return self._db.scalar(stmt)
+
+    def list_repo_jobs(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        *,
+        status: IngestionJobStatus | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[IngestionJob], int]:
+        """List repository synchronization jobs newest-first with total count."""
+        conditions = [
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.project_id == project_id,
+            IngestionJob.repository_id == repository_id,
+        ]
+        if status is not None:
+            conditions.append(IngestionJob.status == status.value)
+
+        total = int(
+            self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0
+        )
+        items = list(
+            self._db.scalars(
+                select(IngestionJob)
+                .where(*conditions)
+                .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+        )
+        return items, total
+
     def create_repo_sync_job(
         self,
         *,
@@ -104,6 +154,7 @@ class IngestionJobRepository:
         repository_id: uuid.UUID,
         triggered_by_user_id: uuid.UUID | None = None,
         target_commit_sha: str | None = None,
+        force_sync: bool = False,
         idempotency_key: str | None = None,
         max_attempts: int = 3,
     ) -> IngestionJob:
@@ -117,6 +168,7 @@ class IngestionJobRepository:
             job_type=IngestionJobType.REPO_SYNC.value,
             status=IngestionJobStatus.QUEUED.value,
             target_commit_sha=target_commit_sha,
+            force_sync=force_sync,
             idempotency_key=idempotency_key,
             max_attempts=max_attempts,
         )
@@ -247,3 +299,345 @@ class IngestionJobRepository:
             stmt = stmt.where(IngestionJob.created_at <= older_than)
         stmt = stmt.order_by(IngestionJob.created_at.asc()).limit(limit)
         return list(self._db.scalars(stmt).all())
+
+    def claim_jobs_for_dispatch(
+        self,
+        *,
+        dispatcher_id: str,
+        now: datetime | None = None,
+        claim_ttl_seconds: int = 30,
+        reconcile_timeout_seconds: int = 60,
+        limit: int = 20,
+    ) -> list[IngestionJob]:
+        """Safely claim eligible queued jobs using SELECT ... FOR UPDATE SKIP LOCKED."""
+        current_time = now or _utcnow()
+        reconcile_cutoff = current_time - timedelta(seconds=reconcile_timeout_seconds)
+        claim_expires_at = current_time + timedelta(seconds=claim_ttl_seconds)
+
+        stmt = (
+            select(IngestionJob)
+            .where(
+                IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                IngestionJob.attempt_count < IngestionJob.max_attempts,
+                or_(
+                    IngestionJob.dispatched_at.is_(None),
+                    IngestionJob.dispatched_at <= reconcile_cutoff,
+                ),
+                or_(
+                    IngestionJob.dispatch_claim_expires_at.is_(None),
+                    IngestionJob.dispatch_claim_expires_at <= current_time,
+                ),
+            )
+            .order_by(IngestionJob.created_at.asc(), IngestionJob.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        claimed = list(self._db.scalars(stmt).all())
+        for job in claimed:
+            job.dispatch_claimed_by = dispatcher_id
+            job.dispatch_claim_expires_at = claim_expires_at
+        if claimed:
+            self._db.flush()
+        return claimed
+
+    def complete_dispatch_claim(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        dispatcher_id: str,
+        celery_task_id: str,
+        dispatched_at: datetime | None = None,
+    ) -> bool:
+        """Record Celery dispatch completion while verifying the caller still holds the lease."""
+        now = dispatched_at or _utcnow()
+        result = self._db.execute(
+            update(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.id == job_id,
+                IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                IngestionJob.dispatch_claimed_by == dispatcher_id,
+            )
+            .values(
+                dispatched_at=now,
+                celery_task_id=celery_task_id,
+                dispatch_claimed_by=None,
+                dispatch_claim_expires_at=None,
+            )
+        )
+        self._db.flush()
+        return bool(result.rowcount)
+
+    def release_dispatch_claim(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        dispatcher_id: str,
+        now: datetime | None = None,
+        backoff_seconds: int = 5,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        """Release a dispatch lease cleanly with backoff when broker dispatch fails."""
+        current_time = now or _utcnow()
+        next_eligible = current_time + timedelta(seconds=backoff_seconds)
+        values: dict[str, object] = {
+            "dispatch_claimed_by": None,
+            "dispatch_claim_expires_at": next_eligible,
+        }
+        if error_code is not None:
+            values["error_code"] = error_code
+        if error_message is not None:
+            values["error_message"] = error_message
+
+        result = self._db.execute(
+            update(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.id == job_id,
+                IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                IngestionJob.dispatch_claimed_by == dispatcher_id,
+            )
+            .values(**values)
+        )
+        self._db.flush()
+        return bool(result.rowcount)
+
+    def claim_for_running(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        celery_task_id: str | None = None,
+        now: datetime | None = None,
+        stale_timeout_seconds: int = 300,
+    ) -> tuple[str, IngestionJob | None]:
+        """Atomically claim a queued (or stale running) job for worker execution.
+
+        Returns one of:
+        - ("claimed", job)
+        - ("already_terminal", job)
+        - ("already_running", job)
+        - ("retry_exhausted", job)
+        - ("missing", None)
+        """
+        current_time = now or _utcnow()
+        job = self._db.scalar(
+            select(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.id == job_id,
+            )
+            .with_for_update()
+        )
+        if job is None:
+            return "missing", None
+
+        if job.status in {
+            IngestionJobStatus.COMPLETED.value,
+            IngestionJobStatus.PARTIAL.value,
+            IngestionJobStatus.FAILED.value,
+            IngestionJobStatus.CANCELLED.value,
+        }:
+            return "already_terminal", job
+
+        stale_cutoff = current_time - timedelta(seconds=stale_timeout_seconds)
+        if job.status == IngestionJobStatus.RUNNING.value:
+            heartbeat = job.last_heartbeat_at or job.started_at or job.updated_at
+            if heartbeat is not None and heartbeat > stale_cutoff:
+                return "already_running", job
+
+        if job.attempt_count >= job.max_attempts:
+            job.status = IngestionJobStatus.FAILED.value
+            job.error_code = job.error_code or "retry_exhausted"
+            job.error_message = (
+                job.error_message
+                or "Ingestion job exceeded maximum retry attempts."
+            )
+            job.completed_at = current_time
+            job.last_heartbeat_at = current_time
+            job.dispatch_claimed_by = None
+            job.dispatch_claim_expires_at = None
+            self._db.flush()
+            return "retry_exhausted", job
+
+        job.status = IngestionJobStatus.RUNNING.value
+        job.attempt_count += 1
+        job.started_at = job.started_at or current_time
+        job.last_heartbeat_at = current_time
+        job.dispatch_claimed_by = None
+        job.dispatch_claim_expires_at = None
+        if celery_task_id is not None:
+            job.celery_task_id = celery_task_id
+        self._db.flush()
+        return "claimed", job
+
+    def update_progress_heartbeat(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        total_items: int | None = None,
+        processed_items: int | None = None,
+        skipped_items: int | None = None,
+        failed_items: int | None = None,
+        target_commit_sha: str | None = None,
+        now: datetime | None = None,
+    ) -> IngestionJob | None:
+        """Persist incremental batch progress and worker heartbeat timestamp."""
+        job = self.get_by_id(organization_id, job_id)
+        if job is None or job.status != IngestionJobStatus.RUNNING.value:
+            return None
+
+        if total_items is not None:
+            job.total_items = total_items
+        if processed_items is not None:
+            job.processed_items = processed_items
+        if skipped_items is not None:
+            job.skipped_items = skipped_items
+        if failed_items is not None:
+            job.failed_items = failed_items
+        if target_commit_sha is not None:
+            job.target_commit_sha = target_commit_sha
+        job.last_heartbeat_at = now or _utcnow()
+        self._db.flush()
+        return job
+
+    def schedule_retry(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        delay_seconds: int,
+        error_code: str,
+        error_message: str,
+        now: datetime | None = None,
+        queued_via_celery: bool = True,
+    ) -> IngestionJob | None:
+        """Requeue a failed attempt cleanly while tracking retry delay and diagnostics."""
+        current_time = now or _utcnow()
+        job = self.get_by_id(organization_id, job_id)
+        if job is None:
+            return None
+
+        job.status = IngestionJobStatus.QUEUED.value
+        job.error_code = error_code
+        job.error_message = error_message
+        job.dispatch_claimed_by = None
+        if queued_via_celery:
+            # Allow Celery countdown to execute; dispatcher recovers after countdown + grace.
+            job.dispatched_at = current_time
+            job.dispatch_claim_expires_at = current_time + timedelta(seconds=delay_seconds + 30)
+        else:
+            job.dispatched_at = None
+            job.dispatch_claim_expires_at = current_time + timedelta(seconds=delay_seconds)
+        job.last_heartbeat_at = current_time
+        self._db.flush()
+        return job
+
+    def recover_stale_running_jobs(
+        self,
+        *,
+        now: datetime | None = None,
+        stale_timeout_seconds: int = 300,
+        limit: int = 20,
+    ) -> tuple[int, int]:
+        """Requeue stale running jobs or fail them once retry limits are exhausted."""
+        current_time = now or _utcnow()
+        cutoff = current_time - timedelta(seconds=stale_timeout_seconds)
+
+        stale_jobs = list(
+            self._db.scalars(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.status == IngestionJobStatus.RUNNING.value,
+                    func.coalesce(
+                        IngestionJob.last_heartbeat_at,
+                        IngestionJob.started_at,
+                        IngestionJob.updated_at,
+                    )
+                    <= cutoff,
+                )
+                .order_by(IngestionJob.created_at.asc())
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            ).all()
+        )
+
+        requeued = 0
+        failed = 0
+        for job in stale_jobs:
+            if job.attempt_count < job.max_attempts:
+                job.status = IngestionJobStatus.QUEUED.value
+                job.dispatched_at = None
+                job.dispatch_claimed_by = None
+                job.dispatch_claim_expires_at = None
+                job.error_code = "stale_job_recovered"
+                job.error_message = "Worker heartbeat timed out; job requeued for recovery."
+                requeued += 1
+            else:
+                job.status = IngestionJobStatus.FAILED.value
+                job.completed_at = current_time
+                job.last_heartbeat_at = current_time
+                job.dispatch_claimed_by = None
+                job.dispatch_claim_expires_at = None
+                job.error_code = "retry_exhausted"
+                job.error_message = (
+                    "Ingestion job exceeded maximum retry attempts after worker timeout."
+                )
+                if job.repository_id is not None:
+                    self._db.execute(
+                        update(Repository)
+                        .where(
+                            Repository.organization_id == job.organization_id,
+                            Repository.id == job.repository_id,
+                            Repository.index_status == RepositoryIndexStatus.INDEXING.value,
+                        )
+                        .values(
+                            index_status=RepositoryIndexStatus.FAILED.value,
+                            last_error_message=job.error_message,
+                        )
+                    )
+                failed += 1
+
+        # Also fail any queued jobs that somehow hit attempt_count >= max_attempts cleanly.
+        exhausted_queued = list(
+            self._db.scalars(
+                select(IngestionJob)
+                .where(
+                    and_(
+                        IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                        IngestionJob.attempt_count >= IngestionJob.max_attempts,
+                    )
+                )
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            ).all()
+        )
+        for job in exhausted_queued:
+            job.status = IngestionJobStatus.FAILED.value
+            job.completed_at = current_time
+            job.dispatch_claimed_by = None
+            job.dispatch_claim_expires_at = None
+            job.error_code = job.error_code or "retry_exhausted"
+            job.error_message = job.error_message or "Ingestion job exhausted retry budget."
+            if job.repository_id is not None:
+                self._db.execute(
+                    update(Repository)
+                    .where(
+                        Repository.organization_id == job.organization_id,
+                        Repository.id == job.repository_id,
+                        Repository.index_status == RepositoryIndexStatus.INDEXING.value,
+                    )
+                    .values(
+                        index_status=RepositoryIndexStatus.FAILED.value,
+                        last_error_message=job.error_message,
+                    )
+                )
+            failed += 1
+
+        if stale_jobs or exhausted_queued:
+            self._db.flush()
+        return requeued, failed

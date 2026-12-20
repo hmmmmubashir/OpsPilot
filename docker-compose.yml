@@ -39,9 +39,91 @@ services:
     networks:
       - opspilot-net
 
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: opspilot-api
+    profiles: ["app"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      STORAGE_LOCAL_ROOT: /app/.local_storage
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - opspilot_storage:/app/.local_storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - opspilot-net
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: opspilot-worker
+    profiles: ["app"]
+    restart: unless-stopped
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      STORAGE_LOCAL_ROOT: /app/.local_storage
+    volumes:
+      - opspilot_storage:/app/.local_storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - opspilot-net
+
+  dispatcher:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: opspilot-dispatcher
+    profiles: ["app"]
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.dispatcher"]
+    stop_grace_period: 15s
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      STORAGE_LOCAL_ROOT: /app/.local_storage
+    volumes:
+      - opspilot_storage:/app/.local_storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - opspilot-net
+
 volumes:
   opspilot_pgdata:
   opspilot_redisdata:
+  opspilot_storage:
 
 networks:
   opspilot-net:

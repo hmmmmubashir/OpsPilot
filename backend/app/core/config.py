@@ -50,6 +50,22 @@ class Settings(BaseSettings):
     redis_port: int = 6379
     redis_db: int = 0
 
+    # Celery worker & PostgreSQL-backed durable dispatcher settings
+    celery_broker_db: int = Field(default=1, ge=0, le=15)
+    celery_broker_url: str | None = Field(default=None, repr=False)
+    celery_task_always_eager: bool = False
+    celery_worker_concurrency: int = Field(default=2, ge=1, le=16)
+    celery_task_soft_time_limit_seconds: int = Field(default=600, ge=30, le=7200)
+    celery_task_time_limit_seconds: int = Field(default=660, ge=60, le=7200)
+    ingestion_blob_concurrency: int = Field(default=4, ge=1, le=16)
+    ingestion_db_batch_size: int = Field(default=50, ge=1, le=500)
+    ingestion_dispatcher_poll_interval_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
+    ingestion_dispatcher_claim_ttl_seconds: int = Field(default=30, ge=5, le=600)
+    ingestion_dispatch_reconcile_timeout_seconds: int = Field(default=60, ge=10, le=3600)
+    ingestion_stale_job_timeout_seconds: int = Field(default=300, ge=30, le=7200)
+    ingestion_tree_max_dirs: int = Field(default=500, ge=10, le=10000)
+    ingestion_tree_max_entries: int = Field(default=20000, ge=100, le=100000)
+
     # Authentication & security settings
     auth_jwt_secret_key: str = Field(default="", repr=False)
     auth_csrf_secret_key: str = Field(default="", repr=False)
@@ -108,6 +124,14 @@ class Settings(BaseSettings):
     ingestion_max_repo_total_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
     ingestion_version_retention_limit: int = Field(default=5, ge=1, le=100)
     ingestion_preview_max_chars: int = Field(default=4000, ge=256, le=20_000)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def resolved_celery_broker_url(self) -> str:
+        """Return explicit Celery Redis broker URL targeting an isolated Redis DB index."""
+        if self.celery_broker_url:
+            return self.celery_broker_url
+        return f"redis://{self.redis_host}:{self.redis_port}/{self.celery_broker_db}"
 
     @computed_field  # type: ignore[prop-decorator]
     @property

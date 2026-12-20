@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 import jwt
@@ -117,6 +117,42 @@ class GitHubRepositoryNotAccessibleError(GitHubAPIError):
 
     code = "github_repository_not_accessible"
     http_status = 404
+
+
+class GitHubBlobTooLargeError(GitHubAPIError):
+    """Raised when a repository Git blob exceeds configured maximum file size."""
+
+    code = "github_blob_too_large"
+    http_status = 422
+
+
+@dataclass(frozen=True)
+class GitHubBranchHead:
+    """Authoritative branch HEAD commit and root tree SHA."""
+
+    branch: str
+    commit_sha: str
+    tree_sha: str
+
+
+@dataclass(frozen=True)
+class GitHubTreeEntry:
+    """Single node returned by GitHub Git Trees API."""
+
+    path: str
+    mode: str
+    entry_type: str
+    sha: str
+    size: int
+
+
+@dataclass(frozen=True)
+class GitHubTreeResult:
+    """Parsed response from GitHub Git Trees API."""
+
+    sha: str
+    entries: list[GitHubTreeEntry]
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -333,7 +369,7 @@ class GitHubAppClient:
                 raise GitHubInvalidAppJWTError(
                     "GitHub rejected the App JWT authentication credential."
                 )
-            if auth_mode == "installation_token":
+            if auth_mode in ("installation_token", "installation_repo_resource"):
                 raise GitHubTokenExpiredError(
                     "GitHub installation access token was rejected or expired."
                 )
@@ -343,6 +379,10 @@ class GitHubAppClient:
             if auth_mode in ("app_jwt", "installation_token"):
                 raise GitHubInstallationRevokedError(
                     "GitHub App installation was uninstalled or is no longer accessible."
+                )
+            if auth_mode == "installation_repo_resource":
+                raise GitHubRepositoryNotAccessibleError(
+                    "GitHub repository, branch, tree, or blob was not found or is inaccessible."
                 )
             raise GitHubAPIError("Requested GitHub resource was not found.")
 
@@ -625,6 +665,165 @@ class GitHubAppClient:
         raise GitHubRepositoryNotAccessibleError(
             "Repository was not found or is not accessible through this GitHub installation."
         )
+
+    def get_branch_head(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        branch: str,
+    ) -> GitHubBranchHead:
+        """Resolve a repository branch HEAD commit SHA and its root Git tree SHA."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        safe_branch = quote(branch, safe="")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/branches/{safe_branch}",
+            headers={
+                "Authorization": f"Bearer {installation_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected branch payload from GitHub.")
+        commit_obj = payload.get("commit")
+        if not isinstance(commit_obj, dict):
+            raise GitHubUpstreamServerError("GitHub branch payload omitted commit metadata.")
+        commit_sha = commit_obj.get("sha")
+        nested_commit = commit_obj.get("commit")
+        tree_obj = nested_commit.get("tree") if isinstance(nested_commit, dict) else None
+        tree_sha = tree_obj.get("sha") if isinstance(tree_obj, dict) else None
+        if not isinstance(commit_sha, str) or not commit_sha:
+            raise GitHubUpstreamServerError("GitHub branch payload omitted commit SHA.")
+        if not isinstance(tree_sha, str) or not tree_sha:
+            raise GitHubUpstreamServerError("GitHub branch payload omitted root tree SHA.")
+        return GitHubBranchHead(branch=branch, commit_sha=commit_sha, tree_sha=tree_sha)
+
+    def get_git_tree(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        tree_sha: str,
+        recursive: bool = True,
+    ) -> GitHubTreeResult:
+        """Retrieve a repository Git tree (recursive or single-level) read-only."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        safe_sha = quote(tree_sha, safe="")
+        suffix = "?recursive=1" if recursive else ""
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/trees/{safe_sha}{suffix}",
+            headers={
+                "Authorization": f"Bearer {installation_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("tree"), list):
+            raise GitHubUpstreamServerError("Unexpected Git tree payload from GitHub.")
+
+        entries: list[GitHubTreeEntry] = []
+        for raw in payload["tree"]:
+            if not isinstance(raw, dict):
+                continue
+            path = raw.get("path")
+            entry_type = raw.get("type")
+            sha = raw.get("sha")
+            if (
+                not isinstance(path, str)
+                or not isinstance(entry_type, str)
+                or not isinstance(sha, str)
+            ):
+                continue
+            raw_size = raw.get("size", 0)
+            size_val = int(raw_size) if isinstance(raw_size, int) and raw_size >= 0 else 0
+            entries.append(
+                GitHubTreeEntry(
+                    path=path,
+                    mode=str(raw.get("mode", "")),
+                    entry_type=entry_type,
+                    sha=sha,
+                    size=size_val,
+                )
+            )
+
+        return GitHubTreeResult(
+            sha=str(payload.get("sha") or tree_sha),
+            entries=entries,
+            truncated=bool(payload.get("truncated", False)),
+        )
+
+    def get_blob_bytes(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        blob_sha: str,
+        max_bytes: int,
+        expected_size: int | None = None,
+    ) -> bytes:
+        """Retrieve and validate raw Git blob bytes without logging source contents."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        safe_sha = quote(blob_sha, safe="")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/blobs/{safe_sha}",
+            headers={
+                "Authorization": f"Bearer {installation_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected Git blob payload from GitHub.")
+
+        declared_size = payload.get("size")
+        if isinstance(declared_size, int):
+            if declared_size > max_bytes:
+                raise GitHubBlobTooLargeError("GitHub blob exceeds maximum allowed file size.")
+            if expected_size is not None and declared_size != expected_size:
+                raise GitHubUpstreamServerError(
+                    "GitHub blob size metadata did not match tree entry size."
+                )
+
+        encoding = str(payload.get("encoding") or "base64").lower()
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise GitHubUpstreamServerError("GitHub blob response omitted content field.")
+
+        if encoding == "base64":
+            try:
+                raw_bytes = base64.b64decode(content, validate=False)
+            except Exception as exc:
+                raise GitHubUpstreamServerError(
+                    "GitHub returned invalid base64 blob data."
+                ) from exc
+        elif encoding == "utf-8":
+            raw_bytes = content.encode("utf-8")
+        else:
+            raise GitHubUpstreamServerError(f"Unsupported GitHub blob encoding: {encoding}.")
+
+        if len(raw_bytes) > max_bytes:
+            raise GitHubBlobTooLargeError("Decoded GitHub blob exceeds maximum allowed file size.")
+        if expected_size is not None and len(raw_bytes) != expected_size:
+            raise GitHubUpstreamServerError(
+                "Decoded GitHub blob byte length did not match tree entry size."
+            )
+        return raw_bytes
 
     @staticmethod
     def _parse_repository(data: dict[str, Any]) -> GitHubRepositoryMetadata:

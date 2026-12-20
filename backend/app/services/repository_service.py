@@ -74,6 +74,8 @@ def _to_repository_response(record: Repository) -> RepositoryResponse:
         html_url=record.html_url,
         description=record.description,
         index_status=RepositoryIndexStatus(record.index_status),
+        last_indexed_commit_sha=record.last_indexed_commit_sha,
+        last_error_message=record.last_error_message,
         last_synced_at=record.last_synced_at,
         created_at=record.created_at,
         updated_at=record.updated_at,

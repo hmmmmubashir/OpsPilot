@@ -1,0 +1,130 @@
+# OpsPilot Ingestion Workers, Durable Dispatch & Repository Sync Architecture
+
+This guide documents OpsPilot's Task 07 Milestone 2 background worker infrastructure, PostgreSQL-backed durable job dispatcher, GitHub Trees/Blobs synchronization pipeline, local Windows vs. Docker workflows, and Java/Spring Boot architecture parallels.
+
+---
+
+## 1. Celery & Redis Architecture
+
+OpsPilot uses **Celery 5 (`celery[redis]`)** backed by local Redis as a pure message broker, while **PostgreSQL remains the single authoritative source of truth** for ingestion job status (`ingestion_jobs`):
+
+- **Broker Isolation**: Redis DB `0` (`REDIS_DB=0`) holds auth rate limits, OAuth PKCE states, and AES-256-GCM encrypted GitHub installation tokens. Redis DB `1` (`CELERY_BROKER_DB=1`) isolates Celery task queues (`queue="ingestion"`).
+- **No Redis Result Backend**: `result_backend=None` and `task_ignore_result=True` eliminate split-brain status between Redis and PostgreSQL.
+- **At-Least-Once Durability**:
+  - `task_acks_late=True` and `task_reject_on_worker_lost=True`: A message is only acknowledged after execution finishes cleanly, or re-delivered if a worker dies mid-flight.
+  - `worker_prefetch_multiplier=1`: Prevents one worker from hoarding multiple long-running repository sync tasks.
+  - `task_serializer="json"` & `accept_content=["json"]`: Safe, inspectable wire format without Pickle deserialization risk.
+  - Soft (`600s`) and hard (`660s`) time limits prevent runaway tasks from blocking workers permanently.
+
+---
+
+## 2. PostgreSQL-Backed Durable Dispatcher & Job Lifecycle
+
+A common distributed-systems failure is committing a DB row and crashing before Redis receives the message (leaving a job stuck `queued` forever). OpsPilot eliminates this using **PostgreSQL-first commit + `SKIP LOCKED` lease recovery**:
+
+```text
+  API Request (POST .../sync)
+       │
+       ▼  1. Commit IngestionJob (status='queued', dispatched_at=NULL, force_sync=...)
+  PostgreSQL (ingestion_jobs) ◄──────────────────────────────────────────┐
+       │                                                                 │
+       ├──► 2. Best-effort immediate enqueue (dispatch_committed_job_best_effort)
+       │                                                                 │
+       └──► 3. Durable Dispatcher loop (app.workers.dispatcher)          │
+               ├─ Phase 1: recover_stale_running_jobs()                  │
+               │     - Requeue stale 'running' jobs (heartbeat expired)  │
+               │     - Mark 'failed' ('retry_exhausted') if max reached  │
+               ├─ Phase 2: SELECT ... FOR UPDATE SKIP LOCKED             │
+               │     - Claims queued jobs lacking dispatched_at OR whose │
+               │       claim lease / reconcile timeout expired           │
+               │     - Sets dispatch_claimed_by + expires_at, COMMITS!   │
+               └─ Phase 3: Enqueue to Celery outside DB locks            │
+                     - Success → clears lease, records dispatched_at     │
+                     - Failure → releases lease with backoff; stays safe ┘
+```
+
+### Idempotent Worker Execution
+Because Celery and crash recovery provide **at-least-once delivery**, `RepositorySyncExecutor.execute_sync_job` runs `claim_for_running` (`SELECT ... FOR UPDATE`):
+- Terminal jobs (`completed`, `partial`, `failed`, `cancelled`) return `"already_terminal"` cleanly (no-op).
+- Freshly heartbeating `running` jobs return `"already_running"`.
+- Eligible jobs increment `attempt_count`, record `started_at`/`last_heartbeat_at`, and check repository/job existence before committing every batch (`ingestion_db_batch_size=50`).
+- Transient upstream errors (`GitHubRateLimitError`, `GitHubNetworkError`, `GitHubUpstreamServerError`) schedule bounded exponential backoff (`min(5 * 2^(attempt-1), 300)` or GitHub `Retry-After`) when `attempt_count < max_attempts`, and fail cleanly once `max_attempts` is reached.
+
+---
+
+## 3. GitHub Trees & Blobs Synchronization Pipeline
+
+Rather than cloning full repositories with `git clone` or downloading large repository ZIP archives, OpsPilot synchronizes repositories selectively via GitHub's read-only REST APIs using short-lived tokens scoped strictly to `repository_ids=[github_repo_id]`:
+
+1. **Branch HEAD Check**: `GET /repos/{owner}/{repo}/branches/{default_branch}` returns the authoritative `commit_sha` and root `tree_sha`. If `not job.force_sync` and `repository.last_indexed_commit_sha == commit_sha`, the job completes immediately as a no-op.
+2. **Tree Discovery & Truncated Fallback**: Calls `GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1`. If GitHub returns `truncated: true`, OpsPilot falls back to bounded non-recursive breadth-first traversal (`ingestion_tree_max_dirs`, `ingestion_tree_max_entries`), skipping excluded directories (`.git`, `node_modules`, `.venv`, `dist`, `build`, etc.) *before* fetching their subtrees.
+3. **Security Precedence & Filtering**: Fetches root `.gitignore` (if present), applies immutable security/directory exclusions *before* `.gitignore` rules (so `!.env` cannot override security), enforces allowlisted extensions and file/repo size ceilings.
+4. **Incremental Skip & Bounded Concurrency**: Compares `(file_path, git_blob_sha)` against existing active `Document`/`DocumentVersion` rows in bulk (`get_repo_file_map_with_current_versions`). Unchanged files update `last_seen_commit_sha` without calling the Blobs API. New/modified blobs download concurrently with `ThreadPoolExecutor(max_workers=4)` (`ingestion_blob_concurrency`), verify decoded byte length against tree size, validate strict UTF-8 / NUL-byte absence, normalize line endings, and run `scan_content_for_secrets()` **before** persistence.
+5. **Historical Replay & Retention**:
+   - New content creates `DocumentVersion(version_number=N+1, is_current=True)` atomically after clearing previous `is_current=True`.
+   - Unchanged content (even during `force=True`) updates `last_seen_commit_sha` without duplicating rows.
+   - Files removed from the Git tree transition `Document.status = 'deleted'` while preserving historical versions.
+   - `prune_unpinned_versions` enforces `ingestion_version_retention_limit=5` without pruning `is_pinned=True` investigation evidence versions.
+   - Explicit repository unlinking (`DELETE .../repositories/{repo_id}`) triggers PostgreSQL `ON DELETE CASCADE` to immediately erase private source copies (`documents`, `document_versions`, `ingestion_jobs`) per ADR-0007 and ADR-0008.
+
+---
+
+## 4. Running Locally: Two Supported Modes
+
+### Mode A: Native Windows Development
+
+1. Start PostgreSQL + Redis infrastructure only:
+   ```powershell
+   docker compose up -d
+   ```
+2. Run FastAPI (Terminal 1, from `backend\`):
+   ```powershell
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+3. Run Celery Worker with `--pool=solo` (Terminal 2, from `backend\`):
+   ```powershell
+   .\.venv\Scripts\celery.exe -A app.workers.celery_app worker --pool=solo --loglevel=INFO -Q ingestion
+   ```
+4. Run Durable PostgreSQL Dispatcher (Terminal 3, from `backend\`):
+   ```powershell
+   .\.venv\Scripts\python.exe -m app.workers.dispatcher
+   ```
+5. Run Vite Frontend (Terminal 4, from `frontend\`):
+   ```powershell
+   npm.cmd run dev
+   ```
+
+All backend Python processes resolve `STORAGE_LOCAL_ROOT=.local_storage` to `backend\.local_storage`.
+
+### Mode B: Full Docker Application Mode
+
+Stop any native API/worker/dispatcher running on host port `8000`, then start the full stack with the `app` Compose profile:
+
+```powershell
+docker compose --profile app up -d --build
+```
+
+All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) mount the shared named volume `opspilot_storage` at `/app/.local_storage` with `STORAGE_LOCAL_ROOT=/app/.local_storage`, and connect over `opspilot-net` (`POSTGRES_HOST=postgres`, `REDIS_HOST=redis`), while keeping Postgres/Redis bound only to `127.0.0.1`.
+
+---
+
+## 5. Spring Boot Comparison & Interview Q&A
+
+| Concept | Java / Spring Boot Equivalent | OpsPilot (Python / FastAPI / Celery) |
+|---|---|---|
+| Async Worker Queue | `@Async` / Spring AMQP (`@RabbitListener`) / Kafka | Celery + Redis (`task_acks_late=True`, JSON serializer) |
+| Transactional Outbox / Dispatcher | `@Scheduled` + `SELECT ... FOR UPDATE SKIP LOCKED` outbox poller | `IngestionDispatcher` (`claim_jobs_for_dispatch` + `SKIP LOCKED`) |
+| Optimistic/Pessimistic Locking | `@Lock(PESSIMISTIC_WRITE)` / JPA `@Version` | `SELECT ... WITH FOR UPDATE` (`claim_for_running`, `add_new_version`) |
+| Thread Pool Concurrency | `ExecutorService` / `CompletableFuture` | `concurrent.futures.ThreadPoolExecutor(max_workers=4)` |
+| Configuration Management | `@ConfigurationProperties` (`application.yml`) | Pydantic `BaseSettings` (`app.core.config.Settings`) |
+
+### Key Interview Questions & Answers
+
+1. **Why pair Celery with a PostgreSQL-backed dispatcher instead of calling `.delay()` directly inside the HTTP handler alone?**
+   - Calling `.delay()` after `db.commit()` creates a dual-write gap: if the API process crashes or Redis restarts between `commit()` and `send_task()`, the job stays `queued` forever. Committing the job in PostgreSQL first and having a `SKIP LOCKED` dispatcher scan `dispatched_at IS NULL` (plus expired claims and stale `running` heartbeats) guarantees eventual execution—identical to the **Transactional Outbox** pattern in Spring Boot microservices.
+2. **Why `FOR UPDATE SKIP LOCKED` in `claim_jobs_for_dispatch`, and why commit the lease before talking to Redis?**
+   - `SKIP LOCKED` allows multiple dispatcher instances to pull disjoint batches without blocking each other. Committing a short lease (`dispatch_claimed_by`, `dispatch_claim_expires_at`) **before** calling Redis avoids holding PostgreSQL connection-pool row locks across potentially slow network I/O or Redis timeouts.
+3. **Why does Celery need `--pool=solo` on native Windows, while Linux Docker uses prefork concurrency?**
+   - Celery's default `prefork` pool relies on POSIX `os.fork()`, which Windows does not support. `--pool=solo` executes tasks sequentially inside the single worker process on Windows, while Linux containers in `docker-compose.yml` use `--concurrency=2`.
+4. **How do you guarantee idempotency when Celery delivers the same task twice?**
+   - Every task runs `claim_for_running` (`FOR UPDATE` row lock): terminal jobs immediately short-circuit, `upsert_repo_file` reuses `(repository_id, file_path)`, and `DocumentVersion` deduplicates by `content_hash` + partial unique index `uq_document_versions_single_current`.

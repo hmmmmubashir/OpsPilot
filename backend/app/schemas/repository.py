@@ -61,6 +61,8 @@ class RepositoryResponse(BaseModel):
     html_url: str
     description: str | None
     index_status: RepositoryIndexStatus
+    last_indexed_commit_sha: str | None = None
+    last_error_message: str | None = None
     last_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime

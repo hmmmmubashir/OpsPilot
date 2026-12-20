@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated
 
+from celery import Celery
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
@@ -30,6 +31,8 @@ from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
 from app.services.repository_service import RepositoryService
+from app.services.repository_sync_service import RepositorySyncService
+from app.workers.celery_app import create_celery_app
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,30 @@ def get_repository_service(
         db=db,
         github_client=github_client,
         token_service=token_service,
+    )
+
+
+def get_celery_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Celery:
+    """Provide a Celery client configured for durable ingestion task dispatch."""
+    return create_celery_app(settings)
+
+
+def get_repository_sync_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    github_client: Annotated[GitHubAppClient, Depends(get_github_client)],
+    token_service: Annotated[GitHubTokenService, Depends(get_github_token_service)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> RepositorySyncService:
+    """Provide a RepositorySyncService wired to PostgreSQL, GitHubAppClient, and Celery."""
+    return RepositorySyncService(
+        db=db,
+        settings=settings,
+        github_client=github_client,
+        token_service=token_service,
+        celery_client=celery_client,
     )
 
 

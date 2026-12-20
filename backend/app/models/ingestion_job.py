@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -116,6 +117,13 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "dispatched_at",
             "created_at",
         ),
+        Index(
+            "ix_ingestion_jobs_dispatch_claim",
+            "status",
+            "dispatch_claim_expires_at",
+            "dispatched_at",
+            "created_at",
+        ),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
@@ -145,6 +153,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         server_default=text("'queued'"),
     )
     target_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    force_sync: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
     total_items: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -182,6 +196,11 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         server_default=text("3"),
     )
     dispatched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    dispatch_claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dispatch_claim_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
