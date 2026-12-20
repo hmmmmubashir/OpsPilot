@@ -16,6 +16,7 @@ from app.core.security import (
     verify_csrf_tokens,
 )
 from app.db.session import get_db
+from app.integrations.github import GitHubAppClient
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.user import User
@@ -23,6 +24,8 @@ from app.repositories.membership_repository import MembershipRepository
 from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.github_token_service import GitHubTokenService
+from app.services.integration_service import IntegrationService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
@@ -65,6 +68,53 @@ def get_project_service(
 ) -> ProjectService:
     """Provide a ProjectService instance scoped to the current request session."""
     return ProjectService(db=db)
+
+
+def get_github_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> GitHubAppClient:
+    """Provide a read-only GitHubAppClient configured from backend settings."""
+    return GitHubAppClient(settings=settings)
+
+
+def get_github_redis_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> object:
+    """Provide a Redis client for GitHub App OAuth states and encrypted token caching."""
+    from redis import Redis
+
+    return Redis(
+        host=settings.redis_host,
+        port=settings.redis_port,
+        db=settings.redis_db,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
+
+
+def get_integration_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    github_client: Annotated[GitHubAppClient, Depends(get_github_client)],
+    redis_client: Annotated[object, Depends(get_github_redis_client)],
+) -> IntegrationService:
+    """Provide an IntegrationService wired to DB, Redis, and GitHubAppClient."""
+    from redis import Redis
+
+    resolved_redis = redis_client if isinstance(redis_client, Redis) else None
+    token_service = GitHubTokenService(
+        settings=settings,
+        github_client=github_client,
+        redis_client=resolved_redis,
+    )
+    return IntegrationService(
+        db=db,
+        settings=settings,
+        github_client=github_client,
+        redis_client=resolved_redis,
+        token_service=token_service,
+    )
 
 
 def verify_csrf(

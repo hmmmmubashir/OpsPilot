@@ -30,6 +30,8 @@ npm-debug.log*
 *.pem
 *.key
 *.crt
+.secrets/
+backend/.secrets/
 
 # Editor / OS
 .DS_Store

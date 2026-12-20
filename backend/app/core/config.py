@@ -71,6 +71,31 @@ class Settings(BaseSettings):
     auth_register_rate_limit: int = Field(default=5, ge=1, le=1000)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
 
+    # Frontend redirect base URL
+    frontend_base_url: str = "http://127.0.0.1:5173"
+
+    # GitHub App settings (least-privilege installation-based integration)
+    github_app_id: str | None = None
+    github_app_slug: str | None = None
+    github_app_client_id: str | None = None
+    github_app_client_secret: str | None = Field(default=None, repr=False)
+    github_app_private_key: str | None = Field(default=None, repr=False)
+    github_app_private_key_path: str | None = None
+    github_app_setup_url: str = (
+        "http://127.0.0.1:8000/api/v1/integrations/github/installation-callback"
+    )
+    github_app_oauth_callback_url: str = (
+        "http://127.0.0.1:8000/api/v1/integrations/github/oauth-callback"
+    )
+    github_api_base_url: str = "https://api.github.com"
+    github_oauth_base_url: str = "https://github.com"
+    github_state_ttl_seconds: int = Field(default=600, ge=60, le=1800)
+    github_http_timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+
+    # AES-256-GCM integration token/secret encryption (supports key rotation)
+    integration_encryption_key: str | None = Field(default=None, repr=False)
+    integration_encryption_previous_keys: list[str] = Field(default_factory=list, repr=False)
+
     def build_database_url(self, database_name: str) -> URL:
         """Build a PostgreSQL psycopg connection URL safely without string interpolation."""
         return URL.create(

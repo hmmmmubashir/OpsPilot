@@ -1,0 +1,548 @@
+"""Read-only GitHub App HTTP adapter, RS256 App JWT builder, PKCE helpers, and error taxonomy."""
+
+import base64
+import hashlib
+import logging
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
+
+
+class GitHubAPIError(Exception):
+    """Base error for sanitized GitHub App and upstream API failures."""
+
+    code: str = "github_upstream_error"
+    http_status: int = 502
+
+
+class GitHubConfigurationError(GitHubAPIError):
+    """Raised when GitHub App credentials or private key are missing/invalid."""
+
+    code = "github_not_configured"
+    http_status = 503
+
+
+class GitHubInvalidAppJWTError(GitHubAPIError):
+    """Raised when GitHub rejects the App's RS256 JWT (must not revoke installations)."""
+
+    code = "github_invalid_app_jwt"
+    http_status = 502
+
+
+class GitHubTokenExpiredError(GitHubAPIError):
+    """Raised when an installation access token receives 401 Unauthorized."""
+
+    code = "github_token_expired"
+    http_status = 401
+
+
+class GitHubInstallationRevokedError(GitHubAPIError):
+    """Raised when an installation was uninstalled or removed on GitHub (404)."""
+
+    code = "github_installation_revoked"
+    http_status = 409
+
+
+class GitHubInstallationSuspendedError(GitHubAPIError):
+    """Raised when an organization/user suspended the GitHub App installation."""
+
+    code = "github_installation_suspended"
+    http_status = 409
+
+
+class GitHubInsufficientPermissionsError(GitHubAPIError):
+    """Raised when GitHub denies access or required read-only scopes are absent."""
+
+    code = "github_insufficient_permissions"
+    http_status = 403
+
+
+class GitHubRateLimitError(GitHubAPIError):
+    """Base class for primary and secondary GitHub rate limits."""
+
+    http_status = 429
+
+    def __init__(self, message: str, retry_after_seconds: int = 60) -> None:
+        self.retry_after_seconds = max(1, retry_after_seconds)
+        super().__init__(message)
+
+
+class GitHubPrimaryRateLimitError(GitHubRateLimitError):
+    """Raised when GitHub X-RateLimit-Remaining reaches 0."""
+
+    code = "github_primary_rate_limit"
+
+
+class GitHubSecondaryRateLimitError(GitHubRateLimitError):
+    """Raised when GitHub triggers abuse/secondary rate limiting."""
+
+    code = "github_secondary_rate_limit"
+
+
+class GitHubUpstreamServerError(GitHubAPIError):
+    """Raised when GitHub returns HTTP 5xx."""
+
+    code = "github_upstream_server_error"
+    http_status = 502
+
+
+class GitHubNetworkError(GitHubAPIError):
+    """Raised on network timeouts or transport connectivity errors."""
+
+    code = "github_network_error"
+    http_status = 503
+
+
+class GitHubOAuthExchangeError(GitHubAPIError):
+    """Raised when OAuth code exchange returns an error (even on HTTP 200)."""
+
+    code = "github_oauth_exchange_failed"
+    http_status = 400
+
+
+@dataclass(frozen=True)
+class GitHubInstallationMetadata:
+    """Authoritative GitHub App installation metadata returned by GitHub."""
+
+    installation_id: int
+    app_id: int | None
+    account_id: int
+    account_login: str
+    account_type: str
+    repository_selection: str
+    permissions: dict[str, str]
+    suspended_at: datetime | None
+
+
+@dataclass(frozen=True)
+class GitHubInstallationToken:
+    """Ephemeral installation access token minted by GitHub (opaque string)."""
+
+    token: str
+    expires_at: datetime
+    permissions: dict[str, str]
+
+
+def generate_pkce_verifier() -> str:
+    """Generate a high-entropy RFC 7636 PKCE code verifier (43..128 chars)."""
+    return secrets.token_urlsafe(64)
+
+
+def compute_pkce_s256_challenge(code_verifier: str) -> str:
+    """Calculate the unpadded base64url SHA-256 PKCE S256 challenge."""
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _parse_github_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 GitHub timestamp safely into UTC datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _compute_retry_after(headers: httpx.Headers) -> int:
+    """Extract Retry-After or X-RateLimit-Reset seconds cleanly."""
+    retry_after_raw = headers.get("retry-after")
+    if retry_after_raw and retry_after_raw.isdigit():
+        return max(1, int(retry_after_raw))
+
+    reset_raw = headers.get("x-ratelimit-reset")
+    if reset_raw and reset_raw.isdigit():
+        delta = int(reset_raw) - int(datetime.now(UTC).timestamp())
+        return max(1, delta)
+    return 60
+
+
+def _extract_github_message(response: httpx.Response) -> str:
+    """Safely extract message string from a GitHub error JSON response."""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+            return payload["message"]
+    except Exception:
+        pass
+    return ""
+
+
+class GitHubAppClient:
+    """Strictly read-only GitHub App integration client (zero write endpoints)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._settings = settings
+        self._transport = transport
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=self._settings.github_http_timeout_seconds,
+            transport=self._transport,
+            follow_redirects=False,
+        )
+
+    def _load_private_key(self) -> RSAPrivateKey:
+        """Load and validate the backend-only GitHub App RSA private key."""
+        pem_text: str | None = None
+        if self._settings.github_app_private_key:
+            pem_text = self._settings.github_app_private_key.replace("\\n", "\n")
+        elif self._settings.github_app_private_key_path:
+            key_path = Path(self._settings.github_app_private_key_path)
+            if not key_path.is_file():
+                raise GitHubConfigurationError(
+                    "GitHub App private key file is missing or unreadable."
+                )
+            pem_text = key_path.read_text(encoding="utf-8")
+
+        if not pem_text or not pem_text.strip():
+            raise GitHubConfigurationError("GitHub App private key is not configured.")
+
+        try:
+            loaded = load_pem_private_key(pem_text.encode("utf-8"), password=None)
+        except Exception as exc:
+            raise GitHubConfigurationError(
+                "GitHub App private key is malformed or cannot be parsed."
+            ) from exc
+
+        if not isinstance(loaded, RSAPrivateKey):
+            raise GitHubConfigurationError("GitHub App private key must be an RSA key.")
+        return loaded
+
+    def ensure_app_configured(self) -> None:
+        """Validate all required GitHub App settings before starting flows."""
+        missing: list[str] = []
+        if not self._settings.github_app_id:
+            missing.append("GITHUB_APP_ID")
+        if not self._settings.github_app_slug:
+            missing.append("GITHUB_APP_SLUG")
+        if not self._settings.github_app_client_id:
+            missing.append("GITHUB_APP_CLIENT_ID")
+        if not self._settings.github_app_client_secret:
+            missing.append("GITHUB_APP_CLIENT_SECRET")
+        if missing:
+            raise GitHubConfigurationError(
+                f"GitHub App integration is not configured ({', '.join(missing)} missing)."
+            )
+        self._load_private_key()
+
+    def build_app_jwt(self) -> str:
+        """Mint a short-lived RS256 GitHub App JWT (iat - 60s, exp + 9m)."""
+        if not self._settings.github_app_id:
+            raise GitHubConfigurationError("GITHUB_APP_ID is not configured.")
+        private_key = self._load_private_key()
+        now = datetime.now(UTC)
+        payload = {
+            "iat": int((now - timedelta(seconds=60)).timestamp()),
+            "exp": int((now + timedelta(minutes=9)).timestamp()),
+            "iss": str(self._settings.github_app_id),
+        }
+        return jwt.encode(payload, private_key, algorithm="RS256")
+
+    def build_installation_url(self, state: str) -> str:
+        """Build Stage 1 GitHub App installation URL with opaque single-use state."""
+        if not self._settings.github_app_slug:
+            raise GitHubConfigurationError("GITHUB_APP_SLUG is not configured.")
+        base = self._settings.github_oauth_base_url.rstrip("/")
+        query = urlencode({"state": state})
+        return f"{base}/apps/{self._settings.github_app_slug}/installations/new?{query}"
+
+    def build_oauth_authorize_url(self, *, state: str, code_challenge: str) -> str:
+        """Build Stage 2 GitHub OAuth authorize URL with PKCE S256 parameters."""
+        if not self._settings.github_app_client_id:
+            raise GitHubConfigurationError("GITHUB_APP_CLIENT_ID is not configured.")
+        base = self._settings.github_oauth_base_url.rstrip("/")
+        query = urlencode(
+            {
+                "client_id": self._settings.github_app_client_id,
+                "redirect_uri": self._settings.github_app_oauth_callback_url,
+                "state": state,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        return f"{base}/login/oauth/authorize?{query}"
+
+    def _raise_for_upstream_error(
+        self,
+        response: httpx.Response,
+        *,
+        auth_mode: str,
+    ) -> None:
+        """Classify GitHub HTTP error responses accurately without over-mapping."""
+        status = response.status_code
+        message = _extract_github_message(response)
+        lowered = message.lower()
+
+        if status >= 500:
+            raise GitHubUpstreamServerError(
+                f"GitHub API returned upstream error status {status}."
+            )
+
+        if status == 401:
+            if auth_mode == "app_jwt":
+                raise GitHubInvalidAppJWTError(
+                    "GitHub rejected the App JWT authentication credential."
+                )
+            if auth_mode == "installation_token":
+                raise GitHubTokenExpiredError(
+                    "GitHub installation access token was rejected or expired."
+                )
+            raise GitHubOAuthExchangeError("GitHub rejected the temporary user access token.")
+
+        if status == 404:
+            if auth_mode in ("app_jwt", "installation_token"):
+                raise GitHubInstallationRevokedError(
+                    "GitHub App installation was uninstalled or is no longer accessible."
+                )
+            raise GitHubAPIError("Requested GitHub resource was not found.")
+
+        if status in (403, 429):
+            # Primary rate limit: remaining == 0
+            remaining = response.headers.get("x-ratelimit-remaining")
+            if remaining == "0":
+                retry_after = _compute_retry_after(response.headers)
+                raise GitHubPrimaryRateLimitError(
+                    "GitHub API primary rate limit exceeded.",
+                    retry_after_seconds=retry_after,
+                )
+
+            # Secondary / abuse rate limit
+            if (
+                status == 429
+                or "retry-after" in response.headers
+                or "secondary rate limit" in lowered
+                or "abuse detection" in lowered
+            ):
+                retry_after = _compute_retry_after(response.headers)
+                raise GitHubSecondaryRateLimitError(
+                    "GitHub API secondary rate limit exceeded.",
+                    retry_after_seconds=retry_after,
+                )
+
+            # Suspended installation
+            if "suspended" in lowered:
+                raise GitHubInstallationSuspendedError(
+                    "GitHub App installation is currently suspended."
+                )
+
+            # True permission / access failure (preserve 403, never turn into 429)
+            raise GitHubInsufficientPermissionsError(
+                "GitHub denied access due to insufficient installation or repository permissions."
+            )
+
+        raise GitHubAPIError(f"Unexpected GitHub API response status {status}.")
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        auth_mode: str,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        """Execute a GitHub HTTP call cleanly with classified transport & API errors."""
+        try:
+            with self._new_client() as client:
+                response = client.request(method, url, headers=headers, json=json_body)
+        except httpx.RequestError as exc:
+            raise GitHubNetworkError("Failed to communicate with GitHub API.") from exc
+
+        if response.status_code >= 400:
+            self._raise_for_upstream_error(response, auth_mode=auth_mode)
+
+        try:
+            return response.json()
+        except Exception as exc:
+            raise GitHubUpstreamServerError("GitHub API returned non-JSON payload.") from exc
+
+    def exchange_oauth_code(self, *, code: str, code_verifier: str) -> str:
+        """Exchange Stage 2 authorization code + PKCE verifier for a temporary user token."""
+        if not self._settings.github_app_client_id or not self._settings.github_app_client_secret:
+            raise GitHubConfigurationError("GitHub App OAuth client credentials are missing.")
+
+        url = f"{self._settings.github_oauth_base_url.rstrip('/')}/login/oauth/access_token"
+        form_data = {
+            "client_id": self._settings.github_app_client_id,
+            "client_secret": self._settings.github_app_client_secret,
+            "code": code,
+            "redirect_uri": self._settings.github_app_oauth_callback_url,
+            "code_verifier": code_verifier,
+        }
+        try:
+            with self._new_client() as client:
+                response = client.post(
+                    url,
+                    data=form_data,
+                    headers={"Accept": "application/json"},
+                )
+        except httpx.RequestError as exc:
+            raise GitHubNetworkError("Failed to exchange GitHub authorization code.") from exc
+
+        if response.status_code >= 500:
+            raise GitHubUpstreamServerError(
+                f"GitHub OAuth endpoint failed with status {response.status_code}."
+            )
+        if response.status_code >= 400:
+            raise GitHubOAuthExchangeError("GitHub rejected the authorization code exchange.")
+
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise GitHubOAuthExchangeError("Invalid OAuth token response payload.") from exc
+
+        # GitHub commonly returns HTTP 200 with {"error": "..."} on invalid code/verifier!
+        if not isinstance(payload, dict) or payload.get("error"):
+            err_code = payload.get("error") if isinstance(payload, dict) else "invalid_response"
+            raise GitHubOAuthExchangeError(f"GitHub OAuth exchange error: {err_code}.")
+
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise GitHubOAuthExchangeError("GitHub OAuth response omitted an access token.")
+        return token
+
+    def list_user_installations(self, user_access_token: str) -> list[GitHubInstallationMetadata]:
+        """List installations accessible to the temporary user token across pages."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        headers = {
+            "Authorization": f"Bearer {user_access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        installations: list[GitHubInstallationMetadata] = []
+        page = 1
+        while page <= 20:
+            payload = self._request_json(
+                "GET",
+                f"{base_api}/user/installations?per_page=100&page={page}",
+                headers=headers,
+                auth_mode="user_token",
+            )
+            items = payload.get("installations", []) if isinstance(payload, dict) else []
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if isinstance(item, dict):
+                    installations.append(self._parse_installation(item))
+            total_count = payload.get("total_count")
+            if isinstance(total_count, int) and len(installations) >= total_count:
+                break
+            if len(items) < 100:
+                break
+            page += 1
+        return installations
+
+    def get_installation(self, installation_id: int) -> GitHubInstallationMetadata:
+        """Retrieve authoritative installation details using the GitHub App RS256 JWT."""
+        app_jwt = self.build_app_jwt()
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/app/installations/{installation_id}",
+            headers={
+                "Authorization": f"Bearer {app_jwt}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="app_jwt",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected installation payload from GitHub.")
+        parsed = self._parse_installation(payload)
+        if parsed.suspended_at is not None:
+            raise GitHubInstallationSuspendedError(
+                "GitHub App installation is suspended."
+            )
+        return parsed
+
+    def mint_installation_token(
+        self,
+        installation_id: int,
+        *,
+        repository_ids: list[int] | None = None,
+    ) -> GitHubInstallationToken:
+        """Mint a short-lived least-privilege installation access token."""
+        app_jwt = self.build_app_jwt()
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        body: dict[str, Any] = {
+            "permissions": {
+                "contents": "read",
+                "metadata": "read",
+            }
+        }
+        if repository_ids:
+            body["repository_ids"] = repository_ids
+
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/app/installations/{installation_id}/access_tokens",
+            headers={
+                "Authorization": f"Bearer {app_jwt}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            auth_mode="app_jwt",
+            json_body=body,
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("token"), str):
+            raise GitHubUpstreamServerError(
+                "GitHub failed to return a valid installation access token."
+            )
+        expires_at = _parse_github_datetime(payload.get("expires_at"))
+        if expires_at is None:
+            expires_at = datetime.now(UTC) + timedelta(minutes=55)
+
+        perms_raw = payload.get("permissions")
+        permissions = (
+            {str(k): str(v) for k, v in perms_raw.items()}
+            if isinstance(perms_raw, dict)
+            else {}
+        )
+        return GitHubInstallationToken(
+            token=payload["token"],
+            expires_at=expires_at,
+            permissions=permissions,
+        )
+
+    @staticmethod
+    def _parse_installation(data: dict[str, Any]) -> GitHubInstallationMetadata:
+        """Parse GitHub installation JSON into a strict typed dataclass."""
+        account = data.get("account") or {}
+        if not isinstance(account, dict):
+            account = {}
+        raw_perms = data.get("permissions")
+        permissions = (
+            {str(k): str(v) for k, v in raw_perms.items()}
+            if isinstance(raw_perms, dict)
+            else {}
+        )
+        raw_app_id = data.get("app_id")
+        return GitHubInstallationMetadata(
+            installation_id=int(data["id"]),
+            app_id=int(raw_app_id) if raw_app_id is not None else None,
+            account_id=int(account.get("id", 0)),
+            account_login=str(account.get("login", "")),
+            account_type=str(account.get("type", "User")),
+            repository_selection=str(data.get("repository_selection", "selected")),
+            permissions=permissions,
+            suspended_at=_parse_github_datetime(data.get("suspended_at")),
+        )

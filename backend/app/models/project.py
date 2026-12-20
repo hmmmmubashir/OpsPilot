@@ -20,6 +20,7 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.organization import Organization
+    from app.models.repository import Repository
 
 
 class ProjectStatus(StrEnum):
@@ -70,6 +71,12 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     organization: Mapped["Organization"] = relationship(back_populates="projects")
+    repositories: Mapped[list["Repository"]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        overlaps="organization,repositories",
+    )
 
     def __repr__(self) -> str:
         return (
