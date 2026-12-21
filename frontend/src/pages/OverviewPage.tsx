@@ -1,11 +1,15 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { useQueries } from "@tanstack/react-query";
 import {
   Activity,
   ArrowUpRight,
+  BookOpen,
   ExternalLink,
+  FileText,
   FolderGit2,
   FolderKanban,
+  Loader2,
   Plus,
   RefreshCw,
   SearchCode,
@@ -25,15 +29,22 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusIndicator } from "@/components/ui/status-indicator";
+import { formatDateTime } from "@/features/ingestion/formatters";
+import { IngestionStatusBadge } from "@/features/ingestion/IngestionStatusBadge";
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { CreateProjectDialog } from "@/features/projects/CreateProjectDialog";
 import { ProjectStatusBadge } from "@/features/projects/ProjectStatusBadge";
 import { RepositoryStatusBadge } from "@/features/repositories/RepositoryStatusBadge";
+import { documentKeys, ingestionJobKeys } from "@/hooks/ingestionKeys";
 import { useHealthStatus } from "@/hooks/useHealthStatus";
+import { INGESTION_POLL_INTERVAL_MS } from "@/hooks/useIngestionJobs";
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjects } from "@/hooks/useProjects";
 import { useOrganizationRepositories } from "@/hooks/useRepositories";
 import { env } from "@/lib/env";
+import * as documentService from "@/services/documentService";
+import * as ingestionService from "@/services/ingestionService";
+import { isActiveIngestionStatus, type IngestionJob } from "@/types/ingestion";
 
 const PLACEHOLDER_METRIC_SLOTS = [
   {
@@ -65,11 +76,84 @@ export function OverviewPage() {
     activeOrganization?.role === "admin" ||
     activeOrganization?.role === "member";
 
+  const recentProjects = recentProjectsQuery.data?.items ?? [];
+  const totalProjectCount = recentProjectsQuery.data?.total ?? recentProjects.length;
+  const projectsSubsetCapped = totalProjectCount > recentProjects.length;
+
+  const extractedDocsQueries = useQueries({
+    queries:
+      activeOrgId && recentProjects.length > 0
+        ? recentProjects.map((project) => ({
+            queryKey: documentKeys.projectList(activeOrgId, project.id, {
+              source_type: "uploaded_doc",
+              status: "extracted",
+              limit: 1,
+            }),
+            queryFn: ({ signal }: { signal: AbortSignal }) =>
+              documentService.listProjectDocuments(
+                activeOrgId,
+                project.id,
+                { source_type: "uploaded_doc", status: "extracted", limit: 1 },
+                signal,
+              ),
+            staleTime: 15_000,
+          }))
+        : [],
+  });
+
+  const projectJobQueries = useQueries({
+    queries:
+      activeOrgId && recentProjects.length > 0
+        ? recentProjects.map((project) => ({
+            queryKey: ingestionJobKeys.projectList(activeOrgId, project.id, {
+              limit: 10,
+            }),
+            queryFn: ({ signal }: { signal: AbortSignal }) =>
+              ingestionService.listProjectIngestionJobs(
+                activeOrgId,
+                project.id,
+                { limit: 10 },
+                signal,
+              ),
+            staleTime: 5_000,
+            refetchIntervalInBackground: false as const,
+            refetchInterval: (query: { state: { data?: { items: IngestionJob[] } } }) => {
+              const items = query.state.data?.items;
+              return items?.some((j) => isActiveIngestionStatus(j.status))
+                ? INGESTION_POLL_INTERVAL_MS
+                : false;
+            },
+          }))
+        : [],
+  });
+
   const activeCount = activeProjectsQuery.data?.total;
   const archivedCount = archivedProjectsQuery.data?.total;
-  const recentProjects = recentProjectsQuery.data?.items ?? [];
   const connectedRepoTotal = orgReposQuery.data?.total;
   const recentRepos = orgReposQuery.data?.items ?? [];
+
+  const docsLoading =
+    recentProjectsQuery.isLoading || extractedDocsQueries.some((q) => q.isLoading);
+  const docsErrored =
+    recentProjects.length > 0 && extractedDocsQueries.every((q) => q.isError);
+  const extractedDocsTotal = extractedDocsQueries.reduce(
+    (sum, q) => sum + (q.data?.total ?? 0),
+    0,
+  );
+
+  const jobsLoading =
+    recentProjectsQuery.isLoading || projectJobQueries.some((q) => q.isLoading);
+  const jobsErrored =
+    recentProjects.length > 0 && projectJobQueries.every((q) => q.isError);
+  const allRecentJobs = projectJobQueries
+    .flatMap((q) => q.data?.items ?? [])
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  const activeIngestionJobCount = allRecentJobs.filter((job) =>
+    isActiveIngestionStatus(job.status),
+  ).length;
+  const topRecentJobs = allRecentJobs.slice(0, 6);
+  const projectsById = new Map(recentProjects.map((project) => [project.id, project]));
+  const reposById = new Map(recentRepos.map((repo) => [repo.id, repo]));
 
   return (
     <div className="space-y-6">
@@ -77,7 +161,7 @@ export function OverviewPage() {
         title="Overview Dashboard"
         description={
           activeOrganization
-            ? `Workspace summary for ${activeOrganization.name}. Real project counts, connected repositories, and recent workspaces are live; investigation metrics remain offline until later tasks.`
+            ? `Workspace summary for ${activeOrganization.name}. Live project, repository, documentation, and ingestion telemetry below; investigation metrics await Task 08+.`
             : "Operational readiness and workspace overview. Select or create an organization workspace to manage projects and members."
         }
         badge={
@@ -257,6 +341,62 @@ export function OverviewPage() {
                 )}
                 <p className="mt-1 text-[11px] text-[var(--text-muted)]">
                   Linked via GitHub App installations
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-xs font-medium text-[var(--text-secondary)]">
+                  Extracted Documents
+                </CardTitle>
+                <BookOpen className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              </CardHeader>
+              <CardContent>
+                {docsLoading || orgLoading ? (
+                  <Skeleton className="h-8 w-16" />
+                ) : docsErrored ? (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-muted)]">—</p>
+                ) : (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-primary)]">
+                    {extractedDocsTotal}
+                  </p>
+                )}
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {recentProjects.length === 0
+                    ? "Upload docs inside a project"
+                    : projectsSubsetCapped
+                      ? `Across latest ${recentProjects.length} projects`
+                      : "Uploaded & parsed technical docs"}
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-xs font-medium text-[var(--text-secondary)]">
+                  Active Ingestion Jobs
+                </CardTitle>
+                {activeIngestionJobCount > 0 ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" aria-hidden="true" />
+                ) : (
+                  <Activity className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                )}
+              </CardHeader>
+              <CardContent>
+                {jobsLoading || orgLoading ? (
+                  <Skeleton className="h-8 w-16" />
+                ) : jobsErrored ? (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-muted)]">—</p>
+                ) : (
+                  <p className="font-mono text-2xl font-semibold text-[var(--text-primary)]">
+                    {activeIngestionJobCount}
+                  </p>
+                )}
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {projectsSubsetCapped
+                    ? `Queued or running in latest ${recentProjects.length} projects`
+                    : "Queued or running repo sync & doc extraction"}
                 </p>
               </CardContent>
             </Card>
@@ -450,17 +590,81 @@ export function OverviewPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Recent Activity</CardTitle>
+              <CardTitle>Recent Ingestion Activity</CardTitle>
               <CardDescription>
-                Live investigation runs, repository sync events, and approval actions.
+                Latest repository synchronization and documentation extraction runs across{" "}
+                {projectsSubsetCapped
+                  ? `the most recent ${recentProjects.length} projects in ${activeOrganization?.name ?? "your workspace"}`
+                  : `${activeOrganization?.name ?? "your workspace"}`}
+                . Vector indexing and AI investigations remain offline until later tasks.
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <EmptyState
-                icon={Activity}
-                title="No activity recorded yet"
-                description="Investigation runs and repository indexing events will stream here once workspace workflows are enabled."
-              />
+              {jobsLoading || orgLoading ? (
+                <div className="space-y-2.5">
+                  <Skeleton className="h-12 w-full rounded-md" />
+                  <Skeleton className="h-12 w-full rounded-md" />
+                </div>
+              ) : jobsErrored ? (
+                <div
+                  role="status"
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3 text-xs text-[var(--text-muted)]"
+                >
+                  Unable to load recent ingestion activity right now.
+                </div>
+              ) : topRecentJobs.length === 0 ? (
+                <EmptyState
+                  icon={Activity}
+                  title="No ingestion activity recorded yet"
+                  description="Synchronize a connected repository or upload documentation inside a project to monitor background jobs here."
+                />
+              ) : (
+                <ul className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                  {topRecentJobs.map((job) => {
+                    const project = projectsById.get(job.project_id);
+                    const repo = job.repository_id ? reposById.get(job.repository_id) : undefined;
+                    return (
+                      <li
+                        key={job.id}
+                        className="flex flex-col justify-between gap-2 px-4 py-3 sm:flex-row sm:items-center"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {job.job_type === "repo_sync" ? (
+                              <FolderGit2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                            ) : (
+                              <FileText className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                            )}
+                            <span className="text-xs font-medium text-[var(--text-primary)]">
+                              {job.job_type === "repo_sync"
+                                ? repo?.full_name ?? "Repository Sync"
+                                : "Document Extraction"}
+                            </span>
+                            {project && (
+                              <Link
+                                to={`/projects/${project.id}`}
+                                className="text-[11px] font-medium text-sky-400 hover:text-sky-300"
+                              >
+                                {project.name}
+                              </Link>
+                            )}
+                            <IngestionStatusBadge status={job.status} />
+                          </div>
+                          <p className="font-mono text-[11px] text-[var(--text-muted)]">
+                            {job.processed_items}/{job.total_items} processed
+                            {job.skipped_items > 0 ? ` · ${job.skipped_items} skipped` : ""}
+                            {job.failed_items > 0 ? ` · ${job.failed_items} failed` : ""}
+                            {job.error_message ? ` · ${job.error_message}` : ""}
+                          </p>
+                        </div>
+                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                          {formatDateTime(job.completed_at ?? job.started_at ?? job.created_at)}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </CardContent>
           </Card>
         </>

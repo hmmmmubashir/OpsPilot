@@ -163,3 +163,20 @@ All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) 
    - Upload writes the binary under an opaque UUID key first, then relies on PostgreSQL's partial unique index `uq_documents_project_raw_upload_sha256` inside the DB transaction. If the transaction fails (e.g., concurrent `UniqueViolation`), compensating cleanup immediately deletes the losing blob, and any crash before deletion is swept idempotently by `cleanup_orphaned_project_uploads()` comparing disk keys against PostgreSQL.
 5. **How do you guarantee idempotency when Celery delivers the same extraction or sync task twice?**
    - Every task runs `claim_for_running` (`FOR UPDATE` row lock): terminal jobs immediately short-circuit, `upsert_repo_file` reuses `(repository_id, file_path)`, and `DocumentVersion` deduplicates by `content_hash` + partial unique index `uq_document_versions_single_current`.
+
+---
+
+## 7. Frontend Ingestion & Documentation Architecture (Milestone 4)
+
+1. **Tenant-Scoped TanStack Query Polling & Cache Invalidation**:
+   - All hooks (`useDocuments`, `useIngestionJobs`, `useRepositorySync`) key queries strictly under `["organizations", orgId, "projects", projectId, ...]` (plus repository ID, pagination, and filter parameters), preventing stale cross-tenant leakage during organization switches.
+   - Active job queries (`queued` or `running`) poll PostgreSQL indirectly via FastAPI every `2.5s` (`refetchInterval`), pause when the tab is backgrounded (`refetchIntervalInBackground: false`), and stop automatically once jobs reach a terminal state (`completed`, `partial`, `failed`, `cancelled`).
+   - Transition detection triggers automatic cache invalidation of project documents, connected repositories, synced source file metadata, and organization repository lists when background jobs finish.
+2. **Multipart `FormData` Uploads & Honest Progress**:
+   - `apiClient.ts` detects `FormData` bodies, omits `Content-Type: application/json` so the browser generates the multipart boundary automatically, preserves `credentials: "include"` + `X-CSRF-Token` + `401` refresh retry, and surfaces an honest indeterminate upload indicator (no fabricated percentages).
+   - Client-side extension/size checks mirror backend defaults (`10 MiB`, PDF/DOCX/Markdown/TXT/RST) for immediate feedback, while FastAPI remains authoritative (`413`, `415`, `422`, `409` duplicate SHA-256).
+3. **Safe Previews & Honest Indexing Boundaries**:
+   - `DocumentPreviewDialog` fetches `GET .../documents/{document_id}?include_preview=true` and renders extracted text safely inside `<pre>` without `dangerouslySetInnerHTML`, respecting the `4,000`-character truncation notice and never exposing `raw_storage_key` or filesystem paths.
+   - UI labels reflect **ingested source files** and **extracted** documents accurately without claiming vector indexing or RAG search before Task 08.
+4. **UI RBAC vs. Backend Authority**:
+   - Viewers receive read-only browsing (sync history, ingested file metadata, document list/preview, activity feed); Owners, Admins, and Members see Sync Now, confirmed Force Sync, Upload Document, Delete Document, and job Retry actions, while FastAPI remains the actual security boundary enforcing `403`/`404`/`409`.

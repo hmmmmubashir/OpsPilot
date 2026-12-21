@@ -141,8 +141,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const url = `${env.apiBaseUrl}${normalizedPath}`;
   const method = (options.method ?? "GET").toUpperCase();
 
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   const headers = new Headers(options.headers);
-  if (options.body !== undefined && !headers.has("Content-Type")) {
+  if (options.body !== undefined && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -156,7 +157,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     method,
     credentials: "include",
     headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    body:
+      options.body === undefined
+        ? undefined
+        : isFormData
+          ? (options.body as FormData)
+          : JSON.stringify(options.body),
   });
 
   if (

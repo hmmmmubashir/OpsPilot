@@ -10,8 +10,8 @@ const STATUS_META: Record<
   { variant: BadgeProps["variant"]; label: string }
 > = {
   pending: { variant: "secondary", label: "Pending Indexing" },
-  indexing: { variant: "info", label: "Indexing" },
-  ready: { variant: "success", label: "Indexed" },
+  indexing: { variant: "info", label: "Syncing" },
+  ready: { variant: "success", label: "Synced" },
   failed: { variant: "danger", label: "Failed" },
 };
 

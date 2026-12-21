@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   ExternalLink,
@@ -28,19 +29,30 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  formatDateTime,
+  formatSyncErrorMessage,
+  shortSha,
+} from "@/features/ingestion/formatters";
+import { IngestionStatusBadge } from "@/features/ingestion/IngestionStatusBadge";
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { ConnectRepositoryDialog } from "@/features/repositories/ConnectRepositoryDialog";
 import { RemoveRepositoryDialog } from "@/features/repositories/RemoveRepositoryDialog";
 import { RepositoryStatusBadge } from "@/features/repositories/RepositoryStatusBadge";
+import { ingestionJobKeys, repositorySyncKeys } from "@/hooks/ingestionKeys";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjects } from "@/hooks/useProjects";
-import { useOrganizationRepositories } from "@/hooks/useRepositories";
+import { repositoryKeys, useOrganizationRepositories } from "@/hooks/useRepositories";
+import { useRepositorySyncJob } from "@/hooks/useRepositorySync";
+import { triggerRepositorySync } from "@/services/ingestionService";
+import { isTerminalIngestionStatus } from "@/types/ingestion";
 import type { Repository } from "@/types/repository";
 
 const PAGE_SIZE = 12;
 
 export function RepositoriesPage() {
+  const queryClient = useQueryClient();
   const {
     activeOrganization,
     isLoading: orgLoading,
@@ -57,6 +69,14 @@ export function RepositoriesPage() {
   const [offset, setOffset] = useState(0);
   const [connectOpen, setConnectOpen] = useState(false);
   const [repoToRemove, setRepoToRemove] = useState<Repository | null>(null);
+  const [syncingRepoId, setSyncingRepoId] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [trackedSync, setTrackedSync] = useState<{
+    repoName: string;
+    projectId: string;
+    repoId: string;
+    jobId: string;
+  } | null>(null);
 
   useEffect(() => {
     setSearch("");
@@ -65,7 +85,65 @@ export function RepositoriesPage() {
     setOffset(0);
     setConnectOpen(false);
     setRepoToRemove(null);
+    setSyncingRepoId(null);
+    setSyncError(null);
+    setTrackedSync(null);
   }, [activeOrgId]);
+
+  const trackedJobQuery = useRepositorySyncJob(
+    activeOrgId,
+    trackedSync?.projectId,
+    trackedSync?.repoId ?? null,
+    trackedSync?.jobId ?? null,
+  );
+
+  useEffect(() => {
+    if (!activeOrgId || !trackedSync || !trackedJobQuery.data) return;
+    if (isTerminalIngestionStatus(trackedJobQuery.data.status)) {
+      queryClient.invalidateQueries({ queryKey: repositoryKeys.orgAll(activeOrgId) });
+      queryClient.invalidateQueries({
+        queryKey: repositoryKeys.projectAll(activeOrgId, trackedSync.projectId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: ingestionJobKeys.projectAll(activeOrgId, trackedSync.projectId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: repositorySyncKeys.repoFilesAll(
+          activeOrgId,
+          trackedSync.projectId,
+          trackedSync.repoId,
+        ),
+      });
+    }
+  }, [activeOrgId, trackedSync, trackedJobQuery.data, queryClient]);
+
+  async function handleQuickSync(repo: Repository) {
+    if (!activeOrgId) return;
+    setSyncError(null);
+    setSyncingRepoId(repo.id);
+    try {
+      const job = await triggerRepositorySync(activeOrgId, repo.project_id, repo.id, {
+        force: false,
+      });
+      setTrackedSync({
+        repoName: repo.full_name,
+        projectId: repo.project_id,
+        repoId: repo.id,
+        jobId: job.id,
+      });
+      queryClient.invalidateQueries({ queryKey: repositoryKeys.orgAll(activeOrgId) });
+      queryClient.invalidateQueries({
+        queryKey: ingestionJobKeys.projectAll(activeOrgId, repo.project_id),
+      });
+      queryClient.invalidateQueries({
+        queryKey: repositorySyncKeys.repoJobsAll(activeOrgId, repo.project_id, repo.id),
+      });
+    } catch (error) {
+      setSyncError(formatSyncErrorMessage(error));
+    } finally {
+      setSyncingRepoId(null);
+    }
+  }
 
   const projectsQuery = useProjects(activeOrgId, { limit: 100 });
   const integrationsQuery = useIntegrations(activeOrgId);
@@ -147,7 +225,7 @@ export function RepositoriesPage() {
     <div className="space-y-6">
       <PageHeader
         title="Repositories"
-        description={`Repositories connected to projects inside ${activeOrganization.name}. Source indexing and code chunking will arrive in Task 07.`}
+        description={`Repositories connected to projects inside ${activeOrganization.name}. Start synchronization or open a project to browse ingested source files.`}
         badge={
           <Badge variant="info" className="font-mono">
             {activeOrganization.slug}
@@ -231,6 +309,60 @@ export function RepositoriesPage() {
           ))}
         </select>
       </div>
+
+      {syncError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200"
+        >
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss sync error"
+            onClick={() => setSyncError(null)}
+            className="rounded-sm p-0.5 text-rose-300 hover:text-rose-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {trackedSync && trackedJobQuery.data && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-100"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono font-medium">{trackedSync.repoName}</span>
+            <IngestionStatusBadge status={trackedJobQuery.data.status} />
+            <span className="font-mono text-[11px] text-sky-200/90">
+              {trackedJobQuery.data.processed_items}/{trackedJobQuery.data.total_items} processed
+            </span>
+            {trackedJobQuery.data.error_message && (
+              <span className="text-rose-300">{trackedJobQuery.data.error_message}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              to={`/projects/${trackedSync.projectId}?repo=${trackedSync.repoId}`}
+              className="text-xs font-medium text-sky-300 hover:text-sky-200"
+            >
+              Inspect Sync & Files
+            </Link>
+            <button
+              type="button"
+              aria-label="Dismiss sync banner"
+              onClick={() => setTrackedSync(null)}
+              className="rounded-sm p-0.5 text-sky-300 hover:text-sky-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {reposQuery.isLoading ? (
         <Skeleton className="h-64 w-full rounded-lg" aria-label="Loading connected repositories" />
@@ -381,24 +513,61 @@ export function RepositoriesPage() {
                       </TableCell>
                       <TableCell>
                         <RepositoryStatusBadge status={repo.index_status} />
+                        {repo.last_indexed_commit_sha && (
+                          <p className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
+                            {shortSha(repo.last_indexed_commit_sha)}
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell className="text-xs text-[var(--text-muted)]">
                         {repo.last_synced_at
-                          ? new Date(repo.last_synced_at).toLocaleDateString()
+                          ? formatDateTime(repo.last_synced_at)
                           : "Not synced"}
                       </TableCell>
                       {canModifyRepos && (
                         <TableCell className="text-right">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="text-rose-300 hover:bg-rose-500/10 hover:text-rose-200"
-                            onClick={() => setRepoToRemove(repo)}
-                          >
-                            <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
-                            Disconnect
-                          </Button>
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              aria-label={`Sync Now ${repo.full_name}`}
+                              disabled={
+                                syncingRepoId === repo.id ||
+                                repo.integration_id === null ||
+                                Boolean(
+                                  trackedSync?.repoId === repo.id &&
+                                    trackedJobQuery.data &&
+                                    !isTerminalIngestionStatus(trackedJobQuery.data.status),
+                                )
+                              }
+                              onClick={() => handleQuickSync(repo)}
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${
+                                  syncingRepoId === repo.id ? "animate-spin" : ""
+                                }`}
+                                aria-hidden="true"
+                              />
+                              Sync Now
+                            </Button>
+                            <Link
+                              to={`/projects/${repo.project_id}?repo=${repo.id}`}
+                              className="inline-flex h-8 items-center justify-center rounded-md px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-elevated)] hover:text-[var(--text-primary)]"
+                            >
+                              Files
+                            </Link>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="text-rose-300 hover:bg-rose-500/10 hover:text-rose-200"
+                              onClick={() => setRepoToRemove(repo)}
+                            >
+                              <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                              Disconnect
+                            </Button>
+                          </div>
                         </TableCell>
                       )}
                     </TableRow>

@@ -45,6 +45,8 @@ export interface Repository {
   html_url: string;
   description: string | null;
   index_status: RepositoryIndexStatus;
+  last_indexed_commit_sha?: string | null;
+  last_error_message?: string | null;
   last_synced_at: string | null;
   created_at: string;
   updated_at: string;

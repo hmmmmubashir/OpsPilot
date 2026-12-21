@@ -1,11 +1,12 @@
-import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   Archive,
   ArchiveRestore,
   ArrowLeft,
-  BookOpen,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   FolderGit2,
   Lock,
@@ -30,6 +31,16 @@ import {
 } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  DocumentationSourcesSection,
+} from "@/features/ingestion/DocumentationSourcesSection";
+import {
+  formatDateTime,
+  formatSyncErrorMessage,
+  shortSha,
+} from "@/features/ingestion/formatters";
+import { ProjectIngestionActivityCard } from "@/features/ingestion/ProjectIngestionActivityCard";
+import { RepositorySyncPanel } from "@/features/ingestion/RepositorySyncPanel";
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { DeleteProjectDialog } from "@/features/projects/DeleteProjectDialog";
 import { EditProjectDialog } from "@/features/projects/EditProjectDialog";
@@ -40,6 +51,7 @@ import { RepositoryStatusBadge } from "@/features/repositories/RepositoryStatusB
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjectDetail, useUpdateProject } from "@/hooks/useProjects";
 import { useProjectRepositories } from "@/hooks/useRepositories";
+import { useTriggerRepositorySync } from "@/hooks/useRepositorySync";
 import { ApiClientError } from "@/types/api";
 import type { Repository } from "@/types/repository";
 
@@ -52,6 +64,7 @@ function formatTimestamp(value: string): string {
 
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
   const {
@@ -63,11 +76,23 @@ export function ProjectDetailPage() {
   const projectQuery = useProjectDetail(orgId, projectId);
   const projectReposQuery = useProjectRepositories(orgId, projectId, { limit: 100 });
   const updateMutation = useUpdateProject(orgId ?? "", projectId ?? "");
+  const quickSyncMutation = useTriggerRepositorySync(orgId ?? "", projectId ?? "");
 
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [connectRepoOpen, setConnectRepoOpen] = useState(false);
   const [repoToRemove, setRepoToRemove] = useState<Repository | null>(null);
+  const [quickSyncError, setQuickSyncError] = useState<string | null>(null);
+  const [syncingRepoId, setSyncingRepoId] = useState<string | null>(null);
+  const [expandedRepoId, setExpandedRepoId] = useState<string | null>(() =>
+    searchParams.get("repo"),
+  );
+
+  useEffect(() => {
+    setExpandedRepoId(searchParams.get("repo"));
+    setQuickSyncError(null);
+    setSyncingRepoId(null);
+  }, [orgId, projectId, searchParams]);
 
   if (orgLoading || (orgId && projectQuery.isLoading)) {
     return (
@@ -175,6 +200,19 @@ export function ProjectDetailPage() {
       });
     } catch {
       // Displayed via updateMutation.error
+    }
+  }
+
+  async function handleQuickSync(repo: Repository) {
+    setQuickSyncError(null);
+    setSyncingRepoId(repo.id);
+    try {
+      await quickSyncMutation.mutateAsync({ repoId: repo.id, force: false });
+      setExpandedRepoId(repo.id);
+    } catch (error) {
+      setQuickSyncError(formatSyncErrorMessage(error));
+    } finally {
+      setSyncingRepoId(null);
     }
   }
 
@@ -322,8 +360,8 @@ export function ProjectDetailPage() {
               )}
             </div>
             <CardDescription className="mt-1">
-              GitHub repositories linked to this project. Repository source indexing arrives in Task
-              07.
+              GitHub repositories linked to this project. Synchronize source files, monitor jobs,
+              and browse ingested file metadata.
             </CardDescription>
           </div>
           {canEdit && (
@@ -373,100 +411,173 @@ export function ProjectDetailPage() {
               }
             />
           ) : (
-            <ul className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-              {linkedRepos.map((repo) => (
-                <li
-                  key={repo.id}
-                  className="flex flex-col justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center"
+            <div className="space-y-3">
+              {quickSyncError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200"
                 >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={repo.html_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-[var(--text-primary)] hover:text-sky-300"
-                      >
-                        {repo.full_name}
-                        <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
-                      </a>
-                      <Badge variant="secondary" className="gap-1 text-[10px]">
-                        {repo.is_private ? (
-                          <>
-                            <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                            Private
-                          </>
-                        ) : (
-                          <>
-                            <Unlock className="h-2.5 w-2.5" aria-hidden="true" />
-                            Public
-                          </>
-                        )}
-                      </Badge>
-                      <Badge variant="secondary" className="font-mono text-[10px]">
-                        {repo.default_branch}
-                      </Badge>
-                      <RepositoryStatusBadge status={repo.index_status} />
-                    </div>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      Owner: {repo.owner_name}
-                      {repo.description ? ` · ${repo.description}` : ""}
-                    </p>
-                  </div>
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-400"
+                    aria-hidden="true"
+                  />
+                  <span>{quickSyncError}</span>
+                </div>
+              )}
 
-                  {canEdit && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="self-start text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 sm:self-center"
-                      onClick={() => setRepoToRemove(repo)}
-                    >
-                      <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
-                      Disconnect
-                    </Button>
-                  )}
-                </li>
-              ))}
-            </ul>
+              <ul className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                {linkedRepos.map((repo) => {
+                  const isExpanded = expandedRepoId === repo.id;
+                  const isQuickSyncing = quickSyncMutation.isPending && syncingRepoId === repo.id;
+                  return (
+                    <li key={repo.id}>
+                      <div className="flex flex-col justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <a
+                              href={repo.html_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-[var(--text-primary)] hover:text-sky-300"
+                            >
+                              {repo.full_name}
+                              <ExternalLink className="h-3 w-3 text-[var(--text-muted)]" />
+                            </a>
+                            <Badge variant="secondary" className="gap-1 text-[10px]">
+                              {repo.is_private ? (
+                                <>
+                                  <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                                  Private
+                                </>
+                              ) : (
+                                <>
+                                  <Unlock className="h-2.5 w-2.5" aria-hidden="true" />
+                                  Public
+                                </>
+                              )}
+                            </Badge>
+                            <Badge variant="secondary" className="font-mono text-[10px]">
+                              {repo.default_branch}
+                            </Badge>
+                            <RepositoryStatusBadge status={repo.index_status} />
+                            {repo.last_indexed_commit_sha && (
+                              <Badge variant="secondary" className="font-mono text-[10px]">
+                                {shortSha(repo.last_indexed_commit_sha)}
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Owner: {repo.owner_name}
+                            {repo.last_synced_at
+                              ? ` · Synced ${formatDateTime(repo.last_synced_at)}`
+                              : ""}
+                            {repo.description ? ` · ${repo.description}` : ""}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                          {canEdit && !isExpanded && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={
+                                isQuickSyncing || repo.integration_id === null
+                              }
+                              onClick={() => handleQuickSync(repo)}
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${isQuickSyncing ? "animate-spin" : ""}`}
+                                aria-hidden="true"
+                              />
+                              {isQuickSyncing ? "Queueing..." : "Sync Now"}
+                            </Button>
+                          )}
+
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedRepoId((prev) => (prev === repo.id ? null : repo.id))
+                            }
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                Hide Sync & Files
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                Sync & Files
+                              </>
+                            )}
+                          </Button>
+
+                          {canEdit && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="text-rose-300 hover:bg-rose-500/10 hover:text-rose-200"
+                              onClick={() => setRepoToRemove(repo)}
+                            >
+                              <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                              Disconnect
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <RepositorySyncPanel
+                          orgId={activeOrganization.id}
+                          projectId={project.id}
+                          repository={repo}
+                          canSync={canEdit}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
         </CardContent>
       </Card>
 
-      {/* Honest Future Capability Slots */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Documentation Sources</CardTitle>
-            <CardDescription>
-              Technical specs, runbooks, and architecture docs.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              icon={BookOpen}
-              title="No documentation uploaded yet"
-              description="Markdown, PDF, and plaintext knowledge ingestion will attach directly to this project."
-            />
-          </CardContent>
-        </Card>
+      {/* Functional Documentation Sources Manager */}
+      <DocumentationSourcesSection
+        orgId={activeOrganization.id}
+        projectId={project.id}
+        canModify={canEdit}
+      />
 
-        <Card>
-          <CardHeader>
-            <CardTitle>Investigations</CardTitle>
-            <CardDescription>
-              Evidence-backed AI repository investigations.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              icon={SearchCheck}
-              title="No investigations run yet"
-              description="Autonomous diagnostic investigations for this project will appear here once RAG pipelines are enabled."
-            />
-          </CardContent>
-        </Card>
-      </div>
+      {/* Unified Project Ingestion Activity */}
+      <ProjectIngestionActivityCard
+        orgId={activeOrganization.id}
+        projectId={project.id}
+        repositories={linkedRepos}
+        canRetry={canEdit}
+      />
+
+      {/* Honest Future Capability Slot */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Investigations</CardTitle>
+          <CardDescription>
+            Evidence-backed AI repository investigations.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <EmptyState
+            icon={SearchCheck}
+            title="No investigations run yet"
+            description="Autonomous diagnostic investigations for this project will appear here once vector indexing and RAG pipelines are enabled in Task 08+."
+          />
+        </CardContent>
+      </Card>
 
       {canEdit && (
         <>
