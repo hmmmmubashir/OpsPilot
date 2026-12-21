@@ -25,18 +25,15 @@ DEFAULT_EMBEDDING_DIM = 768
 _FASTEMBED_MODEL_MAP: dict[str, str] = {
     "nomic-embed-text:v1.5": "nomic-ai/nomic-embed-text-v1.5",
     "nomic-ai/nomic-embed-text-v1.5": "nomic-ai/nomic-embed-text-v1.5",
-    "BAAI/bge-small-en-v1.5": "BAAI/bge-small-en-v1.5",
-    "BAAI/bge-base-en-v1.5": "BAAI/bge-base-en-v1.5",
 }
 
 _EXPECTED_MODEL_DIMS: dict[str, int] = {
-    "nomic-embed-text:v1.5": 768,
-    "nomic-ai/nomic-embed-text-v1.5": 768,
-    "BAAI/bge-small-en-v1.5": 384,
-    "BAAI/bge-base-en-v1.5": 768,
+    "nomic-embed-text:v1.5": DEFAULT_EMBEDDING_DIM,
+    "nomic-ai/nomic-embed-text-v1.5": DEFAULT_EMBEDDING_DIM,
 }
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_EST_TOKEN_UNIT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
 
 
 class EmbeddingTask(StrEnum):
@@ -93,11 +90,40 @@ def compute_sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def estimate_token_count(text: str) -> int:
+    """Conservative zero-dependency token estimator for code and documentation."""
+    total = 0
+    for unit in _EST_TOKEN_UNIT_RE.findall(text):
+        total += 1 if len(unit) <= 4 else math.ceil(len(unit) / 3)
+    return total
+
+
+def _validate_input_limits(
+    prefixed_text: str,
+    *,
+    max_input_chars: int | None,
+    max_input_tokens: int | None,
+    label: str,
+) -> None:
+    if max_input_chars is not None and len(prefixed_text) > max_input_chars:
+        raise EmbeddingValidationError(
+            f"{label} length ({len(prefixed_text)} chars) exceeds limit ({max_input_chars})."
+        )
+    if max_input_tokens is not None:
+        estimated_tokens = estimate_token_count(prefixed_text)
+        if estimated_tokens > max_input_tokens:
+            raise EmbeddingValidationError(
+                f"{label} estimated token count ({estimated_tokens}) exceeds limit "
+                f"({max_input_tokens}); input would risk silent truncation."
+            )
+
+
 def build_document_embedding_input(
     content: str,
     *,
     context_prefix: str | None = None,
     max_input_chars: int | None = None,
+    max_input_tokens: int | None = None,
 ) -> CanonicalEmbeddingInput:
     """Build canonical `search_document:` input combining optional context_prefix and content."""
     if not content or not content.strip():
@@ -107,10 +133,12 @@ def build_document_embedding_input(
     body = f"{clean_prefix}\n\n{content}" if clean_prefix else content
     prefixed = f"{EmbeddingTask.DOCUMENT.value}: {body}"
 
-    if max_input_chars is not None and len(prefixed) > max_input_chars:
-        raise EmbeddingValidationError(
-            f"Embedding input length ({len(prefixed)} chars) exceeds limit ({max_input_chars})."
-        )
+    _validate_input_limits(
+        prefixed,
+        max_input_chars=max_input_chars,
+        max_input_tokens=max_input_tokens,
+        label="Embedding input",
+    )
 
     return CanonicalEmbeddingInput(
         text=prefixed,
@@ -123,6 +151,7 @@ def build_query_embedding_input(
     query: str,
     *,
     max_input_chars: int | None = None,
+    max_input_tokens: int | None = None,
 ) -> str:
     """Build canonical `search_query:` prefixed query input."""
     trimmed = query.strip() if query else ""
@@ -130,10 +159,12 @@ def build_query_embedding_input(
         raise EmbeddingValidationError("Search query for embedding must not be empty.")
 
     prefixed = f"{EmbeddingTask.QUERY.value}: {trimmed}"
-    if max_input_chars is not None and len(prefixed) > max_input_chars:
-        raise EmbeddingValidationError(
-            f"Query length ({len(prefixed)} chars) exceeds limit ({max_input_chars})."
-        )
+    _validate_input_limits(
+        prefixed,
+        max_input_chars=max_input_chars,
+        max_input_tokens=max_input_tokens,
+        label="Query",
+    )
     return prefixed
 
 
@@ -186,11 +217,15 @@ class _BaseEmbeddingProvider:
             raise EmbeddingValidationError("Embedding batch_size must be at least 1.")
         if concurrency < 1:
             raise EmbeddingValidationError("Embedding concurrency must be at least 1.")
-        expected_dim = _EXPECTED_MODEL_DIMS.get(metadata.model_name)
-        if expected_dim is not None and expected_dim != metadata.dimensions:
+        if metadata.dimensions != DEFAULT_EMBEDDING_DIM:
             raise EmbeddingDimensionMismatchError(
-                f"Model {metadata.model_name!r} produces {expected_dim} dimensions, "
-                f"not {metadata.dimensions}."
+                f"Active schema requires {DEFAULT_EMBEDDING_DIM} dimensions; "
+                f"got {metadata.dimensions}."
+            )
+        if metadata.model_name not in _EXPECTED_MODEL_DIMS:
+            raise EmbeddingValidationError(
+                f"Model {metadata.model_name!r} is not supported for the current "
+                f"{DEFAULT_EMBEDDING_DIM}-dim schema."
             )
 
         self._metadata = metadata
@@ -205,6 +240,7 @@ class _BaseEmbeddingProvider:
         prefixed = build_query_embedding_input(
             query,
             max_input_chars=self._metadata.max_input_chars,
+            max_input_tokens=self._metadata.max_input_tokens,
         )
         vectors = self._run_batches([prefixed])
         return vectors[0]
@@ -234,6 +270,7 @@ class _BaseEmbeddingProvider:
                 content,
                 context_prefix=context_prefix,
                 max_input_chars=self._metadata.max_input_chars,
+                max_input_tokens=self._metadata.max_input_tokens,
             )
             prepared.append(canonical.text)
         return self._run_batches(prepared)
@@ -356,7 +393,7 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
         request_payload: dict[str, Any] = {
             "model": self._metadata.model_name,
             "input": batch,
-            "truncate": True,
+            "truncate": False,
         }
         try:
             response = self._client.post(
@@ -373,6 +410,18 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
                 f"Ollama embedding server unreachable at {self._base_url}."
             ) from exc
 
+        if response.status_code == 400:
+            err_msg = "Ollama rejected embedding input (context length exceeded or invalid input)."
+            try:
+                err_payload = response.json()
+                if isinstance(err_payload, dict) and isinstance(err_payload.get("error"), str):
+                    err_msg = (
+                        "Ollama rejected embedding input without truncation: "
+                        f"{err_payload['error'][:200]}"
+                    )
+            except ValueError:
+                pass
+            raise EmbeddingValidationError(err_msg)
         if response.status_code == 404:
             raise EmbeddingProviderUnavailableError(
                 f"Ollama model {self._metadata.model_name!r} is not installed locally."
@@ -415,11 +464,6 @@ class FastEmbedOnnxProvider(_BaseEmbeddingProvider):
         backend: FastEmbedBackend | None = None,
     ) -> None:
         resolved_model = _FASTEMBED_MODEL_MAP.get(model_name, model_name)
-        expected_dim = _EXPECTED_MODEL_DIMS.get(model_name)
-        if expected_dim is not None and expected_dim != dimensions:
-            raise EmbeddingDimensionMismatchError(
-                f"Model {model_name!r} requires {expected_dim} dimensions, got {dimensions}."
-            )
         super().__init__(
             metadata=EmbeddingModelMetadata(
                 provider_name="fastembed",
@@ -459,10 +503,28 @@ class FastEmbedOnnxProvider(_BaseEmbeddingProvider):
             ) from exc
         return self._backend
 
+    def _check_backend_token_limits(self, backend: FastEmbedBackend, batch: list[str]) -> None:
+        """Fail cleanly if an optional runtime tokenizer exceeds max_input_tokens."""
+        inner_model = getattr(backend, "model", None)
+        tokenizer = getattr(inner_model, "tokenizer", None)
+        encode_fn = getattr(tokenizer, "encode", None)
+        if not callable(encode_fn):
+            return
+        max_tokens = self._metadata.max_input_tokens
+        for text in batch:
+            encoded = encode_fn(text)
+            token_ids = getattr(encoded, "ids", encoded)
+            if isinstance(token_ids, Sequence) and len(token_ids) > max_tokens:
+                raise EmbeddingValidationError(
+                    f"FastEmbed tokenized input length ({len(token_ids)}) exceeds "
+                    f"model limit ({max_tokens}); refusing silent truncation."
+                )
+
     def _embed_prefixed_batch(self, batch: list[str]) -> list[list[float]]:
         backend = self._get_backend()
+        self._check_backend_token_limits(backend, batch)
         try:
-            raw_iter = backend.embed(batch, batch_size=len(batch))
+            raw_iter = backend.embed(list(batch), batch_size=len(batch))
             vectors: list[list[float]] = []
             for item in raw_iter:
                 if hasattr(item, "tolist"):

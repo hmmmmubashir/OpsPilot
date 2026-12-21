@@ -22,6 +22,7 @@ from app.ai.rag.embeddings import (
     build_document_embedding_input,
     build_embedding_provider,
     build_query_embedding_input,
+    estimate_token_count,
 )
 from app.core.config import Settings
 
@@ -116,13 +117,16 @@ def test_ollama_provider_request_construction_batching_and_prefixes() -> None:
             "search_document: File: a.py\n\nfirst chunk",
             "search_document: second chunk",
         ],
-        "truncate": True,
+        "truncate": False,
     }
     assert recorded_batches[1] == {
         "model": "nomic-embed-text:v1.5",
         "input": ["search_document: third chunk"],
-        "truncate": True,
+        "truncate": False,
     }
+
+    canonical_first = build_document_embedding_input("first chunk", context_prefix="File: a.py")
+    assert recorded_batches[0]["input"][0] == canonical_first.text
 
     query_vec = provider.embed_query("refresh token grace period")
     assert len(query_vec) == DEFAULT_EMBEDDING_DIM
@@ -196,6 +200,35 @@ def test_ollama_provider_validates_dimensions_timeouts_and_unavailable_errors() 
     with pytest.raises(EmbeddingProviderUnavailableError, match="not installed locally"):
         missing_provider.embed_query("test")
 
+    def context_exceeded_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": "the input length exceeds the context length"},
+        )
+
+    context_err_provider = OllamaEmbeddingProvider(
+        base_url="http://127.0.0.1:11434",
+        http_client=httpx.Client(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx.MockTransport(context_exceeded_handler),
+        ),
+    )
+    with pytest.raises(EmbeddingValidationError, match="without truncation"):
+        context_err_provider.embed_document("valid chars but server context rejected")
+
+    # Pre-flight token limit prevents oversized input from hitting runtime at all
+    token_capped_ollama = OllamaEmbeddingProvider(
+        base_url="http://127.0.0.1:11434",
+        max_input_chars=10_000,
+        max_input_tokens=5,
+        http_client=httpx.Client(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx.MockTransport(context_exceeded_handler),
+        ),
+    )
+    with pytest.raises(EmbeddingValidationError, match="silent truncation"):
+        token_capped_ollama.embed_document("one two three four five six seven")
+
 
 def test_fastembed_provider_request_construction_prefixes_and_validation() -> None:
     seen_batches: list[tuple[list[str], int]] = []
@@ -231,8 +264,39 @@ def test_fastembed_provider_request_construction_prefixes_and_validation() -> No
     assert len(q_vec) == 768
     assert seen_batches[2] == (["search_query: login 401"], 1)
 
-    with pytest.raises(EmbeddingDimensionMismatchError, match="requires 768 dimensions"):
+    with pytest.raises(EmbeddingDimensionMismatchError, match="schema requires 768"):
         FastEmbedOnnxProvider(model_name="nomic-embed-text:v1.5", dimensions=384)
+
+    class TokenizerExceedingLimitBackend:
+        class _InnerModel:
+            class _Tokenizer:
+                @staticmethod
+                def encode(text: str) -> list[int]:
+                    del text
+                    return list(range(50))
+
+            tokenizer = _Tokenizer()
+
+        model = _InnerModel()
+
+        def embed(
+            self,
+            documents: list[str],
+            batch_size: int = 256,
+            parallel: int | None = None,
+            **kwargs: object,
+        ) -> list[list[float]]:
+            del batch_size, parallel, kwargs
+            return [[0.01] * DEFAULT_EMBEDDING_DIM for _ in documents]
+
+    tok_capped_fastembed = FastEmbedOnnxProvider(
+        model_name="nomic-embed-text:v1.5",
+        max_input_chars=10_000,
+        max_input_tokens=10,
+        backend=TokenizerExceedingLimitBackend(),
+    )
+    with pytest.raises(EmbeddingValidationError, match="refusing silent truncation"):
+        tok_capped_fastembed.embed_document("short text")
 
     class NonFiniteBackend:
         def embed(
@@ -298,3 +362,25 @@ def test_deterministic_provider_empty_limits_and_settings_factory() -> None:
     )
     built_fallback = build_embedding_provider(fallback_settings, probe_ollama=True)
     assert isinstance(built_fallback, FastEmbedOnnxProvider)
+
+
+def test_settings_enforce_768d_compatible_models_and_4096_llm_context() -> None:
+    defaults = Settings()
+    assert defaults.ai_embedding_model == "nomic-embed-text:v1.5"
+    assert defaults.ai_embedding_dim == 768
+    assert defaults.ai_llm_model == "qwen3:4b-instruct"
+    assert defaults.ai_llm_context_window == 4096
+    assert estimate_token_count("def verify_jwt(token):") >= 4
+
+    with pytest.raises(ValueError, match="768"):
+        Settings(ai_embedding_dim=384)
+
+    with pytest.raises(ValueError, match="Unsupported ai_embedding_model"):
+        Settings(ai_embedding_model="BAAI/bge-small-en-v1.5")
+
+    with pytest.raises(ValueError, match="Unsupported ai_embedding_model"):
+        Settings(ai_embedding_model="mxbai-embed-large")
+
+    # Larger LLM context window remains configurable for benchmarking
+    benchmark_settings = Settings(ai_llm_context_window=8192)
+    assert benchmark_settings.ai_llm_context_window == 8192

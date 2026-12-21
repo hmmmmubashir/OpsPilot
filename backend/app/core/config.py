@@ -4,9 +4,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, computed_field
+from pydantic import Field, computed_field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
+
+SUPPORTED_SCHEMA_EMBEDDING_MODELS: frozenset[str] = frozenset(
+    {
+        "nomic-embed-text:v1.5",
+        "nomic-ai/nomic-embed-text-v1.5",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -129,7 +136,7 @@ class Settings(BaseSettings):
     ai_embedding_provider: Literal["ollama", "fastembed", "deterministic"] = "ollama"
     ai_embedding_model: str = "nomic-embed-text:v1.5"
     ai_embedding_model_revision: str = "v1.5"
-    ai_embedding_dim: int = Field(default=768, ge=64, le=2000)
+    ai_embedding_dim: int = Field(default=768, ge=768, le=768)
     ai_embedding_batch_size: int = Field(default=16, ge=1, le=256)
     ai_embedding_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     ai_embedding_concurrency: int = Field(default=1, ge=1, le=8)
@@ -139,7 +146,30 @@ class Settings(BaseSettings):
     ai_chunker_version: str = "v1"
     ai_ollama_base_url: str = "http://127.0.0.1:11434"
     ai_llm_model: str = "qwen3:4b-instruct"
-    ai_llm_context_window: int = Field(default=8192, ge=1024, le=32_768)
+    ai_llm_context_window: int = Field(default=4096, ge=1024, le=32_768)
+
+    @model_validator(mode="after")
+    def validate_embedding_compatibility(self) -> "Settings":
+        """Enforce 768-dimensional schema compatibility for configured embedding models."""
+        if self.ai_embedding_dim != 768:
+            raise ValueError(
+                f"ai_embedding_dim must be 768 to match document_chunks VECTOR(768); "
+                f"got {self.ai_embedding_dim}."
+            )
+        if self.ai_embedding_model not in SUPPORTED_SCHEMA_EMBEDDING_MODELS:
+            supported = ", ".join(sorted(SUPPORTED_SCHEMA_EMBEDDING_MODELS))
+            raise ValueError(
+                f"Unsupported ai_embedding_model {self.ai_embedding_model!r} for 768-dim "
+                f"schema. Supported models: {supported}."
+            )
+        if (
+            self.ai_embedding_provider == "ollama"
+            and self.ai_embedding_model != "nomic-embed-text:v1.5"
+        ):
+            raise ValueError(
+                "Ollama embedding provider must use 'nomic-embed-text:v1.5' in Milestone 1."
+            )
+        return self
 
     @computed_field  # type: ignore[prop-decorator]
     @property

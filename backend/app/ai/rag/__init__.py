@@ -21,6 +21,7 @@ from app.ai.rag.embeddings import (
     build_embedding_provider,
     build_query_embedding_input,
     compute_sha256_text,
+    estimate_token_count,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "build_embedding_provider",
     "build_query_embedding_input",
     "compute_sha256_text",
+    "estimate_token_count",
 ]
