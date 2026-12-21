@@ -1,0 +1,366 @@
+{
+  "corpus": {
+    "repository_full_name": "acme/billing-gateway",
+    "repo_files": [
+      {
+        "file_path": "src/webhooks/hmac.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "hmac_v1",
+            "commit_sha": "commit_1",
+            "git_blob_sha": "blob_hmac_v1",
+            "content_text": "import hmac\nimport hashlib\n\ndef legacy_sha1_verify(payload: bytes, signature: str, secret: bytes) -> bool:\n    \"\"\"Deprecated SHA-1 webhook check retained only for historical replay.\"\"\"\n    digest = hmac.new(secret, payload, hashlib.sha1).hexdigest()\n    return hmac.compare_digest(f\"sha1={digest}\", signature)\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/webhooks/keyring.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "keyring_v1",
+            "commit_sha": "commit_1",
+            "git_blob_sha": "blob_keyring_v1",
+            "content_text": "class KeyRing:\n    \"\"\"Holds primary and secondary HMAC keys during grace-window rotation.\"\"\"\n\n    def __init__(self, primary: bytes, secondary: bytes | None = None) -> None:\n        self._primary = primary\n        self._secondary = secondary\n\n    def get_active_secret(self, slot: str = \"primary\") -> bytes:\n        if slot == \"secondary\" and self._secondary is not None:\n            return self._secondary\n        return self._primary\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/webhooks/verifier.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "verifier_v1",
+            "commit_sha": "commit_1",
+            "git_blob_sha": "blob_verifier_v1",
+            "content_text": "from src.webhooks.hmac import legacy_sha1_verify\n\ndef verify_incoming_v1(payload: bytes, sig: str, secret: bytes) -> bool:\n    return legacy_sha1_verify(payload, sig, secret)\n"
+          },
+          {
+            "version_tag": "verifier_v2",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_verifier_v2",
+            "content_text": "import hashlib\nimport hmac\nfrom src.webhooks.keyring import KeyRing\n\nHMAC_TOLERANCE_SECONDS = 300\nERR_WEBHOOK_TIMESTAMP_SKEW = \"ERR_WEBHOOK_TIMESTAMP_SKEW\"\n\nclass SignatureVerifier:\n    \"\"\"Validates dual-key signatures within allowed timestamp drift.\"\"\"\n\n    def __init__(self, keyring: KeyRing) -> None:\n        self._keyring = keyring\n\n    def verify_request(self, payload: bytes, sig: str, age_seconds: int) -> bool:\n        if age_seconds > HMAC_TOLERANCE_SECONDS:\n            raise ValueError(ERR_WEBHOOK_TIMESTAMP_SKEW)\n        secret = self._keyring.get_active_secret(\"primary\")\n        digest = hmac.new(secret, payload, hashlib.sha256).hexdigest()\n        if hmac.compare_digest(digest, sig):\n            return True\n        backup = self._keyring.get_active_secret(\"secondary\")\n        return hmac.compare_digest(hmac.new(backup, payload, hashlib.sha256).hexdigest(), sig)\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/webhooks/dispatcher.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "dispatcher_v1",
+            "commit_sha": "commit_1",
+            "git_blob_sha": "blob_dispatcher_v1",
+            "content_text": "from src.webhooks.verifier import verify_incoming_v1\n\ndef dispatch_event(payload: bytes, sig: str) -> bool:\n    return verify_incoming_v1(payload, sig, b\"legacy\")\n"
+          },
+          {
+            "version_tag": "dispatcher_v2",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_dispatcher_v2",
+            "content_text": "from src.webhooks.verifier import SignatureVerifier\n\nclass WebhookDispatcher:\n    def __init__(self, verifier: SignatureVerifier) -> None:\n        self._verifier = verifier\n\n    def dispatch_event(self, payload: bytes, sig: str, age_seconds: int) -> str:\n        ok = self._verifier.verify_request(payload, sig, age_seconds)\n        return \"accepted\" if ok else \"rejected\"\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/billing/retry.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "retry_v1",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_retry_v1",
+            "content_text": "ERR_UPSTREAM_LEDGER_503 = \"ERR_UPSTREAM_LEDGER_503\"\n\nclass RetryExhaustedError(RuntimeError):\n    pass\n\ndef compute_backoff_delay(attempt: int, base_seconds: int = 5) -> int:\n    \"\"\"Compute capped exponential backoff delay before retrying ledger charge.\"\"\"\n    if attempt < 1:\n        return base_seconds\n    return min(300, base_seconds * (2 ** (attempt - 1)))\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/billing/gateway.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "gateway_v1",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_gateway_v1",
+            "content_text": "from src.billing.retry import compute_backoff_delay, RetryExhaustedError\n\nclass TokenReplayGuard:\n    def __init__(self) -> None:\n        self._seen: set[str] = set()\n\n    def claim_nonce(self, nonce: str) -> bool:\n        if nonce in self._seen:\n            return False\n        self._seen.add(nonce)\n        return True\n\nclass PaymentGateway:\n    def __init__(self, guard: TokenReplayGuard) -> None:\n        self._guard = guard\n\n    def execute_charge(self, nonce: str, attempt: int) -> int:\n        if not self._guard.claim_nonce(nonce):\n            raise RetryExhaustedError(\"duplicate_nonce\")\n        return compute_backoff_delay(attempt)\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/worker/lease.py",
+        "language": "python",
+        "mime_type": "text/x-python",
+        "versions": [
+          {
+            "version_tag": "lease_v1",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_lease_v1",
+            "content_text": "class LeaseTimeoutError(TimeoutError):\n    pass\n\ndef acquire_pg_advisory_lease(lock_key: int, timeout_ms: int = 1500) -> bool:\n    \"\"\"Guard worker claims against pg_advisory_lock_wait_exceeded stalls.\"\"\"\n    if timeout_ms <= 0:\n        raise LeaseTimeoutError(\"pg_advisory_lock_wait_exceeded\")\n    return lock_key > 0\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/java/RetryPolicy.java",
+        "language": "java",
+        "mime_type": "text/x-java",
+        "versions": [
+          {
+            "version_tag": "java_retry_v1",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_java_retry_v1",
+            "content_text": "package com.acme.billing;\n\npublic interface BackoffStrategy {\n    int nextDelayMs(int attempt);\n}\n\npublic class RetryPolicy implements BackoffStrategy {\n    public int nextDelayMs(int attempt) {\n        return Math.min(30000, 500 * (1 << Math.max(0, attempt - 1)));\n    }\n\n    public void scheduleRetry(String jobId) {\n        scheduleRetry(jobId, 1);\n    }\n\n    public void scheduleRetry(String jobId, int attempt) {\n        nextDelayMs(attempt);\n    }\n}\n"
+          }
+        ]
+      },
+      {
+        "file_path": "src/ts/webhookClient.ts",
+        "language": "typescript",
+        "mime_type": "text/typescript",
+        "versions": [
+          {
+            "version_tag": "ts_client_v1",
+            "commit_sha": "commit_2",
+            "git_blob_sha": "blob_ts_client_v1",
+            "content_text": "export interface SignedHeaders {\n  x_opspilot_sig_v2: string;\n  timestamp: number;\n}\n\nexport class WebhookClient {\n  verifyWebhookHeader(headers: SignedHeaders): boolean {\n    return Boolean(headers.x_opspilot_sig_v2 && headers.timestamp > 0);\n  }\n}\n"
+          }
+        ]
+      }
+    ],
+    "snapshots": [
+      {
+        "snapshot_tag": "commit_1",
+        "commit_sha": "commit_1",
+        "tree_sha": "tree_1",
+        "status": "complete",
+        "run_oske": true,
+        "manifest": [
+          {"file_path": "src/webhooks/hmac.py", "version_tag": "hmac_v1"},
+          {"file_path": "src/webhooks/keyring.py", "version_tag": "keyring_v1"},
+          {"file_path": "src/webhooks/verifier.py", "version_tag": "verifier_v1"},
+          {"file_path": "src/webhooks/dispatcher.py", "version_tag": "dispatcher_v1"}
+        ]
+      },
+      {
+        "snapshot_tag": "commit_2",
+        "commit_sha": "commit_2",
+        "tree_sha": "tree_2",
+        "status": "complete",
+        "run_oske": true,
+        "manifest": [
+          {"file_path": "src/webhooks/keyring.py", "version_tag": "keyring_v1"},
+          {"file_path": "src/webhooks/verifier.py", "version_tag": "verifier_v2"},
+          {"file_path": "src/webhooks/dispatcher.py", "version_tag": "dispatcher_v2"},
+          {"file_path": "src/billing/retry.py", "version_tag": "retry_v1"},
+          {"file_path": "src/billing/gateway.py", "version_tag": "gateway_v1"},
+          {"file_path": "src/worker/lease.py", "version_tag": "lease_v1"},
+          {"file_path": "src/java/RetryPolicy.java", "version_tag": "java_retry_v1"},
+          {"file_path": "src/ts/webhookClient.ts", "version_tag": "ts_client_v1"}
+        ]
+      }
+    ],
+    "uploaded_docs": [
+      {
+        "title": "Billing Incident Runbook",
+        "file_path": "docs/incident-runbook.md",
+        "mime_type": "text/markdown",
+        "language": "markdown",
+        "versions": [
+          {
+            "version_tag": "rb_v1_stale",
+            "content_text": "DEPRECATED_SLA_V1: Legacy manual retry every 60 minutes.",
+            "page_count": 1
+          },
+          {
+            "version_tag": "rb_v2_current",
+            "content_text": "# Billing Incident Runbook\n\n## Downstream 503 SLA Retry Schedule\nWhen downstream billing returns HTTP 503 (`ERR_UPSTREAM_LEDGER_503`), workers follow the 5s, 10s, 20s, 40s capped 300s SLA retry schedule.\n\n## Timestamp Skew Failures\nVerify NTP sync if `ERR_WEBHOOK_TIMESTAMP_SKEW` rises above threshold.",
+            "page_count": 3
+          }
+        ]
+      },
+      {
+        "title": "PostgreSQL Worker Deployment Guide",
+        "file_path": "docs/deployment-guide.rst",
+        "mime_type": "text/x-rst",
+        "language": "rst",
+        "versions": [
+          {
+            "version_tag": "dep_v1",
+            "content_text": "Worker Advisory Lock Tuning\n===========================\n\nSet `lock_timeout` below 1500ms so operators prevent worker claim stalls.\nAdvisory lock wait thresholds should match pool statement limits.",
+            "page_count": 2
+          }
+        ]
+      },
+      {
+        "title": "Signature Rotation Architecture Notes",
+        "file_path": "docs/signature-migration-notes.pdf",
+        "mime_type": "application/pdf",
+        "language": null,
+        "versions": [
+          {
+            "version_tag": "sig_pdf_v1",
+            "content_text": "Dual-Key Webhook Rotation Design\nSigning keys rotate cleanly using primary and secondary slots in KeyRing so in-flight deliveries signed before rotation still validate during the grace period. Legacy SHA-1 verification was removed after v2 rollout.",
+            "page_count": 4
+          }
+        ]
+      }
+    ]
+  },
+  "dataset": {
+    "dataset_name": "opspilot_benchmark_v1",
+    "version": "1.0",
+    "repository_hint": "acme/billing-gateway",
+    "cases": [
+      {
+        "case_id": "sym_signature_verifier",
+        "category": "exact_symbol",
+        "query": "SignatureVerifier verify_request",
+        "expected_file_paths": ["src/webhooks/verifier.py"],
+        "expected_entities": ["SignatureVerifier", "verify_request"],
+        "expected_line_spans": [{"file_path": "src/webhooks/verifier.py", "start_line": 8, "end_line": 22}]
+      },
+      {
+        "case_id": "sym_compute_backoff",
+        "category": "exact_symbol",
+        "query": "compute_backoff_delay",
+        "expected_file_paths": ["src/billing/retry.py"],
+        "expected_entities": ["compute_backoff_delay"],
+        "expected_line_spans": [{"file_path": "src/billing/retry.py", "start_line": 6, "end_line": 10}]
+      },
+      {
+        "case_id": "id_hmac_tolerance",
+        "category": "identifier",
+        "query": "HMAC_TOLERANCE_SECONDS",
+        "expected_file_paths": ["src/webhooks/verifier.py"],
+        "expected_line_spans": [{"file_path": "src/webhooks/verifier.py", "start_line": 5, "end_line": 16}]
+      },
+      {
+        "case_id": "id_replay_guard",
+        "category": "identifier",
+        "query": "TokenReplayGuard claim_nonce",
+        "expected_file_paths": ["src/billing/gateway.py"],
+        "expected_entities": ["TokenReplayGuard", "claim_nonce"],
+        "expected_line_spans": [{"file_path": "src/billing/gateway.py", "start_line": 3, "end_line": 11}]
+      },
+      {
+        "case_id": "id_sig_v2_header",
+        "category": "identifier",
+        "query": "x_opspilot_sig_v2",
+        "expected_file_paths": ["src/ts/webhookClient.ts"],
+        "expected_line_spans": [{"file_path": "src/ts/webhookClient.ts", "start_line": 1, "end_line": 10}]
+      },
+      {
+        "case_id": "nl_key_rotation",
+        "category": "natural_language",
+        "query": "How are signing keys rotated using primary and secondary slots without dropping in-flight deliveries?",
+        "expected_file_paths": ["docs/signature-migration-notes.pdf", "src/webhooks/keyring.py", "src/webhooks/verifier.py"],
+        "expected_line_spans": [
+          {"file_path": "docs/signature-migration-notes.pdf", "start_line": 1, "end_line": 2},
+          {"file_path": "src/webhooks/keyring.py", "start_line": 1, "end_line": 11}
+        ]
+      },
+      {
+        "case_id": "nl_java_backoff_policy",
+        "category": "natural_language",
+        "query": "How does RetryPolicy implement BackoffStrategy in Java?",
+        "expected_file_paths": ["src/java/RetryPolicy.java"],
+        "expected_entities": ["RetryPolicy", "BackoffStrategy"],
+        "expected_line_spans": [{"file_path": "src/java/RetryPolicy.java", "start_line": 3, "end_line": 18}]
+      },
+      {
+        "case_id": "nl_worker_advisory_locks",
+        "category": "natural_language",
+        "query": "How do worker claims guard against PostgreSQL advisory lock timeouts?",
+        "expected_file_paths": ["src/worker/lease.py", "docs/deployment-guide.rst"],
+        "expected_line_spans": [{"file_path": "src/worker/lease.py", "start_line": 4, "end_line": 8}]
+      },
+      {
+        "case_id": "path_dispatcher",
+        "category": "file_path",
+        "query": "src/webhooks/dispatcher.py",
+        "expected_file_paths": ["src/webhooks/dispatcher.py"],
+        "expected_line_spans": [{"file_path": "src/webhooks/dispatcher.py", "start_line": 1, "end_line": 9}]
+      },
+      {
+        "case_id": "path_java_retry",
+        "category": "file_path",
+        "query": "src/java/RetryPolicy.java",
+        "expected_file_paths": ["src/java/RetryPolicy.java"],
+        "expected_line_spans": [{"file_path": "src/java/RetryPolicy.java", "start_line": 1, "end_line": 18}]
+      },
+      {
+        "case_id": "err_timestamp_skew",
+        "category": "error_trace",
+        "query": "ValueError: ERR_WEBHOOK_TIMESTAMP_SKEW raised during request verification",
+        "expected_file_paths": ["src/webhooks/verifier.py", "docs/incident-runbook.md"],
+        "expected_line_spans": [{"file_path": "src/webhooks/verifier.py", "start_line": 14, "end_line": 17}]
+      },
+      {
+        "case_id": "err_ledger_503",
+        "category": "error_trace",
+        "query": "ERR_UPSTREAM_LEDGER_503",
+        "expected_file_paths": ["src/billing/retry.py", "docs/incident-runbook.md"],
+        "expected_line_spans": [{"file_path": "src/billing/retry.py", "start_line": 1, "end_line": 4}]
+      },
+      {
+        "case_id": "err_advisory_lock_trace",
+        "category": "error_trace",
+        "query": "LeaseTimeoutError: pg_advisory_lock_wait_exceeded at src/worker/lease.py",
+        "expected_file_paths": ["src/worker/lease.py"],
+        "expected_line_spans": [{"file_path": "src/worker/lease.py", "start_line": 4, "end_line": 8}]
+      },
+      {
+        "case_id": "dep_dispatcher_to_keyring",
+        "category": "cross_file_dependency",
+        "query": "WebhookDispatcher dispatch_event active secret lookup",
+        "expected_file_paths": ["src/webhooks/dispatcher.py", "src/webhooks/verifier.py", "src/webhooks/keyring.py"],
+        "expected_entities": ["WebhookDispatcher", "dispatch_event", "get_active_secret"],
+        "expected_line_spans": [
+          {"file_path": "src/webhooks/dispatcher.py", "start_line": 7, "end_line": 9},
+          {"file_path": "src/webhooks/keyring.py", "start_line": 8, "end_line": 11}
+        ]
+      },
+      {
+        "case_id": "dep_gateway_to_backoff",
+        "category": "cross_file_dependency",
+        "query": "PaymentGateway execute_charge backoff delay",
+        "expected_file_paths": ["src/billing/gateway.py", "src/billing/retry.py"],
+        "expected_entities": ["PaymentGateway", "execute_charge", "compute_backoff_delay"],
+        "expected_line_spans": [
+          {"file_path": "src/billing/gateway.py", "start_line": 17, "end_line": 20},
+          {"file_path": "src/billing/retry.py", "start_line": 6, "end_line": 10}
+        ]
+      },
+      {
+        "case_id": "doc_sla_retry_schedule",
+        "category": "documentation",
+        "query": "What SLA retry schedule applies when downstream billing returns HTTP 503?",
+        "source_scope": "docs",
+        "expected_file_paths": ["docs/incident-runbook.md"],
+        "expected_line_spans": [{"file_path": "docs/incident-runbook.md", "start_line": 3, "end_line": 5}]
+      },
+      {
+        "case_id": "doc_advisory_lock_tuning",
+        "category": "documentation",
+        "query": "Advisory lock wait thresholds and lock_timeout operator guidance",
+        "source_scope": "docs",
+        "expected_file_paths": ["docs/deployment-guide.rst"],
+        "expected_line_spans": [{"file_path": "docs/deployment-guide.rst", "start_line": 1, "end_line": 5}]
+      },
+      {
+        "case_id": "hist_legacy_sha1",
+        "category": "historical_snapshot",
+        "query": "legacy_sha1_verify",
+        "snapshot_tag": "commit_1",
+        "expected_file_paths": ["src/webhooks/hmac.py", "src/webhooks/verifier.py"],
+        "expected_entities": ["legacy_sha1_verify"],
+        "expected_line_spans": [{"file_path": "src/webhooks/hmac.py", "start_line": 4, "end_line": 7}]
+      }
+    ]
+  }
+}

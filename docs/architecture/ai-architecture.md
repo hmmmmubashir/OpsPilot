@@ -143,4 +143,39 @@ OpsPilot uses the **Official MCP Python SDK** to standardize external tool inter
 ### B. Graceful Partial Failure, API Security & Known Trade-Offs
 - **Partial-Lane Resilience**: When one lane is unavailable (e.g., Ollama offline or missing OSKE analysis run), `RetrievalOrchestrator` returns partial fused evidence alongside per-lane status traces (`available`, `partial`, `unavailable`, `skipped`) and actionable warnings; returns `503 Service Unavailable` only when eligible sources exist and every non-skipped lane fails.
 - **API Endpoint (`POST /api/v1/organizations/{org_id}/projects/{project_id}/knowledge/search`)**: Accessible to all four roles (`owner`, `admin`, `member`, `viewer`) via `get_org_context`, protected by CSRF validation (`verify_csrf`) and Redis fixed-window rate limiting (`rate_limit_knowledge_search`), never triggering ingestion/indexing and never exposing raw vectors or internal storage keys.
-- **Evaluation Harness & Limitations**: `evaluate_retrieval_ablations()` reuses `app/ai/evaluation/` (`Recall@K`, `Precision@K`, `MRR`, `NDCG@K`, `line_span_coverage`) across `dense_only`, `lexical_only`, `structural_only`, `dense_lexical`, and `hybrid_all`. Offline tests verify pipeline mechanics using `DeterministicTestEmbeddingProvider`; true semantic relevance benchmarking and exact-vs-HNSW tuning belong to Milestone 5.
+- **Evaluation Harness & Limitations**: `evaluate_retrieval_ablations()` reuses `app/ai/evaluation/` (`Recall@K`, `Precision@K`, `MRR`, `NDCG@K`, `line_span_coverage`) across `dense_only`, `lexical_only`, `structural_only`, `dense_lexical`, and `hybrid_all`. Offline tests verify pipeline mechanics using `DeterministicTestEmbeddingProvider`; full dataset evaluation and tuning are detailed in Section 8.
+
+---
+
+## 8. Retrieval Evaluation, Benchmarking & Tuning (Milestone 5)
+
+### A. Deterministic Benchmark Dataset & Independent Ground Truth
+- **Dataset (`backend/app/ai/evaluation/benchmark_dataset_v1.json`, `opspilot_benchmark_v1`)**: Synthetic multi-language (`Python`, `Java`, `TypeScript`) and multi-format (`Markdown`, `reStructuredText`, `PDF`) corpus (`acme/billing-gateway`) with `18` deterministic investigation queries across all `8` categories:
+  1. `exact_symbol` (class/function lookups)
+  2. `identifier` (uppercase constants, snake_case headers, qualified class/method pairs)
+  3. `natural_language` (architecture & concurrency design questions)
+  4. `file_path` (repository file path lookups)
+  5. `error_trace` (stack traces & error codes spanning code + runbooks)
+  6. `cross_file_dependency` (caller -> callee/helper chains resolved via OSKE)
+  7. `documentation` (`source_scope="docs"` targeting runbooks/guides while excluding stale versions)
+  8. `historical_snapshot` (`commit_1`-pinned queries targeting deleted `src/webhooks/hmac.py` isolated from `commit_2`)
+- **Ground-Truth Independence**: Each `BenchmarkCase` statically declares `expected_file_paths`, `expected_entities`, and `expected_line_spans` without inspecting retrieval outputs; `BenchmarkDataset` and `BenchmarkCase` enforce unique `case_id`s and explicit abstention invariants.
+
+### B. Mathematical Metrics & Reproducible Runner (`app/ai/evaluation/`)
+- **Metrics (`metrics.py`)**: Exact `Recall@K`, `Precision@K`, `MRR`, binary `NDCG@K` (deduplicated per relevant expected file), and `line_span_coverage`, plus `compute_category_breakdown()` and clean abstention handling (`should_abstain=True` scores `1.0` only on empty hits).
+- **Runner (`runner.py`)**: Seeds the corpus inside PostgreSQL (`pgvector 0.8.7` + PostgreSQL FTS + Tree-sitter OSKE), runs all 5 ablation modes plus 10 bounded tuning sweeps (`rrf_k`, `candidate_limit`, `dense_candidate_limit`, `lexical_allow_or_fallback`, `structural_max_hops`, cutoff `K`), probes local Ollama without downloading models (`probe_local_ollama_status`), and cleans up temporary seeded data.
+- **Measured Offline Ablation Baseline (`DeterministicTestEmbeddingProvider`, K=5)**:
+  - `dense_only`: Recall@5 `0.963`, Precision@5 `0.478`, MRR `0.963`, NDCG@5 `0.943`, Line Cov `0.886`, Mean `36.86 ms`
+  - `lexical_only`: Recall@5 `1.000`, Precision@5 `0.656`, MRR `1.000`, NDCG@5 `0.998`, Line Cov `0.914`, Mean `31.10 ms`
+  - `structural_only`: Recall@5 `0.769`, Precision@5 `0.439`, MRR `0.755`, NDCG@5 `0.706`, Line Cov `0.795`, Mean `41.87 ms` (expected lower overall because OSKE intentionally skips `docs/` files)
+  - `dense_lexical`: Recall@5 `0.981`, Precision@5 `0.500`, MRR `0.972`, NDCG@5 `0.966`, Line Cov `0.886`, Mean `50.80 ms`
+  - `hybrid_all`: Recall@5 `0.972`, Precision@5 `0.500`, MRR `1.000`, NDCG@5 `0.968`, Line Cov `0.914`, Mean `73.22 ms` (`P95 87.95 ms`)
+- **Tuning Observations & Decisions**:
+  - Wide candidate windows (`candidate_limit=30`) introduced cross-lane tail chunks from `src/webhooks/verifier.py`/`keyring.py` on `err_timestamp_skew` (`Recall@5=0.500`), whereas tightening (`cand_limit_10` -> Recall@5 `1.000`, NDCG@5 `0.987`; `dense_cand_5` -> Recall@5 `1.000`, NDCG@5 `0.991`) eliminated that tail crowding.
+  - Disabling lexical OR fallback (`lexical_and_only`) reduced `hybrid_all` Recall@5 (`0.963` vs `0.972`), confirming OR fallback helps multi-term natural-language queries.
+  - Tightening OSKE traversal to 1-hop (`structural_1hop_tight`) improved Recall@5 slightly on this compact graph (`0.981`, Mean `69.06 ms`) at the trade-off of slightly lower MRR (`0.972` vs `1.000`).
+  - **Configuration Decision**: Keep production defaults unchanged (`rrf_k=60`, `candidate_limit=30`, `lexical_allow_or_fallback=True`, `max_hops=2`) until benchmarked with live neural `nomic-embed-text:v1.5` embeddings (since offline `DeterministicTestEmbeddingProvider` uses token/trigram hashing rather than true semantic representations).
+- **Local Ollama Verification & Reproduction**: Confirmed read-only that Ollama is not installed or running on `http://127.0.0.1:11434` (`Unavailable Handling Verified: True`). Full results are persisted in [`docs/evaluation/retrieval-benchmark-report.md`](../evaluation/retrieval-benchmark-report.md) and reproduced via:
+  ```powershell
+  Push-Location backend; .\.venv\Scripts\python.exe -m app.ai.evaluation.runner --output-md ..\docs\evaluation\retrieval-benchmark-report.md; Pop-Location
+  ```

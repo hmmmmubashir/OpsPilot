@@ -23,13 +23,24 @@ class BenchmarkCase(BaseModel):
     """Single golden benchmark evaluation question with expected ground-truth targets."""
 
     case_id: str = Field(min_length=1, max_length=128)
+    category: str = Field(default="general", min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=2000)
+    source_scope: Literal["all", "code", "docs"] = "all"
+    snapshot_tag: str | None = Field(default=None, max_length=64)
     expected_file_paths: list[str] = Field(default_factory=list)
     expected_entities: list[str] = Field(default_factory=list)
     expected_line_spans: list[BenchmarkLineSpan] = Field(default_factory=list)
     expected_facts: list[str] = Field(default_factory=list)
     should_abstain: bool = False
     notes: str | None = None
+
+    @model_validator(mode="after")
+    def validate_ground_truth(self) -> "BenchmarkCase":
+        if self.should_abstain and self.expected_file_paths:
+            raise ValueError("Abstention benchmark cases must not declare expected_file_paths.")
+        if not self.should_abstain and not self.expected_file_paths:
+            raise ValueError("Non-abstention benchmark cases must declare expected_file_paths.")
+        return self
 
 
 class BenchmarkDataset(BaseModel):
@@ -39,6 +50,15 @@ class BenchmarkDataset(BaseModel):
     version: str = Field(default="1.0", min_length=1, max_length=32)
     repository_hint: str | None = None
     cases: list[BenchmarkCase] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_unique_case_ids(self) -> "BenchmarkDataset":
+        seen: set[str] = set()
+        for case in self.cases:
+            if case.case_id in seen:
+                raise ValueError(f"Duplicate benchmark case_id: {case.case_id!r}")
+            seen.add(case.case_id)
+        return self
 
 
 class RetrievalCandidateHit(BaseModel):
@@ -55,12 +75,103 @@ class RetrievalCaseMetrics(BaseModel):
     """Deterministic per-question retrieval metrics at cutoff K."""
 
     case_id: str
+    category: str = "general"
     k: int = Field(ge=1)
     recall_at_k: float = Field(ge=0.0, le=1.0)
     precision_at_k: float = Field(ge=0.0, le=1.0)
     reciprocal_rank: float = Field(ge=0.0, le=1.0)
     ndcg_at_k: float = Field(ge=0.0, le=1.0)
     line_span_coverage: float = Field(ge=0.0, le=1.0)
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    retrieved_file_paths: list[str] = Field(default_factory=list)
+    expected_file_paths: list[str] = Field(default_factory=list)
+
+
+class CategoryMetricsSummary(BaseModel):
+    """Aggregate metrics broken down by query category."""
+
+    category: str
+    case_count: int = Field(ge=1)
+    mean_recall_at_k: float = Field(ge=0.0, le=1.0)
+    mean_precision_at_k: float = Field(ge=0.0, le=1.0)
+    mrr: float = Field(ge=0.0, le=1.0)
+    mean_ndcg_at_k: float = Field(ge=0.0, le=1.0)
+    mean_line_span_coverage: float = Field(ge=0.0, le=1.0)
+    mean_latency_ms: float | None = Field(default=None, ge=0.0)
+
+
+class RetrievalBenchmarkConfig(BaseModel):
+    """Validated retrieval tuning configuration recorded for benchmark reproducibility."""
+
+    label: str = Field(min_length=1, max_length=128)
+    strategy: Literal["keyword", "vector", "structural", "hybrid", "hybrid_oske"]
+    k: int = Field(default=5, ge=1, le=50)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
+    candidate_limit: int = Field(default=30, ge=1, le=200)
+    dense_candidate_limit: int | None = Field(default=None, ge=1, le=200)
+    lexical_allow_or_fallback: bool = True
+    structural_seed_limit: int = Field(default=12, ge=1, le=50)
+    structural_max_hops: int = Field(default=2, ge=1, le=2)
+    structural_max_expanded: int = Field(default=40, ge=1, le=200)
+    enable_dense: bool = True
+    enable_lexical: bool = True
+    enable_structural: bool = True
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "RetrievalBenchmarkConfig":
+        if not (self.enable_dense or self.enable_lexical or self.enable_structural):
+            raise ValueError("At least one retrieval lane must be enabled.")
+        if self.candidate_limit < self.k:
+            raise ValueError("candidate_limit must be greater than or equal to k.")
+        return self
+
+
+class AblationRunReport(BaseModel):
+    """Measured aggregate, category-level, latency, and per-case results for one configuration."""
+
+    config: RetrievalBenchmarkConfig
+    summary: "RetrievalBenchmarkSummary"
+    mean_latency_ms: float = Field(ge=0.0)
+    p95_latency_ms: float = Field(ge=0.0)
+    category_breakdown: list[CategoryMetricsSummary] = Field(default_factory=list)
+    case_results: list[RetrievalCaseMetrics] = Field(default_factory=list)
+
+
+class OllamaSmokeCheckResult(BaseModel):
+    """Observed status and optional live smoke-check telemetry for local Ollama models."""
+
+    base_url: str
+    reachable: bool
+    installed_models: list[str] = Field(default_factory=list)
+    embedding_model_target: str
+    embedding_model_installed: bool = False
+    generation_model_target: str
+    generation_model_installed: bool = False
+    smoke_test_executed: bool = False
+    smoke_test_passed: bool | None = None
+    observed_dimensions: int | None = None
+    query_latency_ms: float | None = None
+    document_latency_ms: float | None = None
+    unavailable_behavior_verified: bool = False
+    notes: str = ""
+
+
+class EvaluationReport(BaseModel):
+    """Complete structured evaluation & tuning report generated from real PostgreSQL runs."""
+
+    generated_at: str
+    dataset_name: str
+    dataset_version: str
+    total_cases: int = Field(ge=1)
+    categories: list[str]
+    provider_name: str
+    embedding_model: str
+    embedding_model_revision: str
+    ablations: list[AblationRunReport]
+    tuning_experiments: list[AblationRunReport]
+    ollama_verification: OllamaSmokeCheckResult
+    limitations: list[str] = Field(default_factory=list)
+    recommendations: list[str] = Field(default_factory=list)
 
 
 class RetrievalBenchmarkSummary(BaseModel):

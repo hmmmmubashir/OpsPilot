@@ -2,6 +2,7 @@
 
 from app.ai.evaluation.metrics import (
     aggregate_retrieval_metrics,
+    compute_category_breakdown,
     compute_line_overlap_ratio,
     compute_ndcg_at_k,
     compute_precision_at_k,
@@ -11,25 +12,36 @@ from app.ai.evaluation.metrics import (
 )
 from app.ai.evaluation.schemas import (
     DEFAULT_EMBEDDING_COMPARISON_BASELINE,
+    AblationRunReport,
     BenchmarkCase,
     BenchmarkDataset,
     BenchmarkLineSpan,
+    CategoryMetricsSummary,
     EmbeddingCandidateProfile,
+    EvaluationReport,
+    OllamaSmokeCheckResult,
+    RetrievalBenchmarkConfig,
     RetrievalBenchmarkSummary,
     RetrievalCandidateHit,
     RetrievalCaseMetrics,
 )
 
 __all__ = [
+    "AblationRunReport",
     "BenchmarkCase",
     "BenchmarkDataset",
     "BenchmarkLineSpan",
+    "CategoryMetricsSummary",
     "DEFAULT_EMBEDDING_COMPARISON_BASELINE",
     "EmbeddingCandidateProfile",
+    "EvaluationReport",
+    "OllamaSmokeCheckResult",
+    "RetrievalBenchmarkConfig",
     "RetrievalBenchmarkSummary",
     "RetrievalCandidateHit",
     "RetrievalCaseMetrics",
     "aggregate_retrieval_metrics",
+    "compute_category_breakdown",
     "compute_line_overlap_ratio",
     "compute_ndcg_at_k",
     "compute_precision_at_k",

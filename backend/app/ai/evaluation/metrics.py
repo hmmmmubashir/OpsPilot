@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from app.ai.evaluation.schemas import (
     BenchmarkCase,
     BenchmarkLineSpan,
+    CategoryMetricsSummary,
     RetrievalBenchmarkSummary,
     RetrievalCandidateHit,
     RetrievalCaseMetrics,
@@ -117,6 +118,7 @@ def evaluate_retrieval_case(
     hits: Sequence[RetrievalCandidateHit],
     *,
     k: int = 5,
+    latency_ms: float | None = None,
 ) -> RetrievalCaseMetrics:
     """Evaluate a single BenchmarkCase deterministically against retrieved candidates."""
     top_k_hits = list(hits[:k])
@@ -127,23 +129,59 @@ def evaluate_retrieval_case(
         score = 1.0 if is_clean else 0.0
         return RetrievalCaseMetrics(
             case_id=case.case_id,
+            category=case.category,
             k=k,
             recall_at_k=score,
             precision_at_k=score,
             reciprocal_rank=score,
             ndcg_at_k=score,
             line_span_coverage=score,
+            latency_ms=latency_ms,
+            retrieved_file_paths=retrieved_files,
+            expected_file_paths=[],
         )
 
     return RetrievalCaseMetrics(
         case_id=case.case_id,
+        category=case.category,
         k=k,
         recall_at_k=compute_recall_at_k(retrieved_files, case.expected_file_paths, k=k),
         precision_at_k=compute_precision_at_k(retrieved_files, case.expected_file_paths, k=k),
         reciprocal_rank=compute_reciprocal_rank(retrieved_files, case.expected_file_paths, k=k),
         ndcg_at_k=compute_ndcg_at_k(retrieved_files, case.expected_file_paths, k=k),
         line_span_coverage=compute_line_overlap_ratio(top_k_hits, case.expected_line_spans),
+        latency_ms=latency_ms,
+        retrieved_file_paths=retrieved_files,
+        expected_file_paths=list(case.expected_file_paths),
     )
+
+
+def compute_category_breakdown(
+    case_metrics: Sequence[RetrievalCaseMetrics],
+) -> list[CategoryMetricsSummary]:
+    """Compute per-category mean retrieval metrics in deterministic category order."""
+    grouped: dict[str, list[RetrievalCaseMetrics]] = {}
+    for metric in case_metrics:
+        grouped.setdefault(metric.category, []).append(metric)
+
+    summaries: list[CategoryMetricsSummary] = []
+    for category in sorted(grouped):
+        items = grouped[category]
+        count = len(items)
+        latencies = [m.latency_ms for m in items if m.latency_ms is not None]
+        summaries.append(
+            CategoryMetricsSummary(
+                category=category,
+                case_count=count,
+                mean_recall_at_k=sum(m.recall_at_k for m in items) / count,
+                mean_precision_at_k=sum(m.precision_at_k for m in items) / count,
+                mrr=sum(m.reciprocal_rank for m in items) / count,
+                mean_ndcg_at_k=sum(m.ndcg_at_k for m in items) / count,
+                mean_line_span_coverage=sum(m.line_span_coverage for m in items) / count,
+                mean_latency_ms=(sum(latencies) / len(latencies)) if latencies else None,
+            )
+        )
+    return summaries
 
 
 def aggregate_retrieval_metrics(

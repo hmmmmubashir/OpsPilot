@@ -103,6 +103,7 @@ class LexicalRetriever:
         *,
         scope: ResolvedRetrievalScope,
         limit: int | None = None,
+        allow_or_fallback: bool = True,
     ) -> LaneResult:
         """Run primary AND FTS query, controlled OR fallback, and code identifier boosts."""
         started = time.monotonic()
@@ -168,7 +169,7 @@ class LexicalRetriever:
                     merged[row.id] = (_chunk_projection(row), score, "and")
 
             # 2. Controlled OR-relaxed fallback when AND misses partial multi-term queries
-            if len(merged) < target_limit and lexemes:
+            if allow_or_fallback and len(merged) < target_limit and lexemes:
                 or_expr = " | ".join(lexemes)
                 or_tsq = func.to_tsquery("simple", or_expr)
                 or_rank = func.ts_rank_cd(DocumentChunk.search_tsv, or_tsq).label("lex_rank")

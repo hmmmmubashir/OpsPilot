@@ -54,6 +54,9 @@ class RetrievalOrchestrator:
         language: str | None = None,
         path_prefix: str | None = None,
         rrf_k: int | None = None,
+        candidate_limit: int | None = None,
+        dense_candidate_limit: int | None = None,
+        lexical_allow_or_fallback: bool = True,
         enable_dense: bool = True,
         enable_lexical: bool = True,
         enable_structural: bool = True,
@@ -79,7 +82,15 @@ class RetrievalOrchestrator:
             raise RetrievalValidationError("At least one retrieval lane must be enabled.")
 
         effective_k = rrf_k or self._settings.ai_retrieval_rrf_k
-        candidate_limit = max(effective_limit, self._settings.ai_retrieval_candidate_limit)
+        effective_cand_limit = max(
+            effective_limit,
+            candidate_limit or self._settings.ai_retrieval_candidate_limit,
+        )
+        dense_limit = (
+            max(effective_limit, dense_candidate_limit)
+            if dense_candidate_limit is not None
+            else effective_cand_limit
+        )
 
         scope = self._scope_resolver.resolve(
             organization_id=organization_id,
@@ -115,17 +126,24 @@ class RetrievalOrchestrator:
             if enable_dense:
                 try:
                     lane_results.append(
-                        dense_retriever.search(clean_query, scope=scope, limit=candidate_limit)
+                        dense_retriever.search(clean_query, scope=scope, limit=dense_limit)
                     )
                 except EmbeddingValidationError as exc:
                     raise RetrievalValidationError(str(exc)) from exc
             if enable_lexical:
                 lane_results.append(
-                    lexical_retriever.search(clean_query, scope=scope, limit=candidate_limit)
+                    lexical_retriever.search(
+                        clean_query,
+                        scope=scope,
+                        limit=effective_cand_limit,
+                        allow_or_fallback=lexical_allow_or_fallback,
+                    )
                 )
             if enable_structural and source_scope != "docs":
                 lane_results.append(
-                    structural_retriever.search(clean_query, scope=scope, limit=candidate_limit)
+                    structural_retriever.search(
+                        clean_query, scope=scope, limit=effective_cand_limit
+                    )
                 )
             elif enable_structural and source_scope == "docs":
                 lane_results.append(
@@ -158,7 +176,7 @@ class RetrievalOrchestrator:
         fused = fusion.fuse(
             lane_results,
             limit=effective_limit,
-            candidate_limit_per_lane=candidate_limit,
+            candidate_limit_per_lane=max(effective_cand_limit, dense_limit),
         )
         evidence = self._evidence_builder.build(fused, scope=scope)
 
