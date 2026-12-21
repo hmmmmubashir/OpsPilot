@@ -2,8 +2,10 @@
 
 from app.ai.rag.embeddings import (
     DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MAX_TOKENS,
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_EMBEDDING_REVISION,
+    NOMIC_SPECIAL_TOKEN_OVERHEAD,
     CanonicalEmbeddingInput,
     DeterministicTestEmbeddingProvider,
     EmbeddingDimensionMismatchError,
@@ -17,6 +19,7 @@ from app.ai.rag.embeddings import (
     FastEmbedBackend,
     FastEmbedOnnxProvider,
     OllamaEmbeddingProvider,
+    TokenizerLike,
     build_document_embedding_input,
     build_embedding_provider,
     build_query_embedding_input,
@@ -27,6 +30,7 @@ from app.ai.rag.embeddings import (
 __all__ = [
     "CanonicalEmbeddingInput",
     "DEFAULT_EMBEDDING_DIM",
+    "DEFAULT_EMBEDDING_MAX_TOKENS",
     "DEFAULT_EMBEDDING_MODEL",
     "DEFAULT_EMBEDDING_REVISION",
     "DeterministicTestEmbeddingProvider",
@@ -40,7 +44,9 @@ __all__ = [
     "EmbeddingValidationError",
     "FastEmbedBackend",
     "FastEmbedOnnxProvider",
+    "NOMIC_SPECIAL_TOKEN_OVERHEAD",
     "OllamaEmbeddingProvider",
+    "TokenizerLike",
     "build_document_embedding_input",
     "build_embedding_provider",
     "build_query_embedding_input",

@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     ai_embedding_concurrency: int = Field(default=1, ge=1, le=8)
     ai_embedding_cpu_fallback_enabled: bool = True
     ai_embedding_max_input_chars: int = Field(default=24_000, ge=256, le=128_000)
-    ai_embedding_max_input_tokens: int = Field(default=8192, ge=128, le=32_768)
+    ai_embedding_max_input_tokens: int = Field(default=8192, ge=128, le=8192)
     ai_chunker_version: str = "v1"
     ai_ollama_base_url: str = "http://127.0.0.1:11434"
     ai_llm_model: str = "qwen3:4b-instruct"
@@ -150,11 +150,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_embedding_compatibility(self) -> "Settings":
-        """Enforce 768-dimensional schema compatibility for configured embedding models."""
+        """Enforce 768-dim schema compatibility and Nomic 8,192-token context limit."""
         if self.ai_embedding_dim != 768:
             raise ValueError(
                 f"ai_embedding_dim must be 768 to match document_chunks VECTOR(768); "
                 f"got {self.ai_embedding_dim}."
+            )
+        if self.ai_embedding_max_input_tokens > 8192:
+            raise ValueError(
+                f"ai_embedding_max_input_tokens ({self.ai_embedding_max_input_tokens}) exceeds "
+                "nomic-embed-text:v1.5 maximum context limit of 8192 tokens."
             )
         if self.ai_embedding_model not in SUPPORTED_SCHEMA_EMBEDDING_MODELS:
             supported = ", ".join(sorted(SUPPORTED_SCHEMA_EMBEDDING_MODELS))

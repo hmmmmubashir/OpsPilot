@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "nomic-embed-text:v1.5"
 DEFAULT_EMBEDDING_REVISION = "v1.5"
 DEFAULT_EMBEDDING_DIM = 768
+DEFAULT_EMBEDDING_MAX_TOKENS = 8192
+NOMIC_SPECIAL_TOKEN_OVERHEAD = 2  # [CLS] and [SEP] tokens added during encoding
 
 _FASTEMBED_MODEL_MAP: dict[str, str] = {
     "nomic-embed-text:v1.5": "nomic-ai/nomic-embed-text-v1.5",
@@ -110,11 +112,18 @@ def _validate_input_limits(
             f"{label} length ({len(prefixed_text)} chars) exceeds limit ({max_input_chars})."
         )
     if max_input_tokens is not None:
-        estimated_tokens = estimate_token_count(prefixed_text)
+        if max_input_tokens > DEFAULT_EMBEDDING_MAX_TOKENS:
+            raise EmbeddingValidationError(
+                f"Configured max_input_tokens ({max_input_tokens}) exceeds "
+                f"Nomic maximum context ({DEFAULT_EMBEDDING_MAX_TOKENS})."
+            )
+        # Reserve space for model special tokens ([CLS]/[SEP]) alongside task-prefixed input.
+        estimated_tokens = estimate_token_count(prefixed_text) + NOMIC_SPECIAL_TOKEN_OVERHEAD
         if estimated_tokens > max_input_tokens:
             raise EmbeddingValidationError(
-                f"{label} estimated token count ({estimated_tokens}) exceeds limit "
-                f"({max_input_tokens}); input would risk silent truncation."
+                f"{label} estimated token count including special-token overhead "
+                f"({estimated_tokens}) exceeds limit ({max_input_tokens}); "
+                "input would risk silent truncation."
             )
 
 
@@ -166,6 +175,15 @@ def build_query_embedding_input(
         label="Query",
     )
     return prefixed
+
+
+@runtime_checkable
+class TokenizerLike(Protocol):
+    """Minimal HuggingFace `tokenizers.Tokenizer`-compatible protocol for untruncated counting."""
+
+    def encode(self, sequence: str, *args: Any, **kwargs: Any) -> Any: ...
+
+    def no_truncation(self) -> None: ...
 
 
 @runtime_checkable
@@ -226,6 +244,11 @@ class _BaseEmbeddingProvider:
             raise EmbeddingValidationError(
                 f"Model {metadata.model_name!r} is not supported for the current "
                 f"{DEFAULT_EMBEDDING_DIM}-dim schema."
+            )
+        if not (1 <= metadata.max_input_tokens <= DEFAULT_EMBEDDING_MAX_TOKENS):
+            raise EmbeddingValidationError(
+                f"max_input_tokens ({metadata.max_input_tokens}) must be within "
+                f"1..{DEFAULT_EMBEDDING_MAX_TOKENS} for {metadata.model_name!r}."
             )
 
         self._metadata = metadata
@@ -458,10 +481,11 @@ class FastEmbedOnnxProvider(_BaseEmbeddingProvider):
         batch_size: int = 16,
         concurrency: int = 1,
         max_input_chars: int = 24_000,
-        max_input_tokens: int = 8192,
+        max_input_tokens: int = DEFAULT_EMBEDDING_MAX_TOKENS,
         cache_dir: str | None = None,
         threads: int | None = None,
         backend: FastEmbedBackend | None = None,
+        tokenizer: TokenizerLike | None = None,
     ) -> None:
         resolved_model = _FASTEMBED_MODEL_MAP.get(model_name, model_name)
         super().__init__(
@@ -479,6 +503,9 @@ class FastEmbedOnnxProvider(_BaseEmbeddingProvider):
         self._cache_dir = cache_dir
         self._threads = threads
         self._backend = backend
+        self._injected_tokenizer = tokenizer
+        self._validation_tokenizer: TokenizerLike | None = None
+        self._backend_max_length: int | None = None
 
     def _get_backend(self) -> FastEmbedBackend:
         if self._backend is not None:
@@ -503,21 +530,97 @@ class FastEmbedOnnxProvider(_BaseEmbeddingProvider):
             ) from exc
         return self._backend
 
-    def _check_backend_token_limits(self, backend: FastEmbedBackend, batch: list[str]) -> None:
-        """Fail cleanly if an optional runtime tokenizer exceeds max_input_tokens."""
+    @staticmethod
+    def _clone_non_truncating_tokenizer(source_tokenizer: Any) -> TokenizerLike | None:
+        """Clone an independent tokenizer with truncation disabled without mutating source."""
+        to_str_fn = getattr(source_tokenizer, "to_str", None)
+        from_str_fn = getattr(type(source_tokenizer), "from_str", None)
+        if callable(to_str_fn) and callable(from_str_fn):
+            serialized = to_str_fn()
+            if not isinstance(serialized, str) or not serialized:
+                return None
+            cloned = from_str_fn(serialized)
+            if cloned is source_tokenizer:
+                return None
+            no_trunc = getattr(cloned, "no_truncation", None)
+            if not callable(no_trunc):
+                return None
+            no_trunc()
+            if getattr(cloned, "truncation", None) is not None:
+                return None
+            if callable(getattr(cloned, "encode", None)):
+                return cloned  # type: ignore[return-value]
+        return None
+
+    def _resolve_validation_tokenizer(self, backend: FastEmbedBackend) -> TokenizerLike:
+        """Obtain a verified non-truncating tokenizer without altering the backend's tokenizer."""
+        if self._validation_tokenizer is not None:
+            return self._validation_tokenizer
+
         inner_model = getattr(backend, "model", None)
-        tokenizer = getattr(inner_model, "tokenizer", None)
-        encode_fn = getattr(tokenizer, "encode", None)
-        if not callable(encode_fn):
-            return
+        source_tokenizer = getattr(inner_model, "tokenizer", None) or getattr(
+            backend, "tokenizer", None
+        )
+        if source_tokenizer is not None:
+            trunc_cfg = getattr(source_tokenizer, "truncation", None)
+            if isinstance(trunc_cfg, dict) and isinstance(trunc_cfg.get("max_length"), int):
+                self._backend_max_length = trunc_cfg["max_length"]
+
+        candidate = self._injected_tokenizer
+        if candidate is not None:
+            cloned = self._clone_non_truncating_tokenizer(candidate)
+            if cloned is not None:
+                self._validation_tokenizer = cloned
+                return cloned
+            if getattr(candidate, "truncation", None) is None and callable(
+                getattr(candidate, "no_truncation", None)
+            ):
+                candidate.no_truncation()
+                if getattr(candidate, "truncation", None) is None:
+                    self._validation_tokenizer = candidate
+                    return candidate
+
+        if source_tokenizer is not None:
+            cloned = self._clone_non_truncating_tokenizer(source_tokenizer)
+            if cloned is not None:
+                self._validation_tokenizer = cloned
+                return cloned
+
+        raise EmbeddingValidationError(
+            "Unable to establish a non-truncating tokenizer for FastEmbed input validation; "
+            "refusing to proceed without verifying original token count."
+        )
+
+    @staticmethod
+    def _count_tokens_untruncated(tokenizer: TokenizerLike, text: str) -> int:
+        """Encode full original input including special tokens without silent truncation."""
+        try:
+            encoded = tokenizer.encode(text, add_special_tokens=True)
+            overhead = 0
+        except TypeError:
+            encoded = tokenizer.encode(text)
+            overhead = NOMIC_SPECIAL_TOKEN_OVERHEAD
+
+        token_ids = getattr(encoded, "ids", encoded)
+        if not isinstance(token_ids, Sequence):
+            raise EmbeddingValidationError(
+                "FastEmbed validation tokenizer returned unexpected token sequence."
+            )
+        return len(token_ids) + overhead
+
+    def _check_backend_token_limits(self, backend: FastEmbedBackend, batch: list[str]) -> None:
+        """Verify original untruncated token lengths before calling FastEmbed embed()."""
+        val_tokenizer = self._resolve_validation_tokenizer(backend)
         max_tokens = self._metadata.max_input_tokens
+        if self._backend_max_length is not None:
+            max_tokens = min(max_tokens, self._backend_max_length)
+
         for text in batch:
-            encoded = encode_fn(text)
-            token_ids = getattr(encoded, "ids", encoded)
-            if isinstance(token_ids, Sequence) and len(token_ids) > max_tokens:
+            token_count = self._count_tokens_untruncated(val_tokenizer, text)
+            if token_count > max_tokens:
                 raise EmbeddingValidationError(
-                    f"FastEmbed tokenized input length ({len(token_ids)}) exceeds "
-                    f"model limit ({max_tokens}); refusing silent truncation."
+                    f"FastEmbed original tokenized input length ({token_count}) exceeds "
+                    f"context limit ({max_tokens}); refusing silent truncation."
                 )
 
     def _embed_prefixed_batch(self, batch: list[str]) -> list[list[float]]:

@@ -10,6 +10,7 @@ import pytest
 
 from app.ai.rag.embeddings import (
     DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MAX_TOKENS,
     DEFAULT_EMBEDDING_MODEL,
     DeterministicTestEmbeddingProvider,
     EmbeddingDimensionMismatchError,
@@ -231,9 +232,47 @@ def test_ollama_provider_validates_dimensions_timeouts_and_unavailable_errors() 
 
 
 def test_fastembed_provider_request_construction_prefixes_and_validation() -> None:
+    class _Encoding:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    class _CloneableFakeTokenizer:
+        """Simulates HuggingFace `tokenizers.Tokenizer` with initialization-time truncation."""
+
+        def __init__(self, max_length: int | None = 8192) -> None:
+            self.truncation: dict[str, int] | None = (
+                {"max_length": max_length} if max_length is not None else None
+            )
+
+        def to_str(self) -> str:
+            max_len = self.truncation["max_length"] if self.truncation else None
+            return json.dumps({"max_length": max_len})
+
+        @classmethod
+        def from_str(cls, data: str) -> _CloneableFakeTokenizer:
+            parsed = json.loads(data)
+            return cls(max_length=parsed["max_length"])
+
+        def no_truncation(self) -> None:
+            self.truncation = None
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> _Encoding:
+            words = text.split()
+            ids = list(range(len(words) + (2 if add_special_tokens else 0)))
+            if self.truncation is not None:
+                ids = ids[: self.truncation["max_length"]]
+            return _Encoding(ids)
+
     seen_batches: list[tuple[list[str], int]] = []
 
     class FakeFastEmbedBackend:
+        class _InnerModel:
+            def __init__(self, max_length: int = 8192) -> None:
+                self.tokenizer = _CloneableFakeTokenizer(max_length=max_length)
+
+        def __init__(self, max_length: int = 8192) -> None:
+            self.model = self._InnerModel(max_length=max_length)
+
         def embed(
             self,
             documents: list[str],
@@ -245,13 +284,15 @@ def test_fastembed_provider_request_construction_prefixes_and_validation() -> No
             seen_batches.append((list(documents), batch_size))
             return [[0.01] * DEFAULT_EMBEDDING_DIM for _ in documents]
 
+    fake_backend = FakeFastEmbedBackend(max_length=8192)
     provider = FastEmbedOnnxProvider(
         model_name="nomic-embed-text:v1.5",
         batch_size=2,
-        backend=FakeFastEmbedBackend(),
+        backend=fake_backend,
     )
     assert provider.metadata.model_name == "nomic-ai/nomic-embed-text-v1.5"
     assert provider.metadata.dimensions == 768
+    assert provider.metadata.max_input_tokens == DEFAULT_EMBEDDING_MAX_TOKENS
 
     vecs = provider.embed_documents(["alpha", ("beta", "Doc: guide.md"), "gamma"])
     assert len(vecs) == 3
@@ -263,22 +304,19 @@ def test_fastembed_provider_request_construction_prefixes_and_validation() -> No
     q_vec = provider.embed_query("login 401")
     assert len(q_vec) == 768
     assert seen_batches[2] == (["search_query: login 401"], 1)
+    # Backend's own shared tokenizer MUST keep its original truncation setting intact
+    assert fake_backend.model.tokenizer.truncation == {"max_length": 8192}
 
     with pytest.raises(EmbeddingDimensionMismatchError, match="schema requires 768"):
         FastEmbedOnnxProvider(model_name="nomic-embed-text:v1.5", dimensions=384)
+    with pytest.raises(EmbeddingValidationError, match="1..8192"):
+        FastEmbedOnnxProvider(model_name="nomic-embed-text:v1.5", max_input_tokens=9000)
 
-    class TokenizerExceedingLimitBackend:
-        class _InnerModel:
-            class _Tokenizer:
-                @staticmethod
-                def encode(text: str) -> list[int]:
-                    del text
-                    return list(range(50))
+    # Oversized input where backend tokenizer truncates at 16 tokens must still be caught & rejected
+    # before backend.embed() is ever called, without mutating backend.model.tokenizer.
+    trunc_calls: list[list[str]] = []
 
-            tokenizer = _Tokenizer()
-
-        model = _InnerModel()
-
+    class TruncatingBackend(FakeFastEmbedBackend):
         def embed(
             self,
             documents: list[str],
@@ -287,18 +325,53 @@ def test_fastembed_provider_request_construction_prefixes_and_validation() -> No
             **kwargs: object,
         ) -> list[list[float]]:
             del batch_size, parallel, kwargs
+            trunc_calls.append(list(documents))
             return [[0.01] * DEFAULT_EMBEDDING_DIM for _ in documents]
 
-    tok_capped_fastembed = FastEmbedOnnxProvider(
+    trunc_backend = TruncatingBackend(max_length=16)
+    trunc_provider = FastEmbedOnnxProvider(
         model_name="nomic-embed-text:v1.5",
         max_input_chars=10_000,
-        max_input_tokens=10,
-        backend=TokenizerExceedingLimitBackend(),
+        max_input_tokens=8192,
+        backend=trunc_backend,
     )
+    # 20 words + prefix + 2 special tokens = 23 tokens > 16; backend tokenizer alone caps at 16
+    oversized_text = " ".join(f"tok{i}" for i in range(20))
+    assert len(trunc_backend.model.tokenizer.encode(oversized_text).ids) == 16
     with pytest.raises(EmbeddingValidationError, match="refusing silent truncation"):
-        tok_capped_fastembed.embed_document("short text")
+        trunc_provider.embed_document(oversized_text)
+    assert trunc_calls == []
+    assert trunc_backend.model.tokenizer.truncation == {"max_length": 16}
 
-    class NonFiniteBackend:
+    # Normal-sized input passes and dispatches cleanly
+    ok_vec = trunc_provider.embed_document("normal short chunk")
+    assert len(ok_vec) == 768
+    assert len(trunc_calls) == 1
+
+    # Uncloneable / missing tokenizer fails safely rather than silently proceeding
+    class UnverifiableBackend:
+        class _InnerModel:
+            class _NonCloneableTokenizer:
+                @staticmethod
+                def encode(text: str) -> list[int]:
+                    return [1, 2, 3][: len(text)]
+
+            tokenizer = _NonCloneableTokenizer()
+
+        model = _InnerModel()
+
+        def embed(self, documents: list[str], **kwargs: object) -> list[list[float]]:
+            del kwargs
+            raise AssertionError("embed() must not be called when tokenizer cannot be verified")
+
+    unverifiable_provider = FastEmbedOnnxProvider(
+        model_name="nomic-embed-text:v1.5",
+        backend=UnverifiableBackend(),
+    )
+    with pytest.raises(EmbeddingValidationError, match="non-truncating tokenizer"):
+        unverifiable_provider.embed_query("check failure")
+
+    class NonFiniteBackend(FakeFastEmbedBackend):
         def embed(
             self,
             documents: list[str],
@@ -374,6 +447,15 @@ def test_settings_enforce_768d_compatible_models_and_4096_llm_context() -> None:
 
     with pytest.raises(ValueError, match="768"):
         Settings(ai_embedding_dim=384)
+
+    with pytest.raises(ValueError, match="8192"):
+        Settings(ai_embedding_max_input_tokens=8193)
+
+    with pytest.raises(EmbeddingValidationError, match="1..8192"):
+        OllamaEmbeddingProvider(
+            base_url="http://127.0.0.1:11434",
+            max_input_tokens=8193,
+        )
 
     with pytest.raises(ValueError, match="Unsupported ai_embedding_model"):
         Settings(ai_embedding_model="BAAI/bge-small-en-v1.5")
