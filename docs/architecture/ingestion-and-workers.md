@@ -197,3 +197,16 @@ All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) 
   - `POST .../knowledge/index`, `POST .../repositories/{repo_id}/index`, `POST .../documents/{document_id}/index` (`owner`/`admin`/`member`, CSRF, `202 Accepted` / `409 Conflict` on active job).
   - `GET .../knowledge/status` (all 4 roles; returns aggregate counts + active model/revision/chunker signature without exposing vectors or storage paths).
   - `GET .../knowledge/jobs`, `GET .../knowledge/jobs/{job_id}`, and `POST .../knowledge/jobs/{job_id}/retry` (tenant-scoped listing, polling, and failed/partial retry).
+
+---
+
+## 9. Snapshot Manifests & Tree-sitter Code Analysis Pipeline (Task 08 Milestone 3)
+
+- **Snapshot Manifest Lifecycle (`RepositorySyncExecutor`)**: Repository synchronization resolves unchanged files to their existing `DocumentVersion` rows, inserts new versions only when content changes, omits deleted files, stores a canonical `repository_snapshots` row (`complete` or `incomplete`) plus `repository_snapshot_files` manifest entries, and blocks automatic OSKE triggers whenever a sync finishes `partial`/`failed` with an `incomplete` snapshot.
+- **Celery Task & Transactional Dispatch (`analyze_code_structure_task`)**: Runs `IngestionJob(job_type='code_analysis')` on the `ingestion` queue via `IngestionDispatcher` (`FOR UPDATE SKIP LOCKED`) and `CodeAnalysisExecutor`:
+  - **Complete-Sync Auto Hook**: When `oske_auto_analyze_on_sync=True`, `sync_repository_task` calls `enqueue_auto_code_analysis_best_effort()` **only** when the sync ends `completed` and `snapshot_status == 'complete'`.
+  - **Deduplication & Idempotency**: Non-forced runs reuse an existing `completed` `CodeAnalysisRun` matching `(snapshot_id, parser_version)` rather than duplicating entity/edge rows, while `oske_parser_version` upgrades or `force=True` record distinct versioned runs. Active `code_analysis` jobs serialize per `Repository` row lock (`FOR UPDATE`) and reject duplicate triggers with `409 Conflict`.
+  - **Transient vs. Permanent Handling**: Database outages (`SQLAlchemyError`) trigger bounded exponential retries via `schedule_retry()` + `RetryableAnalysisTaskError`, whereas per-file syntax/size/AST-depth/node limits isolate diagnostics on the run without crashing healthy files in the snapshot.
+- **Code Structure APIs (`/api/v1/organizations/{org_id}/projects/{project_id}/repositories/{repo_id}/code-structure`)**:
+  - `POST .../analyze` & `POST .../jobs/{job_id}/retry` (`owner`/`admin`/`member`, CSRF) → `202 Accepted` / `409 Conflict` (`incomplete` snapshot or active job) / `404` cross-tenant.
+  - `GET .../status`, `GET .../snapshots`, `GET .../runs`, `GET .../summary`, `GET .../entities`, `GET .../entities/{entity_id}`, and `GET .../entities/{entity_id}/relationships` (all 4 roles; strictly scoped by `(organization_id, project_id, repository_id)`).

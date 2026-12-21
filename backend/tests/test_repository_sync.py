@@ -639,7 +639,8 @@ def test_repository_sync_pipeline_incremental_truncated_bfs_secrets_and_retentio
             app_doc = doc_repo.get_repo_file(org_id, project_id, repo_id, "src/app.py")
             assert app_doc is not None
             retained_nums = [v.version_number for v in doc_repo.list_versions(org_id, app_doc.id)]
-            assert retained_nums == [5, 4, 3, 1]
+            # Immutable OSKE commit snapshots preserve referenced historical versions (v1..v5).
+            assert retained_nums == [5, 4, 3, 2, 1]
 
         # --- Forced sync at unchanged phase=5 re-fetches blobs without duplicating v5 ---
         state["blob_calls"] = []
@@ -661,7 +662,7 @@ def test_repository_sync_pipeline_incremental_truncated_bfs_secrets_and_retentio
             app_doc = doc_repo.get_repo_file(org_id, project_id, repo_id, "src/app.py")
             assert app_doc is not None
             nums_after = [v.version_number for v in doc_repo.list_versions(org_id, app_doc.id)]
-            assert nums_after == [5, 4, 3, 1]
+            assert nums_after == [5, 4, 3, 2, 1]
     finally:
         with factory() as cleanup:
             cleanup.execute(delete(Organization).where(Organization.id == org_id))

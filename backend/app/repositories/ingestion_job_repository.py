@@ -433,6 +433,57 @@ class IngestionJobRepository:
         self._db.flush()
         return job
 
+    def get_active_code_analysis_job(
+        self,
+        organization_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        snapshot_id: uuid.UUID,
+    ) -> IngestionJob | None:
+        """Return currently queued or running code_analysis job for one repo snapshot."""
+        stmt = select(IngestionJob).where(
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.repository_id == repository_id,
+            IngestionJob.snapshot_id == snapshot_id,
+            IngestionJob.job_type == IngestionJobType.CODE_ANALYSIS.value,
+            IngestionJob.status.in_(
+                [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+            ),
+        )
+        return self._db.scalar(stmt)
+
+    def create_code_analysis_job(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        snapshot_id: uuid.UUID,
+        target_commit_sha: str | None = None,
+        triggered_by_user_id: uuid.UUID | None = None,
+        force_rebuild: bool = False,
+        idempotency_key: str | None = None,
+        max_attempts: int = 3,
+    ) -> IngestionJob:
+        """Insert a queued repository AST code_analysis job in PostgreSQL."""
+        job = IngestionJob(
+            organization_id=organization_id,
+            project_id=project_id,
+            repository_id=repository_id,
+            document_id=None,
+            snapshot_id=snapshot_id,
+            analysis_run_id=None,
+            triggered_by_user_id=triggered_by_user_id,
+            job_type=IngestionJobType.CODE_ANALYSIS.value,
+            status=IngestionJobStatus.QUEUED.value,
+            target_commit_sha=target_commit_sha,
+            force_sync=force_rebuild,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+        )
+        self._db.add(job)
+        self._db.flush()
+        return job
+
     def mark_dispatched(
         self,
         organization_id: uuid.UUID,

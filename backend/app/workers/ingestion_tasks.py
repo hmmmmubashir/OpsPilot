@@ -15,8 +15,14 @@ from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
+from app.models.oske import CodeAnalysisRun, CodeAnalysisStatus, RepositorySnapshotStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
+from app.services.code_analysis_service import (
+    CodeAnalysisExecutor,
+    RetryableAnalysisTaskError,
+    enqueue_auto_code_analysis_best_effort,
+)
 from app.services.document_service import (
     DocumentExtractionExecutor,
     RetryableExtractionTaskError,
@@ -69,7 +75,10 @@ def _record_task_failure(
                     error_message=final_message,
                 )
                 if (
-                    job.job_type != IngestionJobType.KNOWLEDGE_INDEX.value
+                    job.job_type not in {
+                        IngestionJobType.KNOWLEDGE_INDEX.value,
+                        IngestionJobType.CODE_ANALYSIS.value,
+                    }
                     and job.document_id is not None
                 ):
                     doc = DocumentRepository(db).get_by_id(organization_id, job.document_id)
@@ -77,6 +86,15 @@ def _record_task_failure(
                         doc.status = DocumentStatus.FAILED.value
                         doc.error_code = error_code
                         doc.error_message = final_message
+                if (
+                    job.job_type == IngestionJobType.CODE_ANALYSIS.value
+                    and job.analysis_run_id is not None
+                ):
+                    run = db.get(CodeAnalysisRun, job.analysis_run_id)
+                    if run is not None and run.status == CodeAnalysisStatus.RUNNING.value:
+                        run.status = CodeAnalysisStatus.FAILED.value
+                        run.error_code = error_code
+                        run.error_message = final_message
             db.commit()
 
 
@@ -139,6 +157,25 @@ def sync_repository_task(
                     project_id=project_id,
                     repository_id=repo_id,
                     document_id=None,
+                    settings=settings,
+                    celery_client=celery_app,
+                )
+        if (
+            result.outcome == "completed"
+            and result.snapshot_id is not None
+            and result.snapshot_status == RepositorySnapshotStatus.COMPLETE.value
+        ):
+            with session_factory() as lookup_db:
+                completed_job = IngestionJobRepository(lookup_db).get_by_id(org_uuid, job_uuid)
+                project_id = completed_job.project_id if completed_job is not None else None
+                repo_id = completed_job.repository_id if completed_job is not None else None
+            if project_id is not None and repo_id is not None:
+                enqueue_auto_code_analysis_best_effort(
+                    session_factory,
+                    organization_id=org_uuid,
+                    project_id=project_id,
+                    repository_id=repo_id,
+                    snapshot_id=result.snapshot_id,
                     settings=settings,
                     celery_client=celery_app,
                 )
@@ -344,5 +381,81 @@ def index_knowledge_task(
             error_code="unexpected_worker_error",
             retry_message="Unexpected worker failure; job requeued.",
             final_message="Knowledge indexing encountered an unexpected error.",
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    name="app.workers.ingestion_tasks.analyze_code_structure_task",
+    max_retries=5,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def analyze_code_structure_task(
+    self: Task,
+    *,
+    organization_id: str,
+    job_id: str,
+) -> dict[str, object]:
+    """Execute a PostgreSQL-backed Tree-sitter AST & OSKE structural analysis job."""
+    org_uuid = uuid.UUID(organization_id)
+    job_uuid = uuid.UUID(job_id)
+    settings = get_settings()
+    session_factory = get_session_factory()
+
+    executor = CodeAnalysisExecutor(
+        session_factory=session_factory,
+        settings=settings,
+    )
+
+    try:
+        result = executor.execute_analysis_job(
+            org_uuid,
+            job_uuid,
+            celery_task_id=self.request.id,
+            queued_via_celery=not bool(self.request.is_eager),
+        )
+        return {
+            "outcome": result.outcome,
+            "job_id": str(result.job_id),
+            "analysis_run_id": str(result.analysis_run_id) if result.analysis_run_id else None,
+            "snapshot_id": str(result.snapshot_id) if result.snapshot_id else None,
+            "status": result.status,
+            "files_total": result.files_total,
+            "files_parsed": result.files_parsed,
+            "files_failed": result.files_failed,
+            "entities_count": result.entities_count,
+            "relationships_count": result.relationships_count,
+        }
+    except RetryableAnalysisTaskError as exc:
+        logger.warning(
+            "Retrying analyze_code_structure_task job_id=%s countdown=%ds",
+            job_uuid,
+            exc.delay_seconds,
+        )
+        raise self.retry(exc=exc, countdown=exc.delay_seconds) from exc
+    except SoftTimeLimitExceeded:
+        logger.error("Code analysis task hit soft time limit job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Code analysis task exceeded worker time limit; requeued.",
+            final_message="Code analysis exceeded worker time limit.",
+        )
+        raise
+    except Retry:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in analyze_code_structure_task job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; job requeued.",
+            final_message="Code analysis encountered an unexpected error.",
         )
         raise

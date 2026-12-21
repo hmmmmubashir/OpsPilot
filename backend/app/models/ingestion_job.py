@@ -33,6 +33,7 @@ class IngestionJobType(StrEnum):
     REPO_SYNC = "repo_sync"
     DOC_EXTRACT = "doc_extract"
     KNOWLEDGE_INDEX = "knowledge_index"
+    CODE_ANALYSIS = "code_analysis"
 
 
 class IngestionJobStatus(StrEnum):
@@ -81,12 +82,36 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_ingestion_jobs_org_rescan_repository",
             ondelete="SET NULL (rescan_repository_id)",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "repository_id", "snapshot_id"],
+            [
+                "repository_snapshots.organization_id",
+                "repository_snapshots.repository_id",
+                "repository_snapshots.id",
+            ],
+            name="fk_ingestion_jobs_org_repo_snapshot",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "snapshot_id", "analysis_run_id"],
+            [
+                "code_analysis_runs.organization_id",
+                "code_analysis_runs.snapshot_id",
+                "code_analysis_runs.id",
+            ],
+            name="fk_ingestion_jobs_org_snapshot_analysis_run",
+            ondelete="SET NULL (analysis_run_id)",
+        ),
         CheckConstraint(
             "rescan_repository_id IS NULL OR job_type = 'knowledge_index'",
             name="rescan_repository_only_for_knowledge_index",
         ),
         CheckConstraint(
-            "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index')",
+            "(snapshot_id IS NULL AND analysis_run_id IS NULL) OR job_type = 'code_analysis'",
+            name="analysis_targets_only_for_code_analysis",
+        ),
+        CheckConstraint(
+            "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index', 'code_analysis')",
             name="valid_job_type",
         ),
         CheckConstraint(
@@ -96,6 +121,7 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "(job_type = 'repo_sync' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
             "(job_type = 'doc_extract' AND document_id IS NOT NULL AND repository_id IS NULL) OR "
+            "(job_type = 'code_analysis' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
             "(job_type = 'knowledge_index' AND "
             "NOT (repository_id IS NOT NULL AND document_id IS NOT NULL))",
             name="valid_job_target",
@@ -117,6 +143,13 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "document_id",
             unique=True,
             postgresql_where=text("job_type = 'doc_extract' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_ingestion_jobs_active_code_analysis",
+            "repository_id",
+            "snapshot_id",
+            unique=True,
+            postgresql_where=text("job_type = 'code_analysis' AND status IN ('queued', 'running')"),
         ),
         Index(
             "ix_ingestion_jobs_org_project_created",
@@ -179,6 +212,14 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         server_default=text("false"),
     )
     rescan_repository_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+    snapshot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+    analysis_run_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         nullable=True,
     )

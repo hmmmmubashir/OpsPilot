@@ -43,10 +43,12 @@ from app.models.document import DocumentStatus
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus
 from app.models.integration import IntegrationStatus
 from app.models.organization import Organization
+from app.models.oske import RepositorySnapshotStatus
 from app.models.repository import Repository, RepositoryIndexStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.integration_repository import IntegrationRepository
+from app.repositories.oske_repository import OSKERepository, SnapshotManifestEntryInput
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.repository_repository import RepositoryRepository
 from app.services.github_token_service import GitHubTokenService
@@ -108,6 +110,8 @@ class SyncExecutionResult:
     processed_items: int = 0
     skipped_items: int = 0
     failed_items: int = 0
+    snapshot_id: uuid.UUID | None = None
+    snapshot_status: str | None = None
 
 
 def _guess_source_mime_type(file_path: str) -> str:
@@ -733,38 +737,53 @@ class RepositorySyncExecutor:
                 )
 
             if not force_sync and last_indexed_commit_sha == branch_head.commit_sha:
+                existing_snap_id: uuid.UUID | None = None
+                existing_snap_status: str | None = None
                 with self._session_factory() as db:
-                    repo = RepositoryRepository(db).get_by_project_and_id(
+                    existing_snap = OSKERepository(db).get_snapshot_by_commit(
                         organization_id,
-                        project_id,
                         repository_id,
+                        branch_head.commit_sha,
+                        tree_sha=branch_head.tree_sha,
+                        status=RepositorySnapshotStatus.COMPLETE,
                     )
-                    job = IngestionJobRepository(db).get_by_id(organization_id, job_id)
-                    if repo is None or job is None:
-                        db.commit()
-                        return SyncExecutionResult(outcome="cancelled", job_id=job_id)
+                    if existing_snap is not None:
+                        repo = RepositoryRepository(db).get_by_project_and_id(
+                            organization_id,
+                            project_id,
+                            repository_id,
+                        )
+                        job = IngestionJobRepository(db).get_by_id(organization_id, job_id)
+                        if repo is None or job is None:
+                            db.commit()
+                            return SyncExecutionResult(outcome="cancelled", job_id=job_id)
 
-                    done_at = datetime.now(UTC)
-                    IngestionJobRepository(db).mark_terminal(
-                        organization_id,
-                        job_id,
-                        status=IngestionJobStatus.COMPLETED,
-                        total_items=0,
-                        processed_items=0,
-                        skipped_items=0,
-                        failed_items=0,
-                        completed_at=done_at,
+                        done_at = datetime.now(UTC)
+                        IngestionJobRepository(db).mark_terminal(
+                            organization_id,
+                            job_id,
+                            status=IngestionJobStatus.COMPLETED,
+                            total_items=0,
+                            processed_items=0,
+                            skipped_items=0,
+                            failed_items=0,
+                            completed_at=done_at,
+                        )
+                        repo.index_status = RepositoryIndexStatus.READY.value
+                        repo.last_synced_at = done_at
+                        repo.last_error_message = None
+                        job.target_commit_sha = branch_head.commit_sha
+                        existing_snap_id = existing_snap.id
+                        existing_snap_status = existing_snap.status
+                        db.commit()
+                if existing_snap_id is not None:
+                    return SyncExecutionResult(
+                        outcome="noop_unchanged",
+                        job_id=job_id,
+                        status=IngestionJobStatus.COMPLETED.value,
+                        snapshot_id=existing_snap_id,
+                        snapshot_status=existing_snap_status,
                     )
-                    repo.index_status = RepositoryIndexStatus.READY.value
-                    repo.last_synced_at = done_at
-                    repo.last_error_message = None
-                    job.target_commit_sha = branch_head.commit_sha
-                    db.commit()
-                return SyncExecutionResult(
-                    outcome="noop_unchanged",
-                    job_id=job_id,
-                    status=IngestionJobStatus.COMPLETED.value,
-                )
 
             raw_entries, active_token = self._discover_tree_entries(
                 owner=owner,
@@ -843,6 +862,7 @@ class RepositorySyncExecutor:
 
         raw_paths = {entry.path for entry in raw_entries}
         to_download: list[RepoTreeEntry] = []
+        verified_manifest: dict[str, SnapshotManifestEntryInput] = {}
 
         with self._session_factory() as db:
             repo = RepositoryRepository(db).get_by_project_and_id(
@@ -890,6 +910,13 @@ class RepositorySyncExecutor:
                             organization_id,
                             existing_ver.id,
                             branch_head.commit_sha,
+                        )
+                        verified_manifest[entry.path] = SnapshotManifestEntryInput(
+                            document_id=existing_doc.id,
+                            document_version_id=existing_ver.id,
+                            file_path=entry.path,
+                            git_blob_sha=entry.blob_sha,
+                            language=existing_doc.language,
                         )
                         processed_items += 1
                         continue
@@ -1132,13 +1159,16 @@ class RepositorySyncExecutor:
                         current_ver is not None
                         and current_ver.content_hash == parsed.content_hash
                     ):
-                        doc_repo.mark_version_seen_at_commit(
-                            organization_id,
-                            current_ver.id,
-                            branch_head.commit_sha,
+                        resolved_ver = (
+                            doc_repo.mark_version_seen_at_commit(
+                                organization_id,
+                                current_ver.id,
+                                branch_head.commit_sha,
+                            )
+                            or current_ver
                         )
                     else:
-                        doc_repo.add_new_version(
+                        resolved_ver = doc_repo.add_new_version(
                             organization_id=organization_id,
                             project_id=project_id,
                             document_id=doc.id,
@@ -1155,6 +1185,13 @@ class RepositorySyncExecutor:
                             doc.id,
                             retention_limit=self._settings.ingestion_version_retention_limit,
                         )
+                    verified_manifest[entry.path] = SnapshotManifestEntryInput(
+                        document_id=doc.id,
+                        document_version_id=resolved_ver.id,
+                        file_path=entry.path,
+                        git_blob_sha=entry.blob_sha,
+                        language=doc.language,
+                    )
                     processed_items += 1
 
                 IngestionJobRepository(db).update_progress_heartbeat(
@@ -1225,6 +1262,24 @@ class RepositorySyncExecutor:
                 error_message=final_error_message,
                 completed_at=completed_at,
             )
+            snapshot_status_enum = (
+                RepositorySnapshotStatus.COMPLETE
+                if failed_items == 0
+                else RepositorySnapshotStatus.INCOMPLETE
+            )
+            snapshot = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=organization_id,
+                project_id=project_id,
+                repository_id=repository_id,
+                commit_sha=branch_head.commit_sha,
+                tree_sha=branch_head.tree_sha,
+                status=snapshot_status_enum,
+                expected_file_count=len(verified_manifest) + failed_items,
+                manifest_entries=list(verified_manifest.values()),
+                metadata_json={"sync_job_id": str(job_id)},
+            )
+            recorded_snapshot_id = snapshot.id
+            recorded_snapshot_status = snapshot.status
             repo.index_status = final_repo_status.value
             if final_job_status in {IngestionJobStatus.COMPLETED, IngestionJobStatus.PARTIAL}:
                 repo.last_indexed_commit_sha = branch_head.commit_sha
@@ -1235,11 +1290,12 @@ class RepositorySyncExecutor:
             db.commit()
 
         logger.info(
-            "Completed repository sync job_id=%s repo_id=%s status=%s "
+            "Completed repository sync job_id=%s repo_id=%s status=%s snapshot_id=%s "
             "processed=%d skipped=%d failed=%d commit=%s",
             job_id,
             repository_id,
             final_job_status.value,
+            recorded_snapshot_id,
             processed_items,
             skipped_items,
             failed_items,
@@ -1252,4 +1308,6 @@ class RepositorySyncExecutor:
             processed_items=processed_items,
             skipped_items=skipped_items,
             failed_items=failed_items,
+            snapshot_id=recorded_snapshot_id,
+            snapshot_status=recorded_snapshot_status,
         )

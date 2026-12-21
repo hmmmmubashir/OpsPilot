@@ -369,6 +369,10 @@ class DocumentRepository:
         if retention_limit < 1:
             raise ValueError("retention_limit must be at least 1.")
 
+        from sqlalchemy import exists
+
+        from app.models.oske import RepositorySnapshotFile
+
         unpinned_non_current_ids = list(
             self._db.scalars(
                 select(DocumentVersion.id)
@@ -377,6 +381,12 @@ class DocumentRepository:
                     DocumentVersion.document_id == document_id,
                     DocumentVersion.is_current.is_(False),
                     DocumentVersion.is_pinned.is_(False),
+                    ~exists(
+                        select(RepositorySnapshotFile.id).where(
+                            RepositorySnapshotFile.organization_id == organization_id,
+                            RepositorySnapshotFile.document_version_id == DocumentVersion.id,
+                        )
+                    ),
                 )
                 .order_by(DocumentVersion.version_number.desc())
             ).all()

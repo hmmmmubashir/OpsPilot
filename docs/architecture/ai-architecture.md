@@ -103,3 +103,24 @@ OpsPilot uses the **Official MCP Python SDK** to standardize external tool inter
   - **Evidence coverage**: Share of findings backed by primary code/doc evidence.
   - **Root-cause accuracy**: Human feedback or benchmark-scored correctness.
   - **Operational telemetry**: Agent completion status, total latency (ms), input/output token counts, and estimated USD cost per investigation.
+
+---
+
+## 6. OpsPilot Structural Knowledge Engine (OSKE — Milestone 3)
+
+### A. Deterministic Offline Tree-sitter Parsing (`app/ai/oske/parsing/`)
+- **Pinned Grammars (Zero Runtime Downloads)**: Uses pinned official Python wheels (`tree-sitter==0.24.0`, `tree-sitter-python==0.23.6`, `tree-sitter-java==0.23.5`, `tree-sitter-javascript==0.23.1`, `tree-sitter-typescript==0.23.2`) registered statically in `TreeSitterParserRegistry`. Supports `python`, `java`, `javascript`, `typescript`, and `tsx` without executing repository code or spawning network/runtime grammar downloads.
+- **Resource & Safety Guards**: Enforces `oske_max_file_bytes` (`262144` default), `oske_max_ast_depth` (`256` default), `oske_max_ast_nodes` (`150000` default), `oske_parse_timeout_seconds` (`5.0s` default), binary/NUL rejection, and syntax-error isolation (capturing explicit diagnostics rather than crashing repository runs).
+- **Entity Taxonomy**: Extracts hierarchical `CodeEntity` nodes spanning `repository` → `directory` → `file` → `module` / `package` → `class` / `interface` / `record` / `enum` / `type_alias` → `constructor` / `method` / `function` → `import`, preserving exact `(start_line, end_line, start_byte, end_byte)`, signatures, docstrings/decorators where extracted, and `entity_fingerprint` hashes.
+
+### B. Versioned PostgreSQL Graph & Composite Foreign-Key Isolation
+- **Immutable Commit Manifests (`repository_snapshots`, `repository_snapshot_files`)**: Each repository sync records an immutable commit manifest mapping every eligible `file_path` at that `commit_sha` to its exact `DocumentVersion.id` (preserving earlier versions for unchanged files, omitting deleted files, and preventing `DocumentRepository.prune_unpinned_versions` from pruning snapshot-referenced revisions). Partial or failed syncs produce `incomplete` snapshots that are blocked from automatic/default analysis.
+- **Versioned Analysis Generations (`code_analysis_runs`, `code_entities`, `code_relationships`)**: Every run binds `(snapshot_id, parser_version, grammar_fingerprint)` so parser upgrades (`oske_parser_version`) create new run generations without destroying historical runs.
+- **Strict Tenant & Snapshot Composite FKs**: PostgreSQL enforces `(organization_id, project_id, repository_id, id)` on runs, same-run `parent_entity_id` hierarchy via `(organization_id, analysis_run_id, parent_entity_id)`, exact snapshot-manifest provenance `(organization_id, snapshot_id, source_document_version_id)`, and same-run edge endpoints `(organization_id, analysis_run_id, source_entity_id / target_entity_id)`.
+
+### C. Conservative Cross-File Resolution & Honest Limitations
+- **Provenance Classification**: Every `CodeRelationship` (`IMPORTS`, `CALLS`, `EXTENDS`, `IMPLEMENTS`, `REFERENCES`, `DEPENDS_ON`) carries explicit `resolution_status` (`resolved`, `ambiguous`, `unresolved`) and `resolution_provenance` (`statically_resolved`, `heuristically_inferred`, `unresolved`):
+  - **Statically Resolved**: Exact same-file declarations, `self`/`this` unambiguous class methods, explicit cross-file module/relative imports, and dotted FQN symbols.
+  - **Heuristically Inferred**: Strict unique repository-wide type names or wildcard package imports (`java.util.*`-style intra-repo packages).
+  - **Ambiguous (`target_entity_id=NULL`)**: Overloaded methods (e.g. overloaded Java methods with matching name in the same class) or multiple candidate matches—OpsPilot preserves the relationship hint and `candidate_count` without guessing a wrong target.
+  - **Unresolved (`target_entity_id=NULL`)**: External third-party libraries, standard-library calls, dynamic reflection/metaprogramming, and uninferred dynamic receiver types remain explicitly `unresolved`.

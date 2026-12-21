@@ -25,6 +25,7 @@ from app.repositories.membership_repository import MembershipRepository
 from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.code_analysis_service import CodeAnalysisService
 from app.services.document_service import DocumentService
 from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
@@ -204,6 +205,19 @@ def get_knowledge_indexing_service(
 ) -> KnowledgeIndexingService:
     """Provide a KnowledgeIndexingService wired to PostgreSQL and Celery."""
     return KnowledgeIndexingService(
+        db=db,
+        settings=settings,
+        celery_client=celery_client,
+    )
+
+
+def get_code_analysis_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> CodeAnalysisService:
+    """Provide a CodeAnalysisService wired to PostgreSQL and Celery."""
+    return CodeAnalysisService(
         db=db,
         settings=settings,
         celery_client=celery_client,

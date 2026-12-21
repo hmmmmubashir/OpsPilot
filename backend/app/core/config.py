@@ -149,6 +149,12 @@ class Settings(BaseSettings):
     ai_chunk_max_tokens: int = Field(default=1000, ge=128, le=4096)
     ai_chunk_min_tokens: int = Field(default=40, ge=1, le=500)
     ai_auto_index_on_ingestion: bool = True
+    oske_parser_version: str = "oske-ts-v1"
+    oske_auto_analyze_on_sync: bool = True
+    oske_max_file_bytes: int = Field(default=262_144, ge=1024, le=5_242_880)
+    oske_max_ast_depth: int = Field(default=256, ge=16, le=2048)
+    oske_max_ast_nodes: int = Field(default=150_000, ge=1000, le=2_000_000)
+    oske_parse_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
     ai_ollama_base_url: str = "http://127.0.0.1:11434"
     ai_llm_model: str = "qwen3:4b-instruct"
     ai_llm_context_window: int = Field(default=4096, ge=1024, le=32_768)

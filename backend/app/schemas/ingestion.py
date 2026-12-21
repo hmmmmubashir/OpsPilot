@@ -25,6 +25,8 @@ class IngestionJobResponse(BaseModel):
     project_id: uuid.UUID
     repository_id: uuid.UUID | None
     document_id: uuid.UUID | None = None
+    snapshot_id: uuid.UUID | None = None
+    analysis_run_id: uuid.UUID | None = None
     job_type: IngestionJobType
     status: IngestionJobStatus
     target_commit_sha: str | None

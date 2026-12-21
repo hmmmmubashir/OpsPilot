@@ -16,6 +16,19 @@ from app.models.ingestion_job import (
 from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
+from app.models.oske import (
+    CodeAnalysisRun,
+    CodeAnalysisStatus,
+    CodeEntity,
+    CodeEntityType,
+    CodeRelationship,
+    CodeRelationshipType,
+    RelationshipProvenance,
+    RelationshipResolutionStatus,
+    RepositorySnapshot,
+    RepositorySnapshotFile,
+    RepositorySnapshotStatus,
+)
 from app.models.project import Project, ProjectStatus
 from app.models.refresh_token import RefreshToken
 from app.models.repository import Repository, RepositoryIndexStatus
@@ -23,6 +36,12 @@ from app.models.user import User
 
 __all__ = [
     "Base",
+    "CodeAnalysisRun",
+    "CodeAnalysisStatus",
+    "CodeEntity",
+    "CodeEntityType",
+    "CodeRelationship",
+    "CodeRelationshipType",
     "Document",
     "DocumentChunk",
     "DocumentChunkKind",
@@ -41,7 +60,12 @@ __all__ = [
     "Project",
     "ProjectStatus",
     "RefreshToken",
+    "RelationshipProvenance",
+    "RelationshipResolutionStatus",
     "Repository",
     "RepositoryIndexStatus",
+    "RepositorySnapshot",
+    "RepositorySnapshotFile",
+    "RepositorySnapshotStatus",
     "User",
 ]

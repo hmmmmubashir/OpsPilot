@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.code_structure import code_structure_router
 from app.api.routes.documents import (
     project_documents_router,
     project_ingestion_jobs_router,
@@ -34,3 +35,4 @@ api_router.include_router(project_repositories_router)
 api_router.include_router(project_documents_router)
 api_router.include_router(project_ingestion_jobs_router)
 api_router.include_router(knowledge_router)
+api_router.include_router(code_structure_router)
