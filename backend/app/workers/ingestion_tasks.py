@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
-from app.models.ingestion_job import IngestionJobStatus
+from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.services.document_service import (
@@ -22,6 +22,11 @@ from app.services.document_service import (
     RetryableExtractionTaskError,
 )
 from app.services.github_token_service import GitHubTokenService
+from app.services.knowledge_indexing_service import (
+    KnowledgeIndexingExecutor,
+    RetryableIndexingTaskError,
+    enqueue_auto_knowledge_index_best_effort,
+)
 from app.services.repository_sync_service import (
     RepositorySyncExecutor,
     RetryableSyncTaskError,
@@ -63,7 +68,10 @@ def _record_task_failure(
                     error_code=error_code,
                     error_message=final_message,
                 )
-                if job.document_id is not None:
+                if (
+                    job.job_type != IngestionJobType.KNOWLEDGE_INDEX.value
+                    and job.document_id is not None
+                ):
                     doc = DocumentRepository(db).get_by_id(organization_id, job.document_id)
                     if doc is not None:
                         doc.status = DocumentStatus.FAILED.value
@@ -119,6 +127,21 @@ def sync_repository_task(
             celery_task_id=self.request.id,
             queued_via_celery=not bool(self.request.is_eager),
         )
+        if result.outcome in {"completed", "partial"} and result.processed_items > 0:
+            with session_factory() as lookup_db:
+                completed_job = IngestionJobRepository(lookup_db).get_by_id(org_uuid, job_uuid)
+                project_id = completed_job.project_id if completed_job is not None else None
+                repo_id = completed_job.repository_id if completed_job is not None else None
+            if project_id is not None and repo_id is not None:
+                enqueue_auto_knowledge_index_best_effort(
+                    session_factory,
+                    organization_id=org_uuid,
+                    project_id=project_id,
+                    repository_id=repo_id,
+                    document_id=None,
+                    settings=settings,
+                    celery_client=celery_app,
+                )
         return {
             "outcome": result.outcome,
             "job_id": str(result.job_id),
@@ -196,6 +219,20 @@ def extract_document_task(
             celery_task_id=self.request.id,
             queued_via_celery=not bool(self.request.is_eager),
         )
+        if result.outcome == "completed" and result.document_id is not None:
+            with session_factory() as lookup_db:
+                completed_job = IngestionJobRepository(lookup_db).get_by_id(org_uuid, job_uuid)
+                project_id = completed_job.project_id if completed_job is not None else None
+            if project_id is not None:
+                enqueue_auto_knowledge_index_best_effort(
+                    session_factory,
+                    organization_id=org_uuid,
+                    project_id=project_id,
+                    repository_id=None,
+                    document_id=result.document_id,
+                    settings=settings,
+                    celery_client=celery_app,
+                )
         return {
             "outcome": result.outcome,
             "job_id": str(result.job_id),
@@ -232,5 +269,79 @@ def extract_document_task(
             error_code="unexpected_worker_error",
             retry_message="Unexpected worker failure; job requeued.",
             final_message="Document extraction encountered an unexpected error.",
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    name="app.workers.ingestion_tasks.index_knowledge_task",
+    max_retries=5,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def index_knowledge_task(
+    self: Task,
+    *,
+    organization_id: str,
+    job_id: str,
+) -> dict[str, object]:
+    """Execute a PostgreSQL-backed knowledge chunking and embedding indexing job."""
+    org_uuid = uuid.UUID(organization_id)
+    job_uuid = uuid.UUID(job_id)
+    settings = get_settings()
+    session_factory = get_session_factory()
+
+    executor = KnowledgeIndexingExecutor(
+        session_factory=session_factory,
+        settings=settings,
+    )
+
+    try:
+        result = executor.execute_indexing_job(
+            org_uuid,
+            job_uuid,
+            celery_task_id=self.request.id,
+            queued_via_celery=not bool(self.request.is_eager),
+        )
+        return {
+            "outcome": result.outcome,
+            "job_id": str(result.job_id),
+            "status": result.status,
+            "total_items": result.total_items,
+            "processed_items": result.processed_items,
+            "skipped_items": result.skipped_items,
+            "failed_items": result.failed_items,
+            "chunks_written": result.chunks_written,
+        }
+    except RetryableIndexingTaskError as exc:
+        logger.warning(
+            "Retrying index_knowledge_task job_id=%s countdown=%ds",
+            job_uuid,
+            exc.delay_seconds,
+        )
+        raise self.retry(exc=exc, countdown=exc.delay_seconds) from exc
+    except SoftTimeLimitExceeded:
+        logger.error("Knowledge indexing task hit soft time limit job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Knowledge indexing task exceeded worker time limit; requeued.",
+            final_message="Knowledge indexing exceeded worker time limit.",
+        )
+        raise
+    except Retry:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in index_knowledge_task job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; job requeued.",
+            final_message="Knowledge indexing encountered an unexpected error.",
         )
         raise

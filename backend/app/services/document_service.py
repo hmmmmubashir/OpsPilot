@@ -525,6 +525,36 @@ class DocumentService:
                 raise DocumentConflictError(
                     "Repository GitHub integration is unavailable for retry."
                 )
+        elif job.job_type == IngestionJobType.KNOWLEDGE_INDEX.value:
+            if job.document_id is not None:
+                doc = self._documents.get_by_id(
+                    organization.id,
+                    job.document_id,
+                    project_id=verified_project_id,
+                )
+                if doc is None or doc.status == DocumentStatus.DELETED.value:
+                    self._db.rollback()
+                    raise DocumentNotFoundError("Target document no longer exists.")
+            if job.repository_id is not None:
+                repo = self._repositories.get_by_project_and_id(
+                    organization.id,
+                    verified_project_id,
+                    job.repository_id,
+                )
+                if repo is None:
+                    self._db.rollback()
+                    raise DocumentConflictError("Target repository no longer exists.")
+            active_peer = self._jobs.get_active_knowledge_index_job(
+                organization.id,
+                verified_project_id,
+                repository_id=job.repository_id,
+                document_id=job.document_id,
+            )
+            if active_peer is not None and active_peer.id != job.id:
+                self._db.rollback()
+                raise DocumentConflictError(
+                    "Another active knowledge indexing job already exists for this target."
+                )
 
         try:
             self._db.commit()

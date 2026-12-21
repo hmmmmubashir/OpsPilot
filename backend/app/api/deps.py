@@ -28,6 +28,7 @@ from app.services.auth_service import AuthService
 from app.services.document_service import DocumentService
 from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
+from app.services.knowledge_indexing_service import KnowledgeIndexingService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
@@ -192,6 +193,19 @@ def get_document_service(
         db=db,
         settings=settings,
         storage=storage,
+        celery_client=celery_client,
+    )
+
+
+def get_knowledge_indexing_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> KnowledgeIndexingService:
+    """Provide a KnowledgeIndexingService wired to PostgreSQL and Celery."""
+    return KnowledgeIndexingService(
+        db=db,
+        settings=settings,
         celery_client=celery_client,
     )
 

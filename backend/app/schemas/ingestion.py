@@ -161,3 +161,27 @@ class DocumentUploadResponse(BaseModel):
 
     document: DocumentResponse
     ingestion_job: IngestionJobResponse
+
+
+class KnowledgeIndexRequest(BaseModel):
+    """Optional request payload to trigger chunking and embedding indexing."""
+
+    force: bool = False
+
+
+class KnowledgeIndexingStatusResponse(BaseModel):
+    """Aggregated tenant-scoped knowledge indexing status without exposing vectors or raw text."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    repository_id: uuid.UUID | None = None
+    total_eligible_documents: int
+    indexed_documents: int
+    unindexed_documents: int
+    failed_documents: int
+    total_chunks: int
+    active_model: str
+    active_model_revision: str
+    active_chunker_version: str

@@ -144,6 +144,11 @@ class Settings(BaseSettings):
     ai_embedding_max_input_chars: int = Field(default=24_000, ge=256, le=128_000)
     ai_embedding_max_input_tokens: int = Field(default=8192, ge=128, le=8192)
     ai_chunker_version: str = "v1"
+    ai_chunk_target_tokens: int = Field(default=500, ge=64, le=2000)
+    ai_chunk_overlap_tokens: int = Field(default=75, ge=0, le=500)
+    ai_chunk_max_tokens: int = Field(default=1000, ge=128, le=4096)
+    ai_chunk_min_tokens: int = Field(default=40, ge=1, le=500)
+    ai_auto_index_on_ingestion: bool = True
     ai_ollama_base_url: str = "http://127.0.0.1:11434"
     ai_llm_model: str = "qwen3:4b-instruct"
     ai_llm_context_window: int = Field(default=4096, ge=1024, le=32_768)
@@ -173,6 +178,16 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "Ollama embedding provider must use 'nomic-embed-text:v1.5' in Milestone 1."
+            )
+        if self.ai_chunk_min_tokens > self.ai_chunk_target_tokens:
+            raise ValueError("ai_chunk_min_tokens cannot exceed ai_chunk_target_tokens.")
+        if self.ai_chunk_target_tokens > self.ai_chunk_max_tokens:
+            raise ValueError("ai_chunk_target_tokens cannot exceed ai_chunk_max_tokens.")
+        if self.ai_chunk_overlap_tokens >= self.ai_chunk_target_tokens:
+            raise ValueError("ai_chunk_overlap_tokens must be smaller than ai_chunk_target_tokens.")
+        if self.ai_chunk_max_tokens + 256 > self.ai_embedding_max_input_tokens:
+            raise ValueError(
+                "ai_chunk_max_tokens leaves insufficient headroom for embedding prefix tokens."
             )
         return self
 

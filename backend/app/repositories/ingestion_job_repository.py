@@ -204,6 +204,7 @@ class IngestionJobRepository:
         repository_id: uuid.UUID,
         *,
         status: IngestionJobStatus | None = None,
+        job_type: IngestionJobType | None = IngestionJobType.REPO_SYNC,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[IngestionJob], int]:
@@ -213,6 +214,8 @@ class IngestionJobRepository:
             IngestionJob.project_id == project_id,
             IngestionJob.repository_id == repository_id,
         ]
+        if job_type is not None:
+            conditions.append(IngestionJob.job_type == job_type.value)
         if status is not None:
             conditions.append(IngestionJob.status == status.value)
 
@@ -279,6 +282,70 @@ class IngestionJobRepository:
             triggered_by_user_id=triggered_by_user_id,
             job_type=IngestionJobType.DOC_EXTRACT.value,
             status=IngestionJobStatus.QUEUED.value,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+        )
+        self._db.add(job)
+        self._db.flush()
+        return job
+
+    def get_active_knowledge_index_job(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        *,
+        repository_id: uuid.UUID | None = None,
+        document_id: uuid.UUID | None = None,
+    ) -> IngestionJob | None:
+        """Return any active (queued/running) knowledge indexing job for the exact target."""
+        stmt = (
+            select(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.project_id == project_id,
+                IngestionJob.job_type == IngestionJobType.KNOWLEDGE_INDEX.value,
+                IngestionJob.status.in_(
+                    [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+                ),
+                (
+                    IngestionJob.repository_id == repository_id
+                    if repository_id is not None
+                    else IngestionJob.repository_id.is_(None)
+                ),
+                (
+                    IngestionJob.document_id == document_id
+                    if document_id is not None
+                    else IngestionJob.document_id.is_(None)
+                ),
+            )
+            .order_by(IngestionJob.created_at.desc())
+        )
+        return self._db.scalar(stmt)
+
+    def create_knowledge_index_job(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID | None = None,
+        document_id: uuid.UUID | None = None,
+        triggered_by_user_id: uuid.UUID | None = None,
+        force_reindex: bool = False,
+        idempotency_key: str | None = None,
+        max_attempts: int = 3,
+    ) -> IngestionJob:
+        """Insert a queued knowledge chunking/embedding indexing job in PostgreSQL."""
+        if repository_id is not None and document_id is not None:
+            raise ValueError("knowledge_index job cannot bind both repository_id and document_id.")
+        job = IngestionJob(
+            organization_id=organization_id,
+            project_id=project_id,
+            repository_id=repository_id,
+            document_id=document_id,
+            triggered_by_user_id=triggered_by_user_id,
+            job_type=IngestionJobType.KNOWLEDGE_INDEX.value,
+            status=IngestionJobStatus.QUEUED.value,
+            force_sync=force_reindex,
             idempotency_key=idempotency_key,
             max_attempts=max_attempts,
         )
@@ -716,32 +783,33 @@ class IngestionJobRepository:
         job.error_code = error_code
         job.error_message = error_message
 
-        if job.repository_id is not None:
-            self._db.execute(
-                update(Repository)
-                .where(
-                    Repository.organization_id == job.organization_id,
-                    Repository.id == job.repository_id,
-                    Repository.index_status == RepositoryIndexStatus.INDEXING.value,
+        if job.job_type != IngestionJobType.KNOWLEDGE_INDEX.value:
+            if job.repository_id is not None:
+                self._db.execute(
+                    update(Repository)
+                    .where(
+                        Repository.organization_id == job.organization_id,
+                        Repository.id == job.repository_id,
+                        Repository.index_status == RepositoryIndexStatus.INDEXING.value,
+                    )
+                    .values(
+                        index_status=RepositoryIndexStatus.FAILED.value,
+                        last_error_message=error_message,
+                    )
                 )
-                .values(
-                    index_status=RepositoryIndexStatus.FAILED.value,
-                    last_error_message=error_message,
+            if job.document_id is not None:
+                self._db.execute(
+                    update(Document)
+                    .where(
+                        Document.organization_id == job.organization_id,
+                        Document.id == job.document_id,
+                        Document.status.in_(
+                            [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
+                        ),
+                    )
+                    .values(
+                        status=DocumentStatus.FAILED.value,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
                 )
-            )
-        if job.document_id is not None:
-            self._db.execute(
-                update(Document)
-                .where(
-                    Document.organization_id == job.organization_id,
-                    Document.id == job.document_id,
-                    Document.status.in_(
-                        [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
-                    ),
-                )
-                .values(
-                    status=DocumentStatus.FAILED.value,
-                    error_code=error_code,
-                    error_message=error_message,
-                )
-            )

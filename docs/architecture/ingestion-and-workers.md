@@ -180,3 +180,18 @@ All three containers (`opspilot-api`, `opspilot-worker`, `opspilot-dispatcher`) 
    - UI labels reflect **ingested source files** and **extracted** documents accurately without claiming vector indexing or RAG search before Task 08.
 4. **UI RBAC vs. Backend Authority**:
    - Viewers receive read-only browsing (sync history, ingested file metadata, document list/preview, activity feed); Owners, Admins, and Members see Sync Now, confirmed Force Sync, Upload Document, Delete Document, and job Retry actions, while FastAPI remains the actual security boundary enforcing `403`/`404`/`409`.
+
+---
+
+## 8. Knowledge Chunking & Embedding Indexing Pipeline (Task 08 Milestone 2)
+
+- **Celery Task & Durable Queueing**: `app.workers.ingestion_tasks.index_knowledge_task` executes `IngestionJob(job_type='knowledge_index')` via `IngestionDispatcher` on queue `ingestion`, supporting project-wide (`repository_id=NULL, document_id=NULL`), repository-scoped (`repository_id`), and document-scoped (`document_id`) indexing.
+- **Automatic Non-Blocking Pipeline Trigger**: When `AI_AUTO_INDEX_ON_INGESTION=true`, successful `extract_document_task` and `sync_repository_task` runs enqueue a durable `knowledge_index` job best-effort via `enqueue_auto_knowledge_index_best_effort()` without blocking or failing upstream extraction/sync if an active indexing job is already present.
+- **Replace-Only-After-Success & Failure Isolation**:
+  - Embeddings are computed in bounded batches (`AI_EMBEDDING_BATCH_SIZE=16`, concurrency `1`) *before* mutating `document_chunks`; existing valid chunks survive if embedding fails mid-job.
+  - Transient runtime/database outages (`EmbeddingTimeoutError`, `EmbeddingProviderUnavailableError`, `SQLAlchemyError`) trigger bounded exponential retries via `schedule_retry()` + `RetryableIndexingTaskError`, while previously `extracted` documents remain `extracted` (never marked `failed`) if `max_attempts` is exhausted.
+  - Mixed project batches record individual permanent content/dimension errors cleanly and finish `partial` without aborting healthy documents.
+- **Knowledge Indexing APIs (`/api/v1/organizations/{org_id}/projects/{project_id}`)**:
+  - `POST .../knowledge/index`, `POST .../repositories/{repo_id}/index`, `POST .../documents/{document_id}/index` (`owner`/`admin`/`member`, CSRF, `202 Accepted` / `409 Conflict` on active job).
+  - `GET .../knowledge/status` (all 4 roles; returns aggregate counts + active model/revision/chunker signature without exposing vectors or storage paths).
+  - `GET .../knowledge/jobs`, `GET .../knowledge/jobs/{job_id}`, and `POST .../knowledge/jobs/{job_id}/retry` (tenant-scoped listing, polling, and failed/partial retry).

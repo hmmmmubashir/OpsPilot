@@ -65,16 +65,15 @@ OpsPilot uses a deterministic **LangGraph `StateGraph`** rather than free-form m
 
 ## 3. Hybrid RAG & Retrieval Pipeline
 
-### A. Ingestion & Chunking (`app/ai/rag/`)
-1. **Repository Files**:
-   - Filter out binaries, lockfiles/vendor directories, and secrets.
-   - Use structure-aware chunking (respecting functions, classes, and module boundaries where supported) and store file path, language, symbol hints, start/end line numbers, and commit SHA in chunk metadata.
-2. **Uploaded Documentation**:
-   - Parse Markdown, plain text, and PDF files.
-   - Chunk by headings/sections with overlap while preserving document title, section path, and page/offset metadata.
-3. **Embeddings**:
-   - Generate dense vector embeddings via the `EmbeddingProvider` contract (`OllamaEmbeddingProvider`, `FastEmbedOnnxProvider`, `DeterministicTestEmbeddingProvider`) targeting **`nomic-embed-text:v1.5`** (`768` dimensions, Apache 2.0) and store in `document_chunks.embedding` (`pgvector` `VECTOR(768)`).
-   - Always apply asymmetric task prefixes (`search_document:` with optional `context_prefix` + `content`, and `search_query:` for queries), and track `embedding_model`, `embedding_model_revision`, `chunker_version`, and `embedding_input_hash` per chunk so model/chunker upgrades remain non-destructive and idempotent per `DocumentVersion`.
+### A. Ingestion, Chunking & Indexing Pipeline (`app/ai/rag/` & `KnowledgeIndexingExecutor`)
+1. **Deterministic Modular Chunking (`app/ai/rag/chunking/`)**:
+   - **Documentation (`MarkdownChunker`, `RestructuredTextChunker`, `StructuredDocumentChunker`)**: Splits ATX/Setext Markdown headings, RST underline sections, and TXT/PDF/DOCX paragraph/table blocks along structural boundaries while keeping `content` free of synthetic prefixes, tracking exact `(start_line, end_line)`, `section_path`, `total_pages` (PDF document-level honesty without fabricating page offsets), and DOCX paragraph/table metadata.
+   - **Source Code (`SourceCodeChunker`)**: Deterministic line-aware splitter for Python, Java, JavaScript, TypeScript, and supported repository languages (no Tree-sitter in Milestone 2). Isolates leading `code_imports` blocks, detects top-level `code_symbol` declarations cleanly, preserves exact lines, handles single long lines safely with segment metadata, and packs chunks to ~`500` target tokens with ~`75` overlap tokens (`ai_chunk_target_tokens`, `ai_chunk_overlap_tokens`, `ai_chunk_max_tokens`, `ai_chunk_min_tokens`), always leaving headroom inside Nomic's `8,192`-token context limit.
+2. **Embeddings & Idempotent pgvector Persistence**:
+   - Generates dense vector embeddings via the `EmbeddingProvider` contract (`OllamaEmbeddingProvider`, `FastEmbedOnnxProvider`, `DeterministicTestEmbeddingProvider`) targeting **`nomic-embed-text:v1.5`** (`768` dimensions, Apache 2.0) and stores them in `document_chunks.embedding` (`pgvector` `VECTOR(768)`).
+   - Passes `(content, context_prefix)` tuples so `_BaseEmbeddingProvider` applies `search_document:` consistently without double-prefixing, verifies exact `768`-dim vectors, checks `(document_version_id, chunk_index, embedding_model, embedding_model_revision, chunker_version)` + `embedding_input_hash` for idempotency, and replaces chunks only after embedding batches succeed (`DocumentChunkRepository.replace_version_chunks`), keeping historical `DocumentVersion` chunks untouched.
+3. **First Live Local Ollama Smoke Test (Run Later When Ready)**:
+   - Install Ollama locally, pull `nomic-embed-text:v1.5` (`ollama pull nomic-embed-text:v1.5`), confirm `AI_EMBEDDING_PROVIDER=ollama`, start FastAPI + Celery worker + `IngestionDispatcher`, upload or sync a small file, and verify `GET /api/v1/organizations/{org_id}/projects/{project_id}/knowledge/status` reaches `indexed_documents >= 1`.
 
 ### B. Hybrid Retrieval (`app/ai/retrieval/`)
 - **Tenant & Project Filtering First**: Every query strictly filters by `organization_id`, `project_id`, `document_version_id` (active/target revision), and active `(embedding_model, embedding_model_revision, chunker_version)` before returning evidence. Never rely on HNSW post-filtering alone as a security boundary; verify `pgvector` iterative scan behavior (`pgvector 0.8.7` installed locally) and benchmark exact cosine scan vs. HNSW on smaller project subsets in Milestone 5.
