@@ -1,4 +1,4 @@
-"""Tenant-scoped HTTP routes for knowledge chunking, embedding triggers, and status."""
+"""Tenant-scoped HTTP routes for knowledge chunking, embedding triggers, status, and search."""
 
 from __future__ import annotations
 
@@ -7,10 +7,20 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
+from app.ai.retrieval import (
+    RetrievalAllLanesFailedError,
+    RetrievalProjectNotFoundError,
+    RetrievalRepositoryNotFoundError,
+    RetrievalSnapshotIncompleteError,
+    RetrievalSnapshotNotFoundError,
+    RetrievalValidationError,
+)
 from app.api.deps import (
     OrgAccessContext,
     get_knowledge_indexing_service,
     get_org_context,
+    get_retrieval_service,
+    rate_limit_knowledge_search,
     require_org_role,
     verify_csrf,
 )
@@ -22,6 +32,15 @@ from app.schemas.ingestion import (
     KnowledgeIndexingStatusResponse,
     KnowledgeIndexRequest,
 )
+from app.schemas.retrieval import (
+    ActiveEmbeddingMetadataResponse,
+    KnowledgeSearchRequest,
+    KnowledgeSearchResponse,
+    RetrievalLaneTraceResponse,
+    RetrievalScopeTraceResponse,
+    RetrievedEvidenceResponse,
+    SelectedSnapshotTraceResponse,
+)
 from app.services.knowledge_indexing_service import (
     KnowledgeConflictError,
     KnowledgeDocumentNotFoundError,
@@ -30,6 +49,7 @@ from app.services.knowledge_indexing_service import (
     KnowledgeProjectNotFoundError,
     KnowledgeRepositoryNotFoundError,
 )
+from app.services.retrieval_service import RetrievalService
 
 knowledge_router = APIRouter(
     prefix="/organizations/{org_id}/projects/{project_id}",
@@ -285,3 +305,135 @@ def retry_knowledge_job(
     except KnowledgeConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return IngestionJobResponse.model_validate(job)
+
+
+@knowledge_router.post(
+    "/knowledge/search",
+    response_model=KnowledgeSearchResponse,
+    dependencies=[Depends(verify_csrf), Depends(rate_limit_knowledge_search)],
+    summary="Execute tenant-scoped version-pinned hybrid retrieval across code and docs",
+)
+def search_project_knowledge(
+    project_id: uuid.UUID,
+    payload: KnowledgeSearchRequest,
+    ctx: Annotated[OrgAccessContext, Depends(get_org_context)],
+    service: Annotated[RetrievalService, Depends(get_retrieval_service)],
+) -> KnowledgeSearchResponse:
+    """Search current uploads and COMPLETE snapshots via Dense + Lexical + OSKE + RRF."""
+    try:
+        result = service.search_project_knowledge(
+            ctx.organization,
+            project_id,
+            query=payload.query,
+            limit=payload.limit,
+            repository_id=payload.repository_id,
+            snapshot_id=payload.snapshot_id,
+            source_scope=payload.source_scope,
+            language=payload.language,
+            path_prefix=payload.path_prefix,
+        )
+    except (
+        RetrievalProjectNotFoundError,
+        RetrievalRepositoryNotFoundError,
+        RetrievalSnapshotNotFoundError,
+    ) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except RetrievalSnapshotIncompleteError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except RetrievalValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except RetrievalAllLanesFailedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return KnowledgeSearchResponse(
+        query=result.query,
+        limit=result.limit,
+        evidence=[
+            RetrievedEvidenceResponse(
+                evidence_id=ev.evidence_id,
+                chunk_id=ev.chunk_id,
+                organization_id=ev.organization_id,
+                project_id=ev.project_id,
+                document_id=ev.document_id,
+                document_version_id=ev.document_version_id,
+                repository_id=ev.repository_id,
+                repository_full_name=ev.repository_full_name,
+                repository_snapshot_id=ev.repository_snapshot_id,
+                commit_sha=ev.commit_sha,
+                tree_sha=ev.tree_sha,
+                document_version_commit_sha=ev.document_version_commit_sha,
+                git_blob_sha=ev.git_blob_sha,
+                source_type=ev.source_type,
+                file_path=ev.file_path,
+                language=ev.language,
+                chunk_kind=ev.chunk_kind,
+                section_path=ev.section_path,
+                start_line=ev.start_line,
+                end_line=ev.end_line,
+                content=ev.content,
+                metadata_json=ev.metadata_json,
+                rrf_score=ev.rrf_score,
+                dense_rank=ev.dense_rank,
+                dense_distance=ev.dense_distance,
+                lexical_rank=ev.lexical_rank,
+                lexical_score=ev.lexical_score,
+                structural_rank=ev.structural_rank,
+                matched_entity_ids=list(ev.matched_entity_ids),
+                matched_relationship_ids=list(ev.matched_relationship_ids),
+                embedding_model=ev.embedding_model,
+                embedding_model_revision=ev.embedding_model_revision,
+                chunker_version=ev.chunker_version,
+            )
+            for ev in result.evidence
+        ],
+        scope=RetrievalScopeTraceResponse(
+            organization_id=result.scope.organization_id,
+            project_id=result.scope.project_id,
+            repository_id=result.scope.repository_id,
+            snapshot_id=result.scope.snapshot_id,
+            source_scope=result.scope.source_scope,
+            language=result.scope.language,
+            path_prefix=result.scope.path_prefix,
+            eligible_version_count=len(result.scope.eligible_version_ids),
+        ),
+        selected_snapshots=[
+            SelectedSnapshotTraceResponse(
+                repository_id=snap.repository_id,
+                repository_full_name=snap.repository_full_name,
+                snapshot_id=snap.snapshot_id,
+                commit_sha=snap.commit_sha,
+                tree_sha=snap.tree_sha,
+                snapshot_status=snap.snapshot_status,
+                newer_incomplete_exists=snap.newer_incomplete_exists,
+                analysis_run_id=snap.analysis_run_id,
+                analysis_run_status=snap.analysis_run_status,
+                analysis_diagnostics_count=snap.analysis_diagnostics_count,
+            )
+            for snap in result.scope.selected_snapshots
+        ],
+        active_embedding=ActiveEmbeddingMetadataResponse(
+            embedding_model=result.embedding_model,
+            embedding_model_revision=result.embedding_model_revision,
+            chunker_version=result.chunker_version,
+        ),
+        lane_traces=[
+            RetrievalLaneTraceResponse(
+                lane=lr.lane,
+                status=lr.status,
+                candidate_count=lr.candidate_count,
+                elapsed_ms=lr.elapsed_ms,
+                warnings=lr.warnings,
+                metadata=lr.metadata,
+            )
+            for lr in result.lane_results
+        ],
+        rrf_k=result.rrf_k,
+        warnings=result.warnings,
+        elapsed_ms=result.elapsed_ms,
+    )

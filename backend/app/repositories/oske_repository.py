@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.orm import Session, aliased
 
 from app.models.document import DocumentVersion
@@ -309,7 +309,12 @@ class OSKERepository:
         )
         if snapshot_id is not None:
             stmt = stmt.where(CodeAnalysisRun.snapshot_id == snapshot_id)
+        completed_first = case(
+            (CodeAnalysisRun.status == CodeAnalysisStatus.COMPLETED.value, 0),
+            else_=1,
+        )
         stmt = stmt.order_by(
+            completed_first.asc(),
             CodeAnalysisRun.completed_at.desc().nullslast(),
             CodeAnalysisRun.created_at.desc(),
             CodeAnalysisRun.id.desc(),

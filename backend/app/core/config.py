@@ -155,6 +155,22 @@ class Settings(BaseSettings):
     oske_max_ast_depth: int = Field(default=256, ge=16, le=2048)
     oske_max_ast_nodes: int = Field(default=150_000, ge=1000, le=2_000_000)
     oske_parse_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    ai_retrieval_rrf_k: int = Field(default=60, ge=1, le=1000)
+    ai_retrieval_default_limit: int = Field(default=10, ge=1, le=50)
+    ai_retrieval_max_limit: int = Field(default=30, ge=1, le=100)
+    ai_retrieval_candidate_limit: int = Field(default=30, ge=5, le=200)
+    ai_retrieval_max_query_chars: int = Field(default=1000, ge=16, le=8000)
+    ai_retrieval_hnsw_iterative_scan: Literal["off", "relaxed_order", "strict_order"] = (
+        "strict_order"
+    )
+    ai_retrieval_hnsw_ef_search: int = Field(default=64, ge=10, le=500)
+    ai_retrieval_hnsw_max_scan_tuples: int = Field(default=20_000, ge=1000, le=200_000)
+    ai_retrieval_sql_timeout_ms: int = Field(default=5000, ge=250, le=30_000)
+    ai_retrieval_structural_seed_limit: int = Field(default=12, ge=1, le=50)
+    ai_retrieval_structural_max_hops: int = Field(default=2, ge=1, le=2)
+    ai_retrieval_structural_max_expanded: int = Field(default=40, ge=5, le=200)
+    ai_retrieval_rate_limit: int = Field(default=60, ge=1, le=1000)
+    ai_retrieval_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     ai_ollama_base_url: str = "http://127.0.0.1:11434"
     ai_llm_model: str = "qwen3:4b-instruct"
     ai_llm_context_window: int = Field(default=4096, ge=1024, le=32_768)

@@ -67,7 +67,7 @@ class RetrievalBenchmarkSummary(BaseModel):
     """Aggregated retrieval metrics across a benchmark run (zero invented values)."""
 
     dataset_name: str
-    strategy: Literal["keyword", "vector", "hybrid", "hybrid_oske"]
+    strategy: Literal["keyword", "vector", "structural", "hybrid", "hybrid_oske"]
     embedding_model: str
     embedding_model_revision: str
     k: int = Field(ge=1)

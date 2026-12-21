@@ -9,6 +9,7 @@ from celery import Celery
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from app.ai.rag.embeddings import EmbeddingProvider
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import RateLimitExceededError, get_rate_limiter
 from app.core.security import (
@@ -35,6 +36,7 @@ from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
 from app.services.repository_service import RepositoryService
 from app.services.repository_sync_service import RepositorySyncService
+from app.services.retrieval_service import RetrievalService
 from app.storage import BlobStorageBackend, LocalBlobStorage
 from app.workers.celery_app import create_celery_app
 
@@ -224,6 +226,29 @@ def get_code_analysis_service(
     )
 
 
+def get_retrieval_embedding_provider(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EmbeddingProvider | None:
+    """Return optional overridden EmbeddingProvider; default None avoids hidden fallback."""
+    _ = settings
+    return None
+
+
+def get_retrieval_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    embedding_provider: Annotated[
+        EmbeddingProvider | None, Depends(get_retrieval_embedding_provider)
+    ],
+) -> RetrievalService:
+    """Provide a RetrievalService wired to PostgreSQL/pgvector and optional test provider."""
+    return RetrievalService(
+        db=db,
+        settings=settings,
+        embedding_provider=embedding_provider,
+    )
+
+
 def raise_for_github_api_error(exc: GitHubAPIError) -> None:
     """Convert an upstream GitHubAPIError into a sanitized FastAPI HTTPException."""
     headers = (
@@ -259,20 +284,23 @@ def _client_identifier(request: Request) -> str:
     return "unknown"
 
 
-def rate_limit_login(
+def _enforce_rate_limit(
     request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
+    settings: Settings,
+    *,
+    scope: str,
+    limit: int,
+    window_seconds: int,
 ) -> None:
-    """Apply Redis-backed rate limiting to login attempts."""
     limiter = get_rate_limiter(settings)
     if limiter is None:
         return
     try:
         limiter.check(
-            scope="auth_login",
+            scope=scope,
             identifier=_client_identifier(request),
-            limit=settings.auth_login_rate_limit,
-            window_seconds=settings.auth_rate_limit_window_seconds,
+            limit=limit,
+            window_seconds=window_seconds,
         )
     except RateLimitExceededError as exc:
         raise HTTPException(
@@ -280,6 +308,20 @@ def rate_limit_login(
             detail=str(exc),
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
+
+
+def rate_limit_login(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply Redis-backed rate limiting to login attempts."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="auth_login",
+        limit=settings.auth_login_rate_limit,
+        window_seconds=settings.auth_rate_limit_window_seconds,
+    )
 
 
 def rate_limit_register(
@@ -287,22 +329,27 @@ def rate_limit_register(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
     """Apply Redis-backed rate limiting to registration attempts."""
-    limiter = get_rate_limiter(settings)
-    if limiter is None:
-        return
-    try:
-        limiter.check(
-            scope="auth_register",
-            identifier=_client_identifier(request),
-            limit=settings.auth_register_rate_limit,
-            window_seconds=settings.auth_rate_limit_window_seconds,
-        )
-    except RateLimitExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-            headers={"Retry-After": str(exc.retry_after_seconds)},
-        ) from exc
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="auth_register",
+        limit=settings.auth_register_rate_limit,
+        window_seconds=settings.auth_rate_limit_window_seconds,
+    )
+
+
+def rate_limit_knowledge_search(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply Redis-backed rate limiting to interactive hybrid retrieval searches."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="knowledge_search",
+        limit=settings.ai_retrieval_rate_limit,
+        window_seconds=settings.ai_retrieval_rate_limit_window_seconds,
+    )
 
 
 def get_current_user(
