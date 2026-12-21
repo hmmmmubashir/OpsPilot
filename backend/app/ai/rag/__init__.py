@@ -1,1 +1,47 @@
-"""RAG ingestion and chunking pipelines (future tasks)."""
+"""RAG ingestion, embedding providers, and canonical chunk input builders."""
+
+from app.ai.rag.embeddings import (
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_EMBEDDING_REVISION,
+    CanonicalEmbeddingInput,
+    DeterministicTestEmbeddingProvider,
+    EmbeddingDimensionMismatchError,
+    EmbeddingError,
+    EmbeddingModelMetadata,
+    EmbeddingProvider,
+    EmbeddingProviderUnavailableError,
+    EmbeddingTask,
+    EmbeddingTimeoutError,
+    EmbeddingValidationError,
+    FastEmbedBackend,
+    FastEmbedOnnxProvider,
+    OllamaEmbeddingProvider,
+    build_document_embedding_input,
+    build_embedding_provider,
+    build_query_embedding_input,
+    compute_sha256_text,
+)
+
+__all__ = [
+    "CanonicalEmbeddingInput",
+    "DEFAULT_EMBEDDING_DIM",
+    "DEFAULT_EMBEDDING_MODEL",
+    "DEFAULT_EMBEDDING_REVISION",
+    "DeterministicTestEmbeddingProvider",
+    "EmbeddingDimensionMismatchError",
+    "EmbeddingError",
+    "EmbeddingModelMetadata",
+    "EmbeddingProvider",
+    "EmbeddingProviderUnavailableError",
+    "EmbeddingTask",
+    "EmbeddingTimeoutError",
+    "EmbeddingValidationError",
+    "FastEmbedBackend",
+    "FastEmbedOnnxProvider",
+    "OllamaEmbeddingProvider",
+    "build_document_embedding_input",
+    "build_embedding_provider",
+    "build_query_embedding_input",
+    "compute_sha256_text",
+]

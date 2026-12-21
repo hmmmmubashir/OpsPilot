@@ -32,6 +32,7 @@ class IngestionJobType(StrEnum):
 
     REPO_SYNC = "repo_sync"
     DOC_EXTRACT = "doc_extract"
+    KNOWLEDGE_INDEX = "knowledge_index"
 
 
 class IngestionJobStatus(StrEnum):
@@ -75,7 +76,7 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "job_type IN ('repo_sync', 'doc_extract')",
+            "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index')",
             name="valid_job_type",
         ),
         CheckConstraint(
@@ -84,7 +85,9 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint(
             "(job_type = 'repo_sync' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
-            "(job_type = 'doc_extract' AND document_id IS NOT NULL AND repository_id IS NULL)",
+            "(job_type = 'doc_extract' AND document_id IS NOT NULL AND repository_id IS NULL) OR "
+            "(job_type = 'knowledge_index' AND "
+            "NOT (repository_id IS NOT NULL AND document_id IS NOT NULL))",
             name="valid_job_target",
         ),
         CheckConstraint("total_items >= 0", name="non_negative_total_items"),

@@ -7,6 +7,7 @@ from app.models.document import (
     DocumentStatus,
     DocumentVersion,
 )
+from app.models.document_chunk import DocumentChunk, DocumentChunkKind
 from app.models.ingestion_job import (
     IngestionJob,
     IngestionJobStatus,
@@ -23,6 +24,8 @@ from app.models.user import User
 __all__ = [
     "Base",
     "Document",
+    "DocumentChunk",
+    "DocumentChunkKind",
     "DocumentSourceType",
     "DocumentStatus",
     "DocumentVersion",

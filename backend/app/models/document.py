@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.document_chunk import DocumentChunk
     from app.models.ingestion_job import IngestionJob
     from app.models.organization import Organization
     from app.models.project import Project
@@ -279,6 +280,13 @@ class DocumentVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="versions",
         foreign_keys=[organization_id, document_id],
         overlaps="organization,project",
+    )
+    chunks: Mapped[list["DocumentChunk"]] = relationship(
+        back_populates="version",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="DocumentChunk.chunk_index.asc()",
+        overlaps="document",
     )
 
     def __repr__(self) -> str:

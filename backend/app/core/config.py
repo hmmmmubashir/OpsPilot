@@ -125,6 +125,22 @@ class Settings(BaseSettings):
     ingestion_version_retention_limit: int = Field(default=5, ge=1, le=100)
     ingestion_preview_max_chars: int = Field(default=4000, ge=256, le=20_000)
 
+    # AI local embedding & generation settings (zero-cost local inference)
+    ai_embedding_provider: Literal["ollama", "fastembed", "deterministic"] = "ollama"
+    ai_embedding_model: str = "nomic-embed-text:v1.5"
+    ai_embedding_model_revision: str = "v1.5"
+    ai_embedding_dim: int = Field(default=768, ge=64, le=2000)
+    ai_embedding_batch_size: int = Field(default=16, ge=1, le=256)
+    ai_embedding_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    ai_embedding_concurrency: int = Field(default=1, ge=1, le=8)
+    ai_embedding_cpu_fallback_enabled: bool = True
+    ai_embedding_max_input_chars: int = Field(default=24_000, ge=256, le=128_000)
+    ai_embedding_max_input_tokens: int = Field(default=8192, ge=128, le=32_768)
+    ai_chunker_version: str = "v1"
+    ai_ollama_base_url: str = "http://127.0.0.1:11434"
+    ai_llm_model: str = "qwen3:4b-instruct"
+    ai_llm_context_window: int = Field(default=8192, ge=1024, le=32_768)
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def resolved_celery_broker_url(self) -> str:

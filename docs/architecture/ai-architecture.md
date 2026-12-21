@@ -73,13 +73,16 @@ OpsPilot uses a deterministic **LangGraph `StateGraph`** rather than free-form m
    - Parse Markdown, plain text, and PDF files.
    - Chunk by headings/sections with overlap while preserving document title, section path, and page/offset metadata.
 3. **Embeddings**:
-   - Generate dense vector embeddings via configured embedding model API and store in `document_chunks.embedding` (`pgvector`).
+   - Generate dense vector embeddings via the `EmbeddingProvider` contract (`OllamaEmbeddingProvider`, `FastEmbedOnnxProvider`, `DeterministicTestEmbeddingProvider`) targeting **`nomic-embed-text:v1.5`** (`768` dimensions, Apache 2.0) and store in `document_chunks.embedding` (`pgvector` `VECTOR(768)`).
+   - Always apply asymmetric task prefixes (`search_document:` with optional `context_prefix` + `content`, and `search_query:` for queries), and track `embedding_model`, `embedding_model_revision`, `chunker_version`, and `embedding_input_hash` per chunk so model/chunker upgrades remain non-destructive and idempotent per `DocumentVersion`.
 
 ### B. Hybrid Retrieval (`app/ai/retrieval/`)
-- **Tenant & Project Filtering First**: Every query strictly filters by `organization_id` and `project_id` before scoring.
-- **Dense Semantic Search**: Cosine similarity over `pgvector` HNSW/IVFFlat index.
-- **Sparse Lexical Search**: PostgreSQL `tsvector` / `ts_rank` (or trigram matching) for exact symbol names, error codes, config keys, and stack trace tokens.
+- **Tenant & Project Filtering First**: Every query strictly filters by `organization_id`, `project_id`, `document_version_id` (active/target revision), and active `(embedding_model, embedding_model_revision, chunker_version)` before returning evidence. Never rely on HNSW post-filtering alone as a security boundary; verify `pgvector` iterative scan behavior (`pgvector 0.8.7` installed locally) and benchmark exact cosine scan vs. HNSW on smaller project subsets in Milestone 5.
+- **Dense Semantic Search**: Cosine similarity (`vector_cosine_ops`) over `pgvector` HNSW index (`m=16`, `ef_construction=64`).
+- **Sparse Lexical Search**: PostgreSQL generated `TSVECTOR` (`to_tsvector('simple', ...)`) + `GIN` index (`search_tsv`) for exact symbol names, error codes, config keys, and stack trace tokens.
 - **Fusion & Reranking**: Combine dense and lexical candidates using Reciprocal Rank Fusion (RRF), deduplicate overlapping line ranges, and cap context tokens per agent turn.
+
+> **Milestone 1 Evaluation Baseline Comparison**: `app/ai/evaluation/` defines `BenchmarkDataset`, `BenchmarkCase`, deterministic metrics (`Recall@K`, `Precision@K`, `MRR`, `NDCG@K`, line-span overlap), and structural baseline profiles comparing `nomic-embed-text:v1.5` (unified code + docs, Apache 2.0) against `jinaai/jina-embeddings-v2-base-code` (code-specialized, Apache 2.0) ahead of Milestone 5 benchmarking.
 
 ---
 
