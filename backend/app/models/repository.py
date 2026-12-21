@@ -76,6 +76,14 @@ class Repository(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "id",
             name="uq_repositories_organization_id_id",
         ),
+        # Enables composite FK (organization_id, project_id, repository_id) ->
+        # repositories(organization_id, project_id, id)
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "id",
+            name="uq_repositories_org_project_id",
+        ),
         CheckConstraint(
             "index_status IN ('pending', 'indexing', 'ready', 'failed')",
             name="valid_index_status",

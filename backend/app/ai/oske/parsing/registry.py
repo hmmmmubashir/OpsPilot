@@ -168,9 +168,44 @@ class TreeSitterParserRegistry:
             )
 
         spec = self._languages[lang_key]
-        parser = Parser(spec.ts_language)
+        timeout_micros = max(1, int(effective_limits.timeout_seconds * 1_000_000))
+        parser = Parser(spec.ts_language, timeout_micros=timeout_micros)
         deadline = time.monotonic() + effective_limits.timeout_seconds
-        tree = parser.parse(source_bytes)
+
+        def _timeout_result() -> ParseFileResult:
+            parser.reset()
+            return ParseFileResult(
+                path=path,
+                language=lang_key,
+                grammar_name=spec.grammar_package,
+                grammar_version=spec.grammar_version,
+                parsed_ok=False,
+                has_syntax_errors=False,
+                skipped_reason="parse_timeout",
+                diagnostics=(
+                    ParseDiagnostic(
+                        severity="warning",
+                        code="parse_timeout",
+                        message=(
+                            "Tree-sitter parsing exceeded timeout "
+                            f"({effective_limits.timeout_seconds:.3f}s)."
+                        ),
+                        path=path,
+                    ),
+                ),
+            )
+
+        try:
+            tree = parser.parse(source_bytes)
+        except ValueError as exc:
+            if "parsing failed" in str(exc).lower():
+                return _timeout_result()
+            parser.reset()
+            raise
+
+        if tree is None:
+            return _timeout_result()
+
         root_node = tree.root_node
 
         has_syntax_errors, syntax_diags = collect_syntax_diagnostics(

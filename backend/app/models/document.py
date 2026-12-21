@@ -76,6 +76,13 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "id",
             name="uq_documents_organization_id_id",
         ),
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "repository_id",
+            "id",
+            name="uq_documents_org_project_repo_id",
+        ),
         CheckConstraint(
             "source_type IN ('repo_file', 'uploaded_doc')",
             name="valid_source_type",
@@ -220,6 +227,12 @@ class DocumentVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "organization_id",
             "id",
             name="uq_document_versions_organization_id_id",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "document_id",
+            "id",
+            name="uq_document_versions_org_doc_id",
         ),
         UniqueConstraint(
             "document_id",

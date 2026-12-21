@@ -113,9 +113,9 @@ class RepositorySnapshot(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "repository_id"],
-            ["repositories.organization_id", "repositories.id"],
-            name="fk_repo_snapshots_org_repository_repositories",
+            ["organization_id", "project_id", "repository_id"],
+            ["repositories.organization_id", "repositories.project_id", "repositories.id"],
+            name="fk_repo_snapshots_org_proj_repo_repositories",
             ondelete="CASCADE",
         ),
         UniqueConstraint(
@@ -128,6 +128,13 @@ class RepositorySnapshot(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             "repository_id",
             "id",
             name="uq_repository_snapshots_org_repo_id",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "repository_id",
+            "id",
+            name="uq_repository_snapshots_org_proj_repo_id",
         ),
         UniqueConstraint(
             "repository_id",
@@ -184,7 +191,7 @@ class RepositorySnapshot(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     )
 
     repository: Mapped[Repository] = relationship(
-        foreign_keys=[organization_id, repository_id],
+        foreign_keys=[organization_id, project_id, repository_id],
         overlaps="snapshot_files,analysis_runs",
     )
     snapshot_files: Mapped[list[RepositorySnapshotFile]] = relationship(
@@ -221,25 +228,35 @@ class RepositorySnapshotFile(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "repository_id", "snapshot_id"],
+            ["organization_id", "project_id", "repository_id", "snapshot_id"],
             [
                 "repository_snapshots.organization_id",
+                "repository_snapshots.project_id",
                 "repository_snapshots.repository_id",
                 "repository_snapshots.id",
             ],
-            name="fk_snapshot_files_org_repo_snapshot",
+            name="fk_snapshot_files_org_proj_repo_snapshot",
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "document_id"],
-            ["documents.organization_id", "documents.id"],
-            name="fk_snapshot_files_org_document",
+            ["organization_id", "project_id", "repository_id", "document_id"],
+            [
+                "documents.organization_id",
+                "documents.project_id",
+                "documents.repository_id",
+                "documents.id",
+            ],
+            name="fk_snapshot_files_org_proj_repo_document",
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "document_version_id"],
-            ["document_versions.organization_id", "document_versions.id"],
-            name="fk_snapshot_files_org_document_version",
+            ["organization_id", "document_id", "document_version_id"],
+            [
+                "document_versions.organization_id",
+                "document_versions.document_id",
+                "document_versions.id",
+            ],
+            name="fk_snapshot_files_org_doc_version",
             ondelete="CASCADE",
         ),
         UniqueConstraint(
@@ -285,11 +302,11 @@ class RepositorySnapshotFile(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         overlaps="repository",
     )
     document: Mapped[Document] = relationship(
-        foreign_keys=[organization_id, document_id],
+        foreign_keys=[organization_id, project_id, repository_id, document_id],
         overlaps="snapshot,snapshot_files",
     )
     document_version: Mapped[DocumentVersion] = relationship(
-        foreign_keys=[organization_id, document_version_id],
+        foreign_keys=[organization_id, document_id, document_version_id],
         overlaps="document,snapshot,snapshot_files",
     )
 
@@ -312,13 +329,14 @@ class CodeAnalysisRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "repository_id", "snapshot_id"],
+            ["organization_id", "project_id", "repository_id", "snapshot_id"],
             [
                 "repository_snapshots.organization_id",
+                "repository_snapshots.project_id",
                 "repository_snapshots.repository_id",
                 "repository_snapshots.id",
             ],
-            name="fk_code_analysis_runs_org_repo_snapshot",
+            name="fk_code_analysis_runs_org_proj_repo_snapshot",
             ondelete="CASCADE",
         ),
         UniqueConstraint(
@@ -331,6 +349,14 @@ class CodeAnalysisRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "snapshot_id",
             "id",
             name="uq_code_analysis_runs_org_snapshot_id",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "project_id",
+            "repository_id",
+            "snapshot_id",
+            "id",
+            name="uq_code_analysis_runs_org_proj_repo_snapshot_id",
         ),
         UniqueConstraint(
             "organization_id",
@@ -457,19 +483,21 @@ class CodeEntity(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "repository_id"],
-            ["repositories.organization_id", "repositories.id"],
-            name="fk_code_entities_org_repository_repositories",
+            ["organization_id", "project_id", "repository_id"],
+            ["repositories.organization_id", "repositories.project_id", "repositories.id"],
+            name="fk_code_entities_org_proj_repo_repositories",
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "snapshot_id", "analysis_run_id"],
+            ["organization_id", "project_id", "repository_id", "snapshot_id", "analysis_run_id"],
             [
                 "code_analysis_runs.organization_id",
+                "code_analysis_runs.project_id",
+                "code_analysis_runs.repository_id",
                 "code_analysis_runs.snapshot_id",
                 "code_analysis_runs.id",
             ],
-            name="fk_code_entities_org_snapshot_analysis_run",
+            name="fk_code_entities_org_proj_repo_snapshot_run",
             ondelete="CASCADE",
         ),
         # Enforces parent entity cannot belong to another org or another analysis run.
@@ -601,19 +629,21 @@ class CodeRelationship(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "repository_id"],
-            ["repositories.organization_id", "repositories.id"],
-            name="fk_code_relationships_org_repository_repositories",
+            ["organization_id", "project_id", "repository_id"],
+            ["repositories.organization_id", "repositories.project_id", "repositories.id"],
+            name="fk_code_relationships_org_proj_repo_repositories",
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["organization_id", "snapshot_id", "analysis_run_id"],
+            ["organization_id", "project_id", "repository_id", "snapshot_id", "analysis_run_id"],
             [
                 "code_analysis_runs.organization_id",
+                "code_analysis_runs.project_id",
+                "code_analysis_runs.repository_id",
                 "code_analysis_runs.snapshot_id",
                 "code_analysis_runs.id",
             ],
-            name="fk_code_relationships_org_snapshot_run",
+            name="fk_code_relationships_org_proj_repo_snapshot_run",
             ondelete="CASCADE",
         ),
         # Source & optional target entity MUST belong to the same org & analysis run.

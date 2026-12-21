@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+import tree_sitter
+
 from app.ai.oske.parsing import ParsingLimits, build_default_parser_registry
+from app.ai.oske.parsing import registry as parsing_registry_module
 from app.models.oske import CodeEntityType, CodeRelationshipType
 
 
@@ -242,3 +247,77 @@ def test_syntax_errors_unsupported_empty_binary_and_resource_limits() -> None:
     )
     assert res_depth.parsed_ok is True
     assert any(d.code == "ast_depth_exceeded" for d in res_depth.diagnostics)
+
+
+def test_tree_sitter_parser_timeout_enforced_and_recovers_for_subsequent_files() -> None:
+    """Verify real tree-sitter timeout_micros enforcement, reset, and AST deadline checks."""
+    registry = build_default_parser_registry()
+    recorded_timeouts: list[int] = []
+    real_parser_cls = tree_sitter.Parser
+
+    def _spied_parser(language: tree_sitter.Language, *, timeout_micros: int = 0):
+        recorded_timeouts.append(timeout_micros)
+        return real_parser_cls(language, timeout_micros=timeout_micros)
+
+    # 1. Configured timeout_seconds is passed as timeout_micros to tree_sitter.Parser
+    with patch.object(parsing_registry_module, "Parser", side_effect=_spied_parser):
+        ok_res = registry.parse_source(
+            path="ok.py",
+            content_text="def ok() -> int:\n    return 1\n",
+            limits=ParsingLimits(timeout_seconds=1.25),
+        )
+    assert ok_res.parsed_ok is True
+    assert recorded_timeouts == [1_250_000]
+
+    # 2. Real Tree-sitter C parser timeout (no mocking parser.parse) -> parse_timeout
+    heavy_expr = "def f():\n    return (" + ("1 + " * 5000) + "0)\n"
+    res_timeout = registry.parse_source(
+        path="slow.py",
+        content_text=heavy_expr,
+        limits=ParsingLimits(timeout_seconds=0.000001),
+    )
+    assert res_timeout.parsed_ok is False
+    assert res_timeout.has_syntax_errors is False
+    assert res_timeout.skipped_reason == "parse_timeout"
+    assert [d.code for d in res_timeout.diagnostics] == ["parse_timeout"]
+
+    # 3. Also verify tree is None timeout path resets parser cleanly without touching root_node
+    class _NoneTimeoutParser:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.reset_called = False
+
+        def parse(self, _source: bytes) -> None:
+            return None
+
+        def reset(self) -> None:
+            self.reset_called = True
+
+    fake_parser = _NoneTimeoutParser()
+    with patch.object(parsing_registry_module, "Parser", return_value=fake_parser):
+        res_none = registry.parse_source(
+            path="none_timeout.py",
+            content_text="def x(): pass\n",
+            limits=ParsingLimits(timeout_seconds=0.5),
+        )
+    assert fake_parser.reset_called is True
+    assert res_none.parsed_ok is False
+    assert res_none.skipped_reason == "parse_timeout"
+
+    # 4. Subsequent files parse cleanly with normal timeout limits after prior timeout
+    res_next = registry.parse_source(
+        path="after_timeout.py",
+        content_text="def healthy(x: int) -> int:\n    return x + 1\n",
+    )
+    assert res_next.parsed_ok is True
+    assert any(e.name == "healthy" for e in res_next.entities)
+
+    # 5. AST traversal deadline continues emitting parse_timeout_budget_exceeded
+    ticks = iter([100.0, 105.0, 106.0, 107.0])
+    with patch("time.monotonic", side_effect=lambda: next(ticks, 108.0)):
+        res_extract_budget = registry.parse_source(
+            path="budget.py",
+            content_text="def a():\n    return 1\n",
+            limits=ParsingLimits(timeout_seconds=2.0),
+        )
+    assert res_extract_budget.parsed_ok is True
+    assert any(d.code == "parse_timeout_budget_exceeded" for d in res_extract_budget.diagnostics)

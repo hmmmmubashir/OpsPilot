@@ -21,6 +21,7 @@ from app.models.document import DocumentStatus
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.oske import (
+    CodeAnalysisRun,
     CodeAnalysisStatus,
     CodeEntity,
     CodeEntityType,
@@ -28,6 +29,8 @@ from app.models.oske import (
     CodeRelationshipType,
     RelationshipProvenance,
     RelationshipResolutionStatus,
+    RepositorySnapshot,
+    RepositorySnapshotFile,
     RepositorySnapshotStatus,
 )
 from app.models.project import Project
@@ -306,6 +309,308 @@ def test_oske_database_composite_fk_constraints_prevent_cross_run_and_cross_snap
     finally:
         with factory() as cleanup:
             cleanup.execute(delete(Organization).where(Organization.id == org_id))
+            cleanup.commit()
+
+
+def test_oske_database_enforces_project_repo_doc_and_version_consistency(
+    db_engine: Engine,
+) -> None:
+    """Verify PostgreSQL composite FKs block cross-project/repo/doc/version mismatches directly."""
+    from datetime import UTC, datetime
+
+    factory = _session_factory(db_engine)
+    suffix = uuid.uuid4().hex[:8]
+
+    with factory() as db:
+        org = Organization(name=f"Tenant Inv {suffix}", slug=f"tenant-inv-{suffix}")
+        db.add(org)
+        db.flush()
+
+        proj_a = Project(organization_id=org.id, name="Proj A", slug=f"proj-a-{suffix}")
+        proj_b = Project(organization_id=org.id, name="Proj B", slug=f"proj-b-{suffix}")
+        db.add_all([proj_a, proj_b])
+        db.flush()
+
+        base_repo_id = 440_000 + int(suffix[:4], 16)
+        repo_a = Repository(
+            organization_id=org.id,
+            project_id=proj_a.id,
+            integration_id=None,
+            github_repo_id=base_repo_id,
+            owner_name="acme",
+            repo_name="repo-a",
+            full_name="acme/repo-a",
+            default_branch="main",
+            is_private=True,
+            html_url="https://github.com/acme/repo-a",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        repo_b = Repository(
+            organization_id=org.id,
+            project_id=proj_b.id,
+            integration_id=None,
+            github_repo_id=base_repo_id + 1,
+            owner_name="acme",
+            repo_name="repo-b",
+            full_name="acme/repo-b",
+            default_branch="main",
+            is_private=True,
+            html_url="https://github.com/acme/repo-b",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        db.add_all([repo_a, repo_b])
+        db.flush()
+
+        doc_repo = DocumentRepository(db)
+        doc_a = doc_repo.upsert_repo_file(
+            organization_id=org.id,
+            project_id=proj_a.id,
+            repository_id=repo_a.id,
+            file_path="a.py",
+            title="a.py",
+            language="python",
+            mime_type="text/x-python",
+            commit_sha="ca1",
+            status=DocumentStatus.EXTRACTED,
+        )
+        ver_a = doc_repo.add_new_version(
+            organization_id=org.id,
+            project_id=proj_a.id,
+            document_id=doc_a.id,
+            content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            content_text="def a(): return 1\n",
+            size_bytes=18,
+            line_count=1,
+            git_blob_sha="ba1",
+            commit_sha="ca1",
+        )
+        doc_b = doc_repo.upsert_repo_file(
+            organization_id=org.id,
+            project_id=proj_b.id,
+            repository_id=repo_b.id,
+            file_path="b.py",
+            title="b.py",
+            language="python",
+            mime_type="text/x-python",
+            commit_sha="cb1",
+            status=DocumentStatus.EXTRACTED,
+        )
+        ver_b = doc_repo.add_new_version(
+            organization_id=org.id,
+            project_id=proj_b.id,
+            document_id=doc_b.id,
+            content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            content_text="def b(): return 2\n",
+            size_bytes=18,
+            line_count=1,
+            git_blob_sha="bb1",
+            commit_sha="cb1",
+        )
+
+        oske = OSKERepository(db)
+        snap_a = oske.record_snapshot_with_manifest(
+            organization_id=org.id,
+            project_id=proj_a.id,
+            repository_id=repo_a.id,
+            commit_sha="ca1",
+            tree_sha="ta1",
+            status=RepositorySnapshotStatus.COMPLETE,
+            expected_file_count=1,
+            manifest_entries=[
+                SnapshotManifestEntryInput(
+                    document_id=doc_a.id,
+                    document_version_id=ver_a.id,
+                    file_path="a.py",
+                    git_blob_sha="ba1",
+                    language="python",
+                )
+            ],
+        )
+        run_a = oske.create_analysis_run(
+            organization_id=org.id,
+            project_id=proj_a.id,
+            repository_id=repo_a.id,
+            snapshot_id=snap_a.id,
+            parser_version="v1",
+            grammar_fingerprint="g1",
+            started_at=datetime.now(UTC),
+        )
+        ent_a = CodeEntity(
+            id=uuid.uuid4(),
+            organization_id=org.id,
+            project_id=proj_a.id,
+            repository_id=repo_a.id,
+            snapshot_id=snap_a.id,
+            analysis_run_id=run_a.id,
+            parent_entity_id=None,
+            source_document_version_id=ver_a.id,
+            entity_type=CodeEntityType.FILE.value,
+            name="a.py",
+            qualified_name="a.py",
+            entity_fingerprint=uuid.uuid4().hex,
+            path="a.py",
+            language="python",
+        )
+        db.add(ent_a)
+        db.commit()
+
+        ids = {
+            "org": org.id,
+            "proj_a": proj_a.id,
+            "proj_b": proj_b.id,
+            "repo_a": repo_a.id,
+            "repo_b": repo_b.id,
+            "doc_a": doc_a.id,
+            "doc_b": doc_b.id,
+            "ver_a": ver_a.id,
+            "ver_b": ver_b.id,
+            "snap_a": snap_a.id,
+            "run_a": run_a.id,
+            "ent_a": ent_a.id,
+        }
+
+    try:
+        # A. Snapshot referencing repository from another project in the same org -> rejected
+        with factory() as db:
+            db.add(
+                RepositorySnapshot(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_b"],
+                    repository_id=ids["repo_a"],
+                    commit_sha="c_bad",
+                    tree_sha="t_bad",
+                    status=RepositorySnapshotStatus.COMPLETE.value,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # B1. Manifest referencing a document from another repository/project -> rejected
+        with factory() as db:
+            db.add(
+                RepositorySnapshotFile(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_a"],
+                    repository_id=ids["repo_a"],
+                    snapshot_id=ids["snap_a"],
+                    document_id=ids["doc_b"],
+                    document_version_id=ids["ver_b"],
+                    file_path="stolen.py",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # B2. Manifest pairing Document A with Document B's version -> rejected
+        with factory() as db:
+            db.add(
+                RepositorySnapshotFile(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_a"],
+                    repository_id=ids["repo_a"],
+                    snapshot_id=ids["snap_a"],
+                    document_id=ids["doc_a"],
+                    document_version_id=ids["ver_b"],
+                    file_path="mismatch_ver.py",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # B3. Manifest with mismatched project/repository against parent snapshot -> rejected
+        with factory() as db:
+            db.add(
+                RepositorySnapshotFile(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_b"],
+                    repository_id=ids["repo_b"],
+                    snapshot_id=ids["snap_a"],
+                    document_id=ids["doc_b"],
+                    document_version_id=ids["ver_b"],
+                    file_path="wrong_parent_proj.py",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # C. Analysis run referencing mismatched project/repo for snapshot -> rejected
+        with factory() as db:
+            db.add(
+                CodeAnalysisRun(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_b"],
+                    repository_id=ids["repo_a"],
+                    snapshot_id=ids["snap_a"],
+                    parser_version="v1",
+                    grammar_fingerprint="g1",
+                    analysis_key=uuid.uuid4().hex,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # D. Entity referencing mismatched project/repo for snapshot/run -> rejected
+        with factory() as db:
+            db.add(
+                CodeEntity(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_b"],
+                    repository_id=ids["repo_a"],
+                    snapshot_id=ids["snap_a"],
+                    analysis_run_id=ids["run_a"],
+                    parent_entity_id=None,
+                    source_document_version_id=None,
+                    entity_type=CodeEntityType.FILE.value,
+                    name="bad.py",
+                    qualified_name="bad.py",
+                    entity_fingerprint=uuid.uuid4().hex,
+                    path="bad.py",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # E. Relationship referencing mismatched project/repo for snapshot/run -> rejected
+        with factory() as db:
+            db.add(
+                CodeRelationship(
+                    organization_id=ids["org"],
+                    project_id=ids["proj_b"],
+                    repository_id=ids["repo_a"],
+                    snapshot_id=ids["snap_a"],
+                    analysis_run_id=ids["run_a"],
+                    source_entity_id=ids["ent_a"],
+                    target_entity_id=None,
+                    relationship_type=CodeRelationshipType.CALLS.value,
+                    relationship_fingerprint=uuid.uuid4().hex,
+                    target_name="foo",
+                    source_path="a.py",
+                    resolution_status=RelationshipResolutionStatus.UNRESOLVED.value,
+                    resolution_provenance=RelationshipProvenance.UNRESOLVED.value,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+        # Existing valid records remain intact and queryable
+        with factory() as db:
+            repo_q = OSKERepository(db)
+            loaded_snap = repo_q.get_snapshot_by_id(
+                ids["org"], ids["proj_a"], ids["repo_a"], ids["snap_a"]
+            )
+            assert loaded_snap is not None
+            manifest = repo_q.list_snapshot_manifest_with_versions(ids["org"], ids["snap_a"])
+            assert len(manifest) == 1 and manifest[0][1].id == ids["ver_a"]
+    finally:
+        with factory() as cleanup:
+            cleanup.execute(delete(Organization).where(Organization.id == ids["org"]))
             cleanup.commit()
 
 
