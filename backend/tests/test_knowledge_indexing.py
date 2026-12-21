@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass
 from unittest.mock import MagicMock
@@ -36,7 +37,9 @@ from app.repositories.document_chunk_repository import DocumentChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.services.knowledge_indexing_service import (
+    KnowledgeConflictError,
     KnowledgeIndexingExecutor,
+    KnowledgeIndexingService,
     RetryableIndexingTaskError,
     enqueue_auto_knowledge_index_best_effort,
 )
@@ -835,6 +838,492 @@ def test_partial_indexing_and_non_blocking_auto_enqueue(db_engine: Engine) -> No
             bad_row = db.get(Document, bad_id)
             assert ok_row is not None and ok_row.status == DocumentStatus.INDEXED.value
             assert bad_row is not None and bad_row.status == DocumentStatus.EXTRACTED.value
+    finally:
+        with factory() as cleanup:
+            cleanup.execute(delete(Organization).where(Organization.id == org_id))
+            cleanup.commit()
+
+
+def test_auto_rescan_captures_new_version_during_running_job_and_coalesces(
+    db_engine: Engine,
+) -> None:
+    """New versions committed during running indexing trigger one coalesced follow-up job."""
+    factory = _session_factory(db_engine)
+    settings = _indexing_settings()
+    redis_db15 = Redis(host=settings.redis_host, port=settings.redis_port, db=15)
+    redis_db15.flushdb()
+    suffix = uuid.uuid4().hex[:8]
+
+    with factory() as db:
+        org = Organization(name=f"Rescan Org {suffix}", slug=f"rescan-org-{suffix}")
+        db.add(org)
+        db.flush()
+        proj = Project(organization_id=org.id, name="Rescan Proj", slug=f"rescan-proj-{suffix}")
+        db.add(proj)
+        db.flush()
+        integ = Integration(
+            organization_id=org.id,
+            provider=IntegrationProvider.GITHUB.value,
+            installation_id=920_000 + int(suffix[:4], 16),
+            external_account_id=820_000 + int(suffix[:4], 16),
+            external_account_login=f"rescan-{suffix}",
+            external_account_type="Organization",
+            repository_selection="all",
+            status=IntegrationStatus.ACTIVE.value,
+        )
+        db.add(integ)
+        db.flush()
+        repo = Repository(
+            organization_id=org.id,
+            project_id=proj.id,
+            integration_id=integ.id,
+            github_repo_id=600_000 + int(suffix[:4], 16),
+            owner_name="acme",
+            repo_name="svc",
+            full_name="acme/svc",
+            default_branch="main",
+            is_private=True,
+            html_url="https://github.com/acme/svc",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        db.add(repo)
+        db.flush()
+        doc1 = Document(
+            organization_id=org.id,
+            project_id=proj.id,
+            repository_id=repo.id,
+            source_type=DocumentSourceType.REPO_FILE.value,
+            title="app.py",
+            file_path="app.py",
+            mime_type="text/x-python",
+            language="python",
+            status=DocumentStatus.EXTRACTED.value,
+            last_commit_sha="aaaa1111",
+        )
+        db.add(doc1)
+        db.flush()
+        v1 = DocumentRepository(db).add_new_version(
+            organization_id=org.id,
+            project_id=proj.id,
+            document_id=doc1.id,
+            content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            content_text="def handler() -> str:\n    return 'v1'",
+            size_bytes=35,
+            line_count=2,
+            git_blob_sha="blob_v1",
+            commit_sha="aaaa1111",
+        )
+        job1 = IngestionJobRepository(db).create_knowledge_index_job(
+            organization_id=org.id,
+            project_id=proj.id,
+            repository_id=repo.id,
+            idempotency_key=f"rescan-init-{suffix}",
+        )
+        db.commit()
+        org_id, proj_id, repo_id, doc1_id, v1_id, job1_id = (
+            org.id,
+            proj.id,
+            repo.id,
+            doc1.id,
+            v1.id,
+            job1.id,
+        )
+
+    entered_embed = threading.Event()
+    release_embed = threading.Event()
+
+    class _BarrierProvider:
+        def __init__(self, cfg: Settings) -> None:
+            self._inner = build_embedding_provider(cfg)
+            self._paused_once = False
+
+        @property
+        def metadata(self) -> EmbeddingModelMetadata:
+            return self._inner.metadata
+
+        def embed_query(self, text: str) -> list[float]:
+            return self._inner.embed_query(text)
+
+        def embed_documents(self, items: list[str | tuple[str, str | None]]) -> list[list[float]]:
+            if not self._paused_once:
+                self._paused_once = True
+                entered_embed.set()
+                assert release_embed.wait(timeout=10)
+            return self._inner.embed_documents(items)
+
+    try:
+        executor1 = KnowledgeIndexingExecutor(
+            session_factory=factory,
+            settings=settings,
+            embedding_provider_factory=lambda cfg: _BarrierProvider(cfg),
+        )
+        thread_result: list[object] = []
+        worker_thread = threading.Thread(
+            target=lambda: thread_result.append(
+                executor1.execute_indexing_job(org_id, job1_id, queued_via_celery=False)
+            )
+        )
+        worker_thread.start()
+        assert entered_embed.wait(timeout=10)
+
+        # While job1 is genuinely RUNNING mid-embed, commit v2 + doc2 and repeat auto-triggers
+        with factory() as db:
+            doc_repo = DocumentRepository(db)
+            v2 = doc_repo.add_new_version(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=doc1_id,
+                content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+                content_text="def handler() -> str:\n    return 'v2-updated'",
+                size_bytes=44,
+                line_count=2,
+                git_blob_sha="blob_v2",
+                commit_sha="bbbb2222",
+            )
+            doc2 = Document(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                source_type=DocumentSourceType.REPO_FILE.value,
+                title="worker.py",
+                file_path="worker.py",
+                mime_type="text/x-python",
+                language="python",
+                status=DocumentStatus.EXTRACTED.value,
+                last_commit_sha="bbbb2222",
+            )
+            db.add(doc2)
+            db.flush()
+            v_doc2 = doc_repo.add_new_version(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=doc2.id,
+                content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+                content_text="def run_worker() -> None:\n    pass",
+                size_bytes=32,
+                line_count=2,
+                git_blob_sha="blob_doc2",
+                commit_sha="bbbb2222",
+            )
+            db.commit()
+            v2_id, v_doc2_id = v2.id, v_doc2.id
+
+        returned_ids = [
+            enqueue_auto_knowledge_index_best_effort(
+                factory,
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                document_id=None,
+                settings=settings,
+                celery_client=None,
+            )
+            for _ in range(5)
+        ]
+        assert returned_ids == [job1_id] * 5
+
+        with factory() as db:
+            j1_mid = db.get(IngestionJob, job1_id)
+            assert j1_mid is not None
+            assert j1_mid.rescan_requested is True
+            total_jobs_mid = len(
+                list(
+                    db.scalars(
+                        select(IngestionJob).where(IngestionJob.project_id == proj_id)
+                    ).all()
+                )
+            )
+            assert total_jobs_mid == 1
+
+        release_embed.set()
+        worker_thread.join(timeout=15)
+        assert len(thread_result) == 1
+
+        # Verify job1 finished cleanly, spawned ONE queued follow-up job, and dispatcher picks it up
+        with factory() as db:
+            all_jobs = list(
+                db.scalars(
+                    select(IngestionJob)
+                    .where(IngestionJob.project_id == proj_id)
+                    .order_by(IngestionJob.created_at.asc(), IngestionJob.id.asc())
+                ).all()
+            )
+            assert len(all_jobs) == 2
+            j1_done, j2 = all_jobs[0], all_jobs[1]
+            assert j1_done.status == IngestionJobStatus.COMPLETED.value
+            assert j1_done.rescan_requested is False
+            assert j2.status == IngestionJobStatus.QUEUED.value
+            assert j2.repository_id == repo_id
+            assert j2.dispatched_at is None
+            assert j2.rescan_requested is False
+            j2_id = j2.id
+
+        real_celery = create_celery_app(settings)
+        stats = IngestionDispatcher(
+            session_factory=factory,
+            celery_client=real_celery,
+            settings=settings,
+        ).run_once()
+        assert stats.dispatched >= 1
+        assert redis_db15.llen("ingestion") >= 1
+
+        executor2 = KnowledgeIndexingExecutor(
+            session_factory=factory,
+            settings=settings,
+            embedding_provider_factory=lambda cfg: build_embedding_provider(cfg),
+        )
+        res2 = executor2.execute_indexing_job(org_id, j2_id, queued_via_celery=False)
+        assert res2.outcome == IngestionJobStatus.COMPLETED.value
+        assert res2.processed_items == 2
+
+        with factory() as db:
+            chunk_repo = DocumentChunkRepository(db)
+            # v1 historical chunks preserved, v2 + doc2 indexed, NO extra 3rd job spawned!
+            assert chunk_repo.count_chunks_for_version(org_id, proj_id, v1_id) >= 1
+            assert chunk_repo.count_chunks_for_version(org_id, proj_id, v2_id) >= 1
+            assert chunk_repo.count_chunks_for_version(org_id, proj_id, v_doc2_id) >= 1
+            final_jobs = list(
+                db.scalars(select(IngestionJob).where(IngestionJob.project_id == proj_id)).all()
+            )
+            assert len(final_jobs) == 2
+
+        # Narrow active doc job widened by repo auto-sync creates repo-level follow-up on exit
+        with factory() as db:
+            doc_job = IngestionJobRepository(db).create_knowledge_index_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=doc1_id,
+                idempotency_key=f"narrow-doc-{suffix}",
+            )
+            doc_job.status = IngestionJobStatus.RUNNING.value
+            db.commit()
+            narrow_id = doc_job.id
+
+        coalesced_id = enqueue_auto_knowledge_index_best_effort(
+            factory,
+            organization_id=org_id,
+            project_id=proj_id,
+            repository_id=repo_id,
+            document_id=None,
+            settings=settings,
+            celery_client=None,
+        )
+        assert coalesced_id == narrow_id
+        with factory() as db:
+            narrow_row = db.get(IngestionJob, narrow_id)
+            assert narrow_row is not None
+            assert narrow_row.rescan_requested is True
+            assert narrow_row.rescan_repository_id == repo_id
+    finally:
+        redis_db15.flushdb()
+        redis_db15.close()
+        with factory() as cleanup:
+            cleanup.execute(delete(Organization).where(Organization.id == org_id))
+            cleanup.commit()
+
+
+def test_overlapping_job_hierarchy_and_concurrent_triggers(db_engine: Engine) -> None:
+    """Enforce project/repo/doc hierarchy exclusion across sequential and concurrent triggers."""
+    factory = _session_factory(db_engine)
+    settings = _indexing_settings()
+    suffix = uuid.uuid4().hex[:8]
+
+    with factory() as db:
+        org = Organization(name=f"Overlap Org {suffix}", slug=f"overlap-org-{suffix}")
+        db.add(org)
+        db.flush()
+        proj = Project(organization_id=org.id, name="Overlap Proj", slug=f"overlap-proj-{suffix}")
+        db.add(proj)
+        db.flush()
+        integ = Integration(
+            organization_id=org.id,
+            provider=IntegrationProvider.GITHUB.value,
+            installation_id=930_000 + int(suffix[:4], 16),
+            external_account_id=830_000 + int(suffix[:4], 16),
+            external_account_login=f"overlap-{suffix}",
+            external_account_type="Organization",
+            repository_selection="all",
+            status=IntegrationStatus.ACTIVE.value,
+        )
+        db.add(integ)
+        db.flush()
+        repo1 = Repository(
+            organization_id=org.id,
+            project_id=proj.id,
+            integration_id=integ.id,
+            github_repo_id=700_000 + int(suffix[:4], 16),
+            owner_name="acme",
+            repo_name="r1",
+            full_name="acme/r1",
+            default_branch="main",
+            is_private=True,
+            html_url="https://github.com/acme/r1",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        repo2 = Repository(
+            organization_id=org.id,
+            project_id=proj.id,
+            integration_id=integ.id,
+            github_repo_id=710_000 + int(suffix[:4], 16),
+            owner_name="acme",
+            repo_name="r2",
+            full_name="acme/r2",
+            default_branch="main",
+            is_private=True,
+            html_url="https://github.com/acme/r2",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        db.add_all([repo1, repo2])
+        db.flush()
+
+        doc_r1 = Document(
+            organization_id=org.id,
+            project_id=proj.id,
+            repository_id=repo1.id,
+            source_type=DocumentSourceType.REPO_FILE.value,
+            title="r1_file.py",
+            file_path="r1_file.py",
+            mime_type="text/x-python",
+            language="python",
+            status=DocumentStatus.EXTRACTED.value,
+            last_commit_sha="11111111",
+        )
+        doc_up = Document(
+            organization_id=org.id,
+            project_id=proj.id,
+            repository_id=None,
+            source_type=DocumentSourceType.UPLOADED_DOC.value,
+            title="Uploaded Guide",
+            file_path="guide.md",
+            mime_type="text/markdown",
+            language="markdown",
+            raw_file_sha256=uuid.uuid4().hex + uuid.uuid4().hex,
+            raw_file_size_bytes=40,
+            raw_storage_key=f"orgs/{org.id}/projects/{proj.id}/uploads/{uuid.uuid4()}.bin",
+            status=DocumentStatus.EXTRACTED.value,
+        )
+        db.add_all([doc_r1, doc_up])
+        db.flush()
+        doc_repo = DocumentRepository(db)
+        doc_repo.add_new_version(
+            organization_id=org.id,
+            project_id=proj.id,
+            document_id=doc_r1.id,
+            content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            content_text="x = 1",
+            size_bytes=5,
+            line_count=1,
+        )
+        doc_repo.add_new_version(
+            organization_id=org.id,
+            project_id=proj.id,
+            document_id=doc_up.id,
+            content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            content_text="# Guide\nDocs",
+            size_bytes=12,
+            line_count=2,
+        )
+        db.commit()
+        org_id, proj_id, r1_id, r2_id, doc_r1_id, doc_up_id = (
+            org.id,
+            proj.id,
+            repo1.id,
+            repo2.id,
+            doc_r1.id,
+            doc_up.id,
+        )
+
+    try:
+        # 1. Project-wide job blocks repo-level and doc-level triggers
+        with factory() as db:
+            org_obj = db.get(Organization, org_id)
+            assert org_obj is not None
+            svc = KnowledgeIndexingService(db, settings=settings, celery_client=None)
+            proj_job = svc.trigger_project_indexing(org_obj, proj_id, actor_user_id=None)
+
+            with pytest.raises(KnowledgeConflictError):
+                svc.trigger_repository_indexing(org_obj, proj_id, r1_id, actor_user_id=None)
+            with pytest.raises(KnowledgeConflictError):
+                svc.trigger_document_indexing(org_obj, proj_id, doc_r1_id, actor_user_id=None)
+            with pytest.raises(KnowledgeConflictError):
+                svc.trigger_document_indexing(org_obj, proj_id, doc_up_id, actor_user_id=None)
+
+            # Clear project job
+            j = db.get(IngestionJob, proj_job.id)
+            assert j is not None
+            j.status = IngestionJobStatus.COMPLETED.value
+            db.commit()
+
+        # 2. Repo1 active blocks Project-wide and Repo1 doc; disjoint Repo2 & upload allowed
+        with factory() as db:
+            org_obj = db.get(Organization, org_id)
+            assert org_obj is not None
+            svc = KnowledgeIndexingService(db, settings=settings, celery_client=None)
+            r1_job = svc.trigger_repository_indexing(org_obj, proj_id, r1_id, actor_user_id=None)
+
+            with pytest.raises(KnowledgeConflictError):
+                svc.trigger_project_indexing(org_obj, proj_id, actor_user_id=None)
+            with pytest.raises(KnowledgeConflictError):
+                svc.trigger_document_indexing(org_obj, proj_id, doc_r1_id, actor_user_id=None)
+
+            r2_job = svc.trigger_repository_indexing(org_obj, proj_id, r2_id, actor_user_id=None)
+            up_job = svc.trigger_document_indexing(org_obj, proj_id, doc_up_id, actor_user_id=None)
+            assert r2_job.id != r1_job.id and up_job.id != r1_job.id
+
+            # Retry of a failed project job conflicts while repo jobs are active
+            j_fail = IngestionJobRepository(db).create_knowledge_index_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                idempotency_key=f"failed-proj-{suffix}",
+            )
+            j_fail.status = IngestionJobStatus.FAILED.value
+            db.commit()
+            with pytest.raises(KnowledgeConflictError):
+                svc.retry_knowledge_job(org_obj, proj_id, j_fail.id, actor_user_id=None)
+
+            # Clean active jobs before concurrent test
+            for jid in (r1_job.id, r2_job.id, up_job.id):
+                row = db.get(IngestionJob, jid)
+                assert row is not None
+                row.status = IngestionJobStatus.COMPLETED.value
+            db.commit()
+
+        # 3. Concurrent PostgreSQL triggers: project-wide vs repo-level cannot bypass lock
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+        outcome_lock = threading.Lock()
+
+        def _worker(kind: str) -> None:
+            with factory() as db:
+                org_obj = db.get(Organization, org_id)
+                assert org_obj is not None
+                svc = KnowledgeIndexingService(db, settings=settings, celery_client=None)
+                barrier.wait(timeout=10)
+                try:
+                    if kind == "project":
+                        svc.trigger_project_indexing(org_obj, proj_id, actor_user_id=None)
+                    else:
+                        svc.trigger_repository_indexing(org_obj, proj_id, r1_id, actor_user_id=None)
+                    result = "accepted"
+                except KnowledgeConflictError:
+                    result = "conflict"
+                with outcome_lock:
+                    outcomes.append(result)
+
+        t1 = threading.Thread(target=_worker, args=("project",))
+        t2 = threading.Thread(target=_worker, args=("repo",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        assert sorted(outcomes) == ["accepted", "conflict"]
+
+        with factory() as db:
+            active_jobs = IngestionJobRepository(db).find_overlapping_knowledge_index_jobs(
+                org_id,
+                proj_id,
+            )
+            assert len(active_jobs) == 1
     finally:
         with factory() as cleanup:
             cleanup.execute(delete(Organization).where(Organization.id == org_id))

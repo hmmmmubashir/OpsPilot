@@ -151,16 +151,28 @@ class KnowledgeIndexingService:
         actor_user_id: uuid.UUID | None,
         force: bool,
     ) -> IngestionJob:
-        # Lock parent row deterministically so concurrent triggers serialize before active check.
+        # Serialize all project/repo/doc knowledge_index triggers under Project FOR UPDATE
+        # so concurrent overlapping requests cannot bypass exclusion checks.
+        locked_project = self._db.scalar(
+            select(Project)
+            .where(
+                Project.organization_id == organization_id,
+                Project.id == project_id,
+            )
+            .with_for_update()
+        )
+        if locked_project is None:
+            self._db.rollback()
+            raise KnowledgeProjectNotFoundError("Project not found.")
+
+        doc_repo_id: uuid.UUID | None = None
         if document_id is not None:
             locked_doc = self._db.scalar(
-                select(Document)
-                .where(
+                select(Document).where(
                     Document.organization_id == organization_id,
                     Document.project_id == project_id,
                     Document.id == document_id,
                 )
-                .with_for_update()
             )
             if locked_doc is None or locked_doc.status == DocumentStatus.DELETED.value:
                 self._db.rollback()
@@ -179,42 +191,30 @@ class KnowledgeIndexingService:
                 raise KnowledgeConflictError(
                     "Document has no extracted version available for indexing."
                 )
+            doc_repo_id = locked_doc.repository_id
         elif repository_id is not None:
             locked_repo = self._db.scalar(
-                select(Repository)
-                .where(
+                select(Repository).where(
                     Repository.organization_id == organization_id,
                     Repository.project_id == project_id,
                     Repository.id == repository_id,
                 )
-                .with_for_update()
             )
             if locked_repo is None:
                 self._db.rollback()
                 raise KnowledgeRepositoryNotFoundError("Repository not found.")
-        else:
-            locked_project = self._db.scalar(
-                select(Project)
-                .where(
-                    Project.organization_id == organization_id,
-                    Project.id == project_id,
-                )
-                .with_for_update()
-            )
-            if locked_project is None:
-                self._db.rollback()
-                raise KnowledgeProjectNotFoundError("Project not found.")
 
-        existing = self._jobs.get_active_knowledge_index_job(
+        overlapping = self._jobs.find_overlapping_knowledge_index_jobs(
             organization_id,
             project_id,
             repository_id=repository_id,
             document_id=document_id,
+            document_repository_id=doc_repo_id,
         )
-        if existing is not None:
+        if overlapping:
             self._db.rollback()
             raise KnowledgeConflictError(
-                "A knowledge indexing job is already queued or running for this target."
+                "An overlapping knowledge indexing job is already queued or running for this scope."
             )
 
         target_label = (
@@ -386,6 +386,18 @@ class KnowledgeIndexingService:
     ) -> IngestionJob:
         """Reset a failed/partial knowledge indexing job to queued and dispatch best-effort."""
         self._require_project(organization.id, project_id)
+        locked_project = self._db.scalar(
+            select(Project)
+            .where(
+                Project.organization_id == organization.id,
+                Project.id == project_id,
+            )
+            .with_for_update()
+        )
+        if locked_project is None:
+            self._db.rollback()
+            raise KnowledgeProjectNotFoundError("Project not found.")
+
         existing_job = self._jobs.get_by_id(
             organization.id,
             job_id,
@@ -395,6 +407,7 @@ class KnowledgeIndexingService:
             existing_job is None
             or existing_job.job_type != IngestionJobType.KNOWLEDGE_INDEX.value
         ):
+            self._db.rollback()
             raise KnowledgeJobNotFoundError("Knowledge indexing job not found.")
 
         outcome, job = self._jobs.reset_job_for_manual_retry(
@@ -412,11 +425,13 @@ class KnowledgeIndexingService:
                 "only failed or partial jobs can be retried."
             )
 
+        doc_repo_id: uuid.UUID | None = None
         if job.document_id is not None:
             doc = self._documents.get_by_id(organization.id, job.document_id, project_id=project_id)
             if doc is None or doc.status == DocumentStatus.DELETED.value:
                 self._db.rollback()
                 raise KnowledgeDocumentNotFoundError("Target document no longer exists.")
+            doc_repo_id = doc.repository_id
         if job.repository_id is not None:
             repo = self._repositories.get_by_project_and_id(
                 organization.id,
@@ -427,16 +442,18 @@ class KnowledgeIndexingService:
                 self._db.rollback()
                 raise KnowledgeRepositoryNotFoundError("Target repository no longer exists.")
 
-        active_peer = self._jobs.get_active_knowledge_index_job(
+        overlapping = self._jobs.find_overlapping_knowledge_index_jobs(
             organization.id,
             project_id,
             repository_id=job.repository_id,
             document_id=job.document_id,
+            document_repository_id=doc_repo_id,
+            exclude_job_id=job.id,
         )
-        if active_peer is not None and active_peer.id != job.id:
+        if overlapping:
             self._db.rollback()
             raise KnowledgeConflictError(
-                "Another knowledge indexing job is already active for this target."
+                "An overlapping knowledge indexing job is already active for this scope."
             )
 
         self._db.commit()
@@ -459,6 +476,45 @@ class KnowledgeIndexingService:
         return self._jobs.get_by_id(organization.id, job.id) or job
 
 
+def _job_covers_target(
+    active_job: IngestionJob,
+    *,
+    repository_id: uuid.UUID | None,
+    document_id: uuid.UUID | None,
+    doc_repo_id: uuid.UUID | None,
+) -> bool:
+    """Return True when active_job's indexing scope is equal to or broader than the target."""
+    if active_job.repository_id is None and active_job.document_id is None:
+        return True
+    if active_job.repository_id is not None:
+        return active_job.repository_id == repository_id or (
+            doc_repo_id is not None and active_job.repository_id == doc_repo_id
+        )
+    if document_id is not None:
+        return active_job.document_id == document_id
+    return False
+
+
+def _pick_canonical_overlapping_job(
+    overlapping: list[IngestionJob],
+    *,
+    repository_id: uuid.UUID | None,
+) -> IngestionJob:
+    """Prefer broadest active overlapping job (project -> repo -> doc) deterministically."""
+    project_job = next(
+        (j for j in overlapping if j.repository_id is None and j.document_id is None),
+        None,
+    )
+    if project_job is not None:
+        return project_job
+    if repository_id is not None:
+        repo_job = next((j for j in overlapping if j.repository_id == repository_id), None)
+        if repo_job is not None:
+            return repo_job
+    any_repo_job = next((j for j in overlapping if j.repository_id is not None), None)
+    return any_repo_job or overlapping[0]
+
+
 def enqueue_auto_knowledge_index_best_effort(
     session_factory: sessionmaker[Session],
     *,
@@ -469,7 +525,7 @@ def enqueue_auto_knowledge_index_best_effort(
     settings: Settings,
     celery_client: Celery | None = None,
 ) -> uuid.UUID | None:
-    """Safely queue a knowledge_index job after extraction/sync without failing upstream work."""
+    """Safely queue or durably coalesce a follow-up knowledge_index job after ingestion."""
     if not settings.ai_auto_index_on_ingestion:
         return None
     if repository_id is not None and document_id is not None:
@@ -477,15 +533,85 @@ def enqueue_auto_knowledge_index_best_effort(
 
     try:
         with session_factory() as db:
+            locked_project = db.scalar(
+                select(Project)
+                .where(
+                    Project.organization_id == organization_id,
+                    Project.id == project_id,
+                )
+                .with_for_update()
+            )
+            if locked_project is None:
+                db.rollback()
+                return None
+
+            doc_repo_id: uuid.UUID | None = None
+            if document_id is not None:
+                doc = DocumentRepository(db).get_by_id(
+                    organization_id,
+                    document_id,
+                    project_id=project_id,
+                )
+                if doc is None or doc.status not in {
+                    DocumentStatus.EXTRACTED.value,
+                    DocumentStatus.INDEXED.value,
+                }:
+                    db.rollback()
+                    return None
+                doc_repo_id = doc.repository_id
+            elif repository_id is not None:
+                repo = RepositoryRepository(db).get_by_project_and_id(
+                    organization_id,
+                    project_id,
+                    repository_id,
+                )
+                if repo is None:
+                    db.rollback()
+                    return None
+
             job_repo = IngestionJobRepository(db)
-            existing = job_repo.get_active_knowledge_index_job(
+            overlapping = job_repo.find_overlapping_knowledge_index_jobs(
                 organization_id,
                 project_id,
                 repository_id=repository_id,
                 document_id=document_id,
+                document_repository_id=doc_repo_id,
+                for_update=True,
             )
-            if existing is not None:
-                return existing.id
+            if overlapping:
+                canonical = _pick_canonical_overlapping_job(
+                    overlapping,
+                    repository_id=repository_id,
+                )
+                covers = _job_covers_target(
+                    canonical,
+                    repository_id=repository_id,
+                    document_id=document_id,
+                    doc_repo_id=doc_repo_id,
+                )
+                updated = False
+                if not covers and repository_id is not None:
+                    # Active job is narrower (e.g. single doc inside repo): widen follow-up scope.
+                    if (
+                        not canonical.rescan_requested
+                        or canonical.rescan_repository_id != repository_id
+                    ):
+                        canonical.rescan_requested = True
+                        canonical.rescan_repository_id = repository_id
+                        updated = True
+                elif canonical.status == IngestionJobStatus.RUNNING.value:
+                    # Running job already snapshotted versions under Project FOR UPDATE:
+                    # record a single durable follow-up flag rather than stacking duplicate jobs.
+                    if not canonical.rescan_requested:
+                        canonical.rescan_requested = True
+                        updated = True
+                # If `canonical` is still `queued` AND covers the target, it has not run its
+                # Project-locked snapshot yet and will pick up our committed version cleanly.
+                if updated:
+                    db.commit()
+                else:
+                    db.rollback()
+                return canonical.id
 
             target_label = (
                 f"doc:{document_id}" if document_id is not None else f"repo:{repository_id}"
@@ -532,6 +658,7 @@ class KnowledgeIndexingExecutor:
         settings: Settings,
         embedding_provider_factory: Callable[[Settings], EmbeddingProvider] | None = None,
         chunker_registry: ChunkerRegistry | None = None,
+        celery_client: Celery | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings
@@ -540,6 +667,7 @@ class KnowledgeIndexingExecutor:
         )
         self._chunker_registry = chunker_registry or build_default_chunker_registry()
         self._chunking_config = ChunkingConfig.from_settings(settings)
+        self._celery_client = celery_client
 
     def execute_indexing_job(
         self,
@@ -560,6 +688,18 @@ class KnowledgeIndexingExecutor:
                 raise ValueError(
                     f"KnowledgeIndexingExecutor received unexpected job_type={pre_check.job_type}"
                 )
+            project_id = pre_check.project_id
+            # Serialize claim + eligible-version snapshot against concurrent auto-triggers
+            # under Project FOR UPDATE so any change committed before this point is seen here,
+            # and any change arriving after sets `rescan_requested=True`.
+            db.scalar(
+                select(Project)
+                .where(
+                    Project.organization_id == organization_id,
+                    Project.id == project_id,
+                )
+                .with_for_update()
+            )
             claim, job = job_repo.claim_for_running(
                 organization_id,
                 job_id,
@@ -568,7 +708,6 @@ class KnowledgeIndexingExecutor:
             if claim != "claimed" or job is None:
                 db.rollback()
                 return KnowledgeIndexingResult(outcome=claim, job_id=job_id)
-            project_id = job.project_id
             repository_id = job.repository_id
             document_id = job.document_id
             force_reindex = job.force_sync
@@ -580,6 +719,12 @@ class KnowledgeIndexingExecutor:
                 document_id=document_id,
             )
             target_pairs = [(doc.id, ver.id) for doc, ver in targets]
+            # This fresh snapshot covers any earlier same-scope rescan request.
+            if job.rescan_requested and (
+                job.rescan_repository_id is None or job.rescan_repository_id == repository_id
+            ):
+                job.rescan_requested = False
+                job.rescan_repository_id = None
             IngestionJobRepository(db).update_progress_heartbeat(
                 organization_id,
                 job_id,
@@ -719,20 +864,17 @@ class KnowledgeIndexingExecutor:
         else:
             terminal_status = IngestionJobStatus.COMPLETED
 
-        with self._session_factory() as db:
-            job = IngestionJobRepository(db).mark_terminal(
-                organization_id,
-                job_id,
-                status=terminal_status,
-                total_items=len(target_pairs),
-                processed_items=processed,
-                skipped_items=skipped,
-                failed_items=failed,
-                error_code=last_error_code,
-                error_message=last_error_message,
-                completed_at=_utcnow(),
-            )
-            db.commit()
+        job_status_str = self._finalize_job_and_maybe_enqueue_followup(
+            organization_id=organization_id,
+            job_id=job_id,
+            terminal_status=terminal_status,
+            total_items=len(target_pairs),
+            processed_items=processed,
+            skipped_items=skipped,
+            failed_items=failed,
+            error_code=last_error_code,
+            error_message=last_error_message,
+        )
 
         elapsed_ms = int((time.monotonic() - started_monotonic) * 1000)
         logger.info(
@@ -750,7 +892,7 @@ class KnowledgeIndexingExecutor:
         return KnowledgeIndexingResult(
             outcome=terminal_status.value,
             job_id=job_id,
-            status=job.status if job is not None else terminal_status.value,
+            status=job_status_str,
             total_items=len(target_pairs),
             processed_items=processed,
             skipped_items=skipped,
@@ -767,42 +909,33 @@ class KnowledgeIndexingExecutor:
         job_id: uuid.UUID,
         document_id: uuid.UUID | None,
     ) -> KnowledgeIndexingResult:
-        with self._session_factory() as db:
-            if document_id is not None:
+        terminal_status = IngestionJobStatus.COMPLETED
+        if document_id is not None:
+            with self._session_factory() as db:
                 doc = DocumentRepository(db).get_by_id(
                     organization_id,
                     document_id,
                     project_id=project_id,
                 )
                 if doc is None or doc.status == DocumentStatus.DELETED.value:
-                    IngestionJobRepository(db).mark_terminal(
-                        organization_id,
-                        job_id,
-                        status=IngestionJobStatus.CANCELLED,
-                        completed_at=_utcnow(),
-                    )
-                    db.commit()
-                    return KnowledgeIndexingResult(
-                        outcome="cancelled",
-                        job_id=job_id,
-                        status=IngestionJobStatus.CANCELLED.value,
-                    )
+                    terminal_status = IngestionJobStatus.CANCELLED
 
-            IngestionJobRepository(db).mark_terminal(
-                organization_id,
-                job_id,
-                status=IngestionJobStatus.COMPLETED,
-                total_items=0,
-                processed_items=0,
-                skipped_items=0,
-                failed_items=0,
-                completed_at=_utcnow(),
-            )
-            db.commit()
-        return KnowledgeIndexingResult(
-            outcome="completed",
+        status_str = self._finalize_job_and_maybe_enqueue_followup(
+            organization_id=organization_id,
             job_id=job_id,
-            status=IngestionJobStatus.COMPLETED.value,
+            terminal_status=terminal_status,
+            total_items=0,
+            processed_items=0,
+            skipped_items=0,
+            failed_items=0,
+            error_code=None,
+            error_message=None,
+        )
+        outcome = "cancelled" if terminal_status == IngestionJobStatus.CANCELLED else "completed"
+        return KnowledgeIndexingResult(
+            outcome=outcome,
+            job_id=job_id,
+            status=status_str,
         )
 
     def _process_single_version(
@@ -1033,19 +1166,21 @@ class KnowledgeIndexingExecutor:
                     error_code=error_code,
                 )
 
-            IngestionJobRepository(db).mark_terminal(
-                organization_id,
-                job_id,
-                status=IngestionJobStatus.FAILED,
+            status_str = self._finalize_job_and_maybe_enqueue_followup(
+                organization_id=organization_id,
+                job_id=job_id,
+                terminal_status=IngestionJobStatus.FAILED,
+                total_items=None,
+                processed_items=None,
+                skipped_items=None,
+                failed_items=None,
                 error_code=error_code,
                 error_message=error_message,
-                completed_at=_utcnow(),
             )
-            db.commit()
         return KnowledgeIndexingResult(
             outcome="failed",
             job_id=job_id,
-            status=IngestionJobStatus.FAILED.value,
+            status=status_str,
             error_code=error_code,
         )
 
@@ -1057,19 +1192,163 @@ class KnowledgeIndexingExecutor:
         error_code: str,
         error_message: str,
     ) -> KnowledgeIndexingResult:
+        status_str = self._finalize_job_and_maybe_enqueue_followup(
+            organization_id=organization_id,
+            job_id=job_id,
+            terminal_status=IngestionJobStatus.FAILED,
+            total_items=None,
+            processed_items=None,
+            skipped_items=None,
+            failed_items=None,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        return KnowledgeIndexingResult(
+            outcome="failed",
+            job_id=job_id,
+            status=status_str,
+            error_code=error_code,
+        )
+
+    def _finalize_job_and_maybe_enqueue_followup(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        terminal_status: IngestionJobStatus,
+        total_items: int | None,
+        processed_items: int | None,
+        skipped_items: int | None,
+        failed_items: int | None,
+        error_code: str | None,
+        error_message: str | None,
+    ) -> str:
+        """Finalize job atomically under Project FOR UPDATE and spawn one coalesced follow-up."""
+        followup_job_id: uuid.UUID | None = None
         with self._session_factory() as db:
-            IngestionJobRepository(db).mark_terminal(
+            job_repo = IngestionJobRepository(db)
+            pre = job_repo.get_by_id(organization_id, job_id)
+            if pre is None:
+                return terminal_status.value
+            project_id = pre.project_id
+            db.scalar(
+                select(Project)
+                .where(
+                    Project.organization_id == organization_id,
+                    Project.id == project_id,
+                )
+                .with_for_update()
+            )
+            job = db.scalar(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.organization_id == organization_id,
+                    IngestionJob.id == job_id,
+                )
+                .with_for_update()
+            )
+            if job is None:
+                db.rollback()
+                return terminal_status.value
+
+            was_rescan = bool(job.rescan_requested)
+            followup_repo_id = job.rescan_repository_id
+            orig_repo_id = job.repository_id
+            orig_doc_id = job.document_id
+            job.rescan_requested = False
+            job.rescan_repository_id = None
+
+            job_repo.mark_terminal(
                 organization_id,
                 job_id,
-                status=IngestionJobStatus.FAILED,
+                status=terminal_status,
+                total_items=total_items,
+                processed_items=processed_items,
+                skipped_items=skipped_items,
+                failed_items=failed_items,
                 error_code=error_code,
                 error_message=error_message,
                 completed_at=_utcnow(),
             )
+
+            should_followup = was_rescan and (
+                terminal_status in {IngestionJobStatus.COMPLETED, IngestionJobStatus.PARTIAL}
+                or (
+                    terminal_status == IngestionJobStatus.FAILED
+                    and followup_repo_id is not None
+                    and followup_repo_id != orig_repo_id
+                )
+            )
+            if should_followup and self._settings.ai_auto_index_on_ingestion:
+                next_repo_id = followup_repo_id if followup_repo_id is not None else orig_repo_id
+                next_doc_id = None if followup_repo_id is not None else orig_doc_id
+
+                target_valid = True
+                doc_repo_id: uuid.UUID | None = None
+                if next_doc_id is not None:
+                    doc = DocumentRepository(db).get_by_id(
+                        organization_id,
+                        next_doc_id,
+                        project_id=project_id,
+                    )
+                    if doc is None or doc.status == DocumentStatus.DELETED.value:
+                        target_valid = False
+                    else:
+                        doc_repo_id = doc.repository_id
+                elif next_repo_id is not None:
+                    repo = RepositoryRepository(db).get_by_project_and_id(
+                        organization_id,
+                        project_id,
+                        next_repo_id,
+                    )
+                    if repo is None:
+                        target_valid = False
+
+                if target_valid:
+                    overlapping = job_repo.find_overlapping_knowledge_index_jobs(
+                        organization_id,
+                        project_id,
+                        repository_id=next_repo_id,
+                        document_id=next_doc_id,
+                        document_repository_id=doc_repo_id,
+                        exclude_job_id=job_id,
+                        for_update=True,
+                    )
+                    if overlapping:
+                        peer = _pick_canonical_overlapping_job(
+                            overlapping,
+                            repository_id=next_repo_id,
+                        )
+                        peer.rescan_requested = True
+                        if (
+                            next_repo_id is not None
+                            and peer.repository_id is None
+                            and peer.document_id is not None
+                        ):
+                            peer.rescan_repository_id = next_repo_id
+                    else:
+                        followup_job = job_repo.create_knowledge_index_job(
+                            organization_id=organization_id,
+                            project_id=project_id,
+                            repository_id=next_repo_id,
+                            document_id=next_doc_id,
+                            triggered_by_user_id=None,
+                            force_reindex=False,
+                            idempotency_key=f"rescan:{job_id}:{uuid.uuid4().hex[:8]}",
+                            max_attempts=3,
+                        )
+                        followup_job_id = followup_job.id
+
+            result_status = job.status
             db.commit()
-        return KnowledgeIndexingResult(
-            outcome="failed",
-            job_id=job_id,
-            status=IngestionJobStatus.FAILED.value,
-            error_code=error_code,
-        )
+
+        if followup_job_id is not None and self._celery_client is not None:
+            with self._session_factory() as db:
+                dispatch_committed_job_best_effort(
+                    db,
+                    organization_id=organization_id,
+                    job_id=followup_job_id,
+                    settings=self._settings,
+                    celery_client=self._celery_client,
+                )
+        return result_status

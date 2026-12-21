@@ -295,6 +295,7 @@ def index_knowledge_task(
     executor = KnowledgeIndexingExecutor(
         session_factory=session_factory,
         settings=settings,
+        celery_client=celery_app,
     )
 
     try:

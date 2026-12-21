@@ -470,6 +470,17 @@ class DocumentService:
     ) -> IngestionJob:
         """Reset an eligible failed or partial ingestion job cleanly for re-dispatch."""
         verified_project_id = self._require_project(organization, project_id)
+        # Lock parent Project row before mutating/checking knowledge_index overlaps.
+        from app.models.project import Project
+
+        self._db.scalar(
+            select(Project)
+            .where(
+                Project.organization_id == organization.id,
+                Project.id == verified_project_id,
+            )
+            .with_for_update()
+        )
         outcome, job = self._jobs.reset_job_for_manual_retry(
             organization.id,
             verified_project_id,
@@ -526,6 +537,7 @@ class DocumentService:
                     "Repository GitHub integration is unavailable for retry."
                 )
         elif job.job_type == IngestionJobType.KNOWLEDGE_INDEX.value:
+            doc_repo_id: uuid.UUID | None = None
             if job.document_id is not None:
                 doc = self._documents.get_by_id(
                     organization.id,
@@ -535,6 +547,7 @@ class DocumentService:
                 if doc is None or doc.status == DocumentStatus.DELETED.value:
                     self._db.rollback()
                     raise DocumentNotFoundError("Target document no longer exists.")
+                doc_repo_id = doc.repository_id
             if job.repository_id is not None:
                 repo = self._repositories.get_by_project_and_id(
                     organization.id,
@@ -544,16 +557,18 @@ class DocumentService:
                 if repo is None:
                     self._db.rollback()
                     raise DocumentConflictError("Target repository no longer exists.")
-            active_peer = self._jobs.get_active_knowledge_index_job(
+            overlapping = self._jobs.find_overlapping_knowledge_index_jobs(
                 organization.id,
                 verified_project_id,
                 repository_id=job.repository_id,
                 document_id=job.document_id,
+                document_repository_id=doc_repo_id,
+                exclude_job_id=job.id,
             )
-            if active_peer is not None and active_peer.id != job.id:
+            if overlapping:
                 self._db.rollback()
                 raise DocumentConflictError(
-                    "Another active knowledge indexing job already exists for this target."
+                    "An overlapping knowledge indexing job is already active for this target."
                 )
 
         try:

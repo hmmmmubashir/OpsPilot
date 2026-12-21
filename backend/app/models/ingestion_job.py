@@ -75,6 +75,16 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_ingestion_jobs_org_document_documents",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "rescan_repository_id"],
+            ["repositories.organization_id", "repositories.id"],
+            name="fk_ingestion_jobs_org_rescan_repository",
+            ondelete="SET NULL (rescan_repository_id)",
+        ),
+        CheckConstraint(
+            "rescan_repository_id IS NULL OR job_type = 'knowledge_index'",
+            name="rescan_repository_only_for_knowledge_index",
+        ),
         CheckConstraint(
             "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index')",
             name="valid_job_type",
@@ -161,6 +171,16 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         default=False,
         server_default=text("false"),
+    )
+    rescan_requested: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    rescan_repository_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
     )
     total_items: Mapped[int] = mapped_column(
         Integer,

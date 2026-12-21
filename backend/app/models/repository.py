@@ -150,6 +150,7 @@ class Repository(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
         back_populates="repository",
+        foreign_keys="[IngestionJob.organization_id, IngestionJob.repository_id]",
         cascade="all, delete-orphan",
         passive_deletes=True,
         overlaps="document,ingestion_jobs",

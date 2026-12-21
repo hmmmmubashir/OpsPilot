@@ -29,6 +29,7 @@ class IngestionJobResponse(BaseModel):
     status: IngestionJobStatus
     target_commit_sha: str | None
     force_sync: bool
+    rescan_requested: bool = False
     total_items: int
     processed_items: int
     skipped_items: int

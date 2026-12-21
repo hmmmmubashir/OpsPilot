@@ -153,6 +153,8 @@ class IngestionJobRepository:
         job.started_at = None
         job.completed_at = None
         job.last_heartbeat_at = None
+        job.rescan_requested = False
+        job.rescan_repository_id = None
         job.error_code = None
         job.error_message = None
         job.idempotency_key = f"retry:{job.id}:{uuid.uuid4().hex[:12]}"
@@ -288,6 +290,84 @@ class IngestionJobRepository:
         self._db.add(job)
         self._db.flush()
         return job
+
+    def find_overlapping_knowledge_index_jobs(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        *,
+        repository_id: uuid.UUID | None = None,
+        document_id: uuid.UUID | None = None,
+        document_repository_id: uuid.UUID | None = None,
+        exclude_job_id: uuid.UUID | None = None,
+        for_update: bool = False,
+    ) -> list[IngestionJob]:
+        """Find all active (queued/running) knowledge_index jobs overlapping the target scope.
+
+        Hierarchy overlap rules within `(organization_id, project_id)`:
+        - Project-wide request (`repository_id=None, document_id=None`) overlaps ALL active jobs.
+        - Repository request (`repository_id=R`) overlaps project-wide jobs, jobs for `R`,
+          and document-level jobs whose target document belongs to `R`.
+        - Document request (`document_id=D`) overlaps project-wide jobs, active jobs for `D`,
+          and repository-level jobs for `D.repository_id` (if `D` belongs to a repository).
+        """
+        if repository_id is not None and document_id is not None:
+            raise ValueError("Target cannot bind both repository_id and document_id.")
+
+        conditions = [
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.project_id == project_id,
+            IngestionJob.job_type == IngestionJobType.KNOWLEDGE_INDEX.value,
+            IngestionJob.status.in_(
+                [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+            ),
+        ]
+        if exclude_job_id is not None:
+            conditions.append(IngestionJob.id != exclude_job_id)
+
+        project_wide_cond = and_(
+            IngestionJob.repository_id.is_(None),
+            IngestionJob.document_id.is_(None),
+        )
+        if repository_id is not None:
+            repo_doc_ids = select(Document.id).where(
+                Document.organization_id == organization_id,
+                Document.project_id == project_id,
+                Document.repository_id == repository_id,
+            )
+            conditions.append(
+                or_(
+                    project_wide_cond,
+                    IngestionJob.repository_id == repository_id,
+                    IngestionJob.document_id.in_(repo_doc_ids),
+                )
+            )
+        elif document_id is not None:
+            resolved_repo_id = document_repository_id
+            if resolved_repo_id is None:
+                resolved_repo_id = self._db.scalar(
+                    select(Document.repository_id).where(
+                        Document.organization_id == organization_id,
+                        Document.project_id == project_id,
+                        Document.id == document_id,
+                    )
+                )
+            doc_overlap_clauses = [
+                project_wide_cond,
+                IngestionJob.document_id == document_id,
+            ]
+            if resolved_repo_id is not None:
+                doc_overlap_clauses.append(IngestionJob.repository_id == resolved_repo_id)
+            conditions.append(or_(*doc_overlap_clauses))
+
+        stmt = (
+            select(IngestionJob)
+            .where(*conditions)
+            .order_by(IngestionJob.created_at.asc(), IngestionJob.id.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        return list(self._db.scalars(stmt).all())
 
     def get_active_knowledge_index_job(
         self,
