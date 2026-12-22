@@ -15,9 +15,11 @@ from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
+from app.models.investigation import Investigation, InvestigationStatus
 from app.models.oske import CodeAnalysisRun, CodeAnalysisStatus, RepositorySnapshotStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
+from app.repositories.investigation_repository import InvestigationRepository
 from app.services.code_analysis_service import (
     CodeAnalysisExecutor,
     RetryableAnalysisTaskError,
@@ -28,6 +30,10 @@ from app.services.document_service import (
     RetryableExtractionTaskError,
 )
 from app.services.github_token_service import GitHubTokenService
+from app.services.investigation_service import (
+    InvestigationExecutor,
+    RetryableInvestigationTaskError,
+)
 from app.services.knowledge_indexing_service import (
     KnowledgeIndexingExecutor,
     RetryableIndexingTaskError,
@@ -66,6 +72,18 @@ def _record_task_failure(
                     error_message=retry_message,
                     queued_via_celery=False,
                 )
+                if (
+                    job.job_type == IngestionJobType.INVESTIGATION.value
+                    and job.investigation_id is not None
+                ):
+                    InvestigationRepository(db).mark_queued_for_retry(
+                        organization_id,
+                        job.project_id,
+                        job.investigation_id,
+                        error_code=error_code,
+                        error_message=retry_message,
+                        clear_previous_output=False,
+                    )
             else:
                 jobs.mark_terminal(
                     organization_id,
@@ -75,9 +93,11 @@ def _record_task_failure(
                     error_message=final_message,
                 )
                 if (
-                    job.job_type not in {
+                    job.job_type
+                    not in {
                         IngestionJobType.KNOWLEDGE_INDEX.value,
                         IngestionJobType.CODE_ANALYSIS.value,
+                        IngestionJobType.INVESTIGATION.value,
                     }
                     and job.document_id is not None
                 ):
@@ -95,6 +115,22 @@ def _record_task_failure(
                         run.status = CodeAnalysisStatus.FAILED.value
                         run.error_code = error_code
                         run.error_message = final_message
+                if (
+                    job.job_type == IngestionJobType.INVESTIGATION.value
+                    and job.investigation_id is not None
+                ):
+                    inv = db.get(Investigation, job.investigation_id)
+                    if inv is not None and inv.status in {
+                        InvestigationStatus.QUEUED.value,
+                        InvestigationStatus.RUNNING.value,
+                    }:
+                        InvestigationRepository(db).mark_failed(
+                            organization_id,
+                            job.project_id,
+                            job.investigation_id,
+                            error_code=error_code,
+                            error_message=final_message,
+                        )
             db.commit()
 
 
@@ -457,5 +493,76 @@ def analyze_code_structure_task(
             error_code="unexpected_worker_error",
             retry_message="Unexpected worker failure; job requeued.",
             final_message="Code analysis encountered an unexpected error.",
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    name="app.workers.ingestion_tasks.run_investigation_task",
+    max_retries=5,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def run_investigation_task(
+    self: Task,
+    *,
+    organization_id: str,
+    job_id: str,
+) -> dict[str, object]:
+    """Execute a PostgreSQL-backed LangGraph AI investigation job."""
+    org_uuid = uuid.UUID(organization_id)
+    job_uuid = uuid.UUID(job_id)
+    settings = get_settings()
+    session_factory = get_session_factory()
+
+    executor = InvestigationExecutor(
+        session_factory=session_factory,
+        settings=settings,
+    )
+
+    try:
+        result = executor.execute_investigation_job(
+            org_uuid,
+            job_uuid,
+            celery_task_id=self.request.id,
+            queued_via_celery=not bool(self.request.is_eager),
+        )
+        return {
+            "outcome": result.outcome,
+            "job_id": str(result.job_id),
+            "investigation_id": str(result.investigation_id) if result.investigation_id else None,
+            "status": result.status,
+            "error_code": result.error_code,
+        }
+    except RetryableInvestigationTaskError as exc:
+        logger.warning(
+            "Retrying run_investigation_task job_id=%s countdown=%ds",
+            job_uuid,
+            exc.delay_seconds,
+        )
+        raise self.retry(exc=exc, countdown=exc.delay_seconds) from exc
+    except SoftTimeLimitExceeded:
+        logger.error("Investigation task hit soft time limit job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Investigation task exceeded worker time limit; requeued.",
+            final_message="Investigation exceeded worker time limit.",
+        )
+        raise
+    except Retry:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in run_investigation_task job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; job requeued.",
+            final_message="Investigation encountered an unexpected error.",
         )
         raise

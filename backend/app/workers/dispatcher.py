@@ -27,6 +27,7 @@ REPO_SYNC_TASK_NAME = "app.workers.ingestion_tasks.sync_repository_task"
 DOC_EXTRACT_TASK_NAME = "app.workers.ingestion_tasks.extract_document_task"
 KNOWLEDGE_INDEX_TASK_NAME = "app.workers.ingestion_tasks.index_knowledge_task"
 CODE_ANALYSIS_TASK_NAME = "app.workers.ingestion_tasks.analyze_code_structure_task"
+INVESTIGATION_TASK_NAME = "app.workers.ingestion_tasks.run_investigation_task"
 
 
 def _task_name_for_job(job: IngestionJob) -> str:
@@ -39,6 +40,8 @@ def _task_name_for_job(job: IngestionJob) -> str:
         return KNOWLEDGE_INDEX_TASK_NAME
     if job.job_type == IngestionJobType.CODE_ANALYSIS.value:
         return CODE_ANALYSIS_TASK_NAME
+    if job.job_type == IngestionJobType.INVESTIGATION.value:
+        return INVESTIGATION_TASK_NAME
     raise ValueError(f"Unsupported ingestion job_type: {job.job_type}")
 
 

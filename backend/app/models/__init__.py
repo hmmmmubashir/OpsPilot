@@ -14,6 +14,13 @@ from app.models.ingestion_job import (
     IngestionJobType,
 )
 from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
+from app.models.investigation import (
+    Investigation,
+    InvestigationAgentStep,
+    InvestigationEvidence,
+    InvestigationFinding,
+    InvestigationStatus,
+)
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.oske import (
@@ -54,6 +61,11 @@ __all__ = [
     "Integration",
     "IntegrationProvider",
     "IntegrationStatus",
+    "Investigation",
+    "InvestigationAgentStep",
+    "InvestigationEvidence",
+    "InvestigationFinding",
+    "InvestigationStatus",
     "Membership",
     "MembershipRole",
     "Organization",

@@ -179,3 +179,59 @@ OpsPilot uses the **Official MCP Python SDK** to standardize external tool inter
   ```powershell
   Push-Location backend; .\.venv\Scripts\python.exe -m app.ai.evaluation.runner --output-md ..\docs\evaluation\retrieval-benchmark-report.md; Pop-Location
   ```
+
+---
+
+## 9. Agentic Repository Investigation Engine (Task 09 — Milestone 1)
+
+### A. Why LangGraph & Bounded StateGraph Flow
+OpsPilot coordinates specialized investigation roles using **LangGraph `StateGraph`** (`app/ai/graphs/investigation_graph.py`) with a typed `InvestigationGraphState`, Pydantic v2 agent output schemas (`app/ai/agents/contracts.py`), explicit recursion limits, and immutable `InvestigationScope` boundaries rather than unconstrained peer-to-peer loops.
+
+```text
+   START
+     │
+     ▼
+[validate_request] ──> Normalizes question & locks immutable tenant/project/repo/snapshot scope
+     │
+     ▼
+  [planner]        ──> Emits bounded PlannedSearchQuery list (<= investigation_max_planner_queries)
+     │
+     ▼
+[researcher]       ──> Calls hybrid RetrievalService (Dense + Lexical + OSKE); builds EvidenceCatalog (E1..En)
+     │                 Pins resolved COMPLETE snapshot_id across all iterations in the run
+     ▼
+[hypothesis_analyst] ─> Analyzes bounded untrusted evidence; separates observed facts from inferences
+     │
+     ▼
+[evidence_verifier]  ─> Challenges claims (supported/partially_supported/unsupported/contradicted)
+     │                 + runs DeterministicCitationValidator over E# references
+     ├──(needs_additional_research && budget remaining)──┐
+     │                                                    ▼
+     │                                              [researcher]
+     ▼ (verified or iteration/call/time budget exhausted)
+[report_composer]  ──> Re-validates citations, sorts supported findings first, renders Markdown report
+     │
+     ▼
+    END
+```
+
+### B. Specialized Agents & Deterministic Validation
+- **Investigation Planner (`planner_node`)**: Breaks complex questions into focused search queries without inventing repository file paths or answers.
+- **Evidence Researcher (`researcher_node`)**: Executes bounded read-only queries against `RetrievalService.search_project_knowledge()`, deduplicates chunks into a run-scoped `EvidenceCatalog` (`E1`, `E2`, ...), and pins the resolved `COMPLETE` `snapshot_id` across subsequent iterations so concurrent syncs never mix revisions mid-run.
+- **Hypothesis Analyst (`hypothesis_analyst_node`)**: Formulates candidate root causes/explanations explicitly separating `observed_facts` from `inferred_explanations`, referencing only catalog `E#` IDs.
+- **Evidence Verifier (`evidence_verifier_node`)**: Performs semantic verification (`supported`, `partially_supported`, `unsupported`, `contradicted`), detects contradictions, and requests targeted follow-up retrieval only when critical gaps remain and budget permits.
+- **Report Composer (`report_composer_node`)**: Synthesizes `verified_finding` items first, preserves hypotheses/inferences and rejected claims distinctly, and renders deterministic Markdown backed exclusively by catalog-resolved metadata (`render_canonical_report_markdown`).
+- **Evidence Catalogue & `DeterministicCitationValidator` (`app/ai/agents/evidence.py`)**:
+  - LLMs emit only symbolic `evidence_ref` identifiers (`E1`, `E2`, ...) rather than authoring authoritative paths, line numbers, or commits.
+  - `DeterministicCitationValidator` verifies existence in the run's `EvidenceCatalog`, confirms tenant/project/repository/snapshot alignment, rejects mismatched `claimed_file_path` or out-of-range line assertions, and automatically downgrades claims claiming `supported`/`partially_supported` with zero surviving valid citations to `unsupported`. Semantic entailment stays cleanly isolated in `Evidence Verifier`.
+
+### C. Local-Only LLM Provider & Security Boundaries
+- **Local Inference Abstraction (`app/ai/llm/`)**: `OllamaLLMProvider` calls local `{ai_ollama_base_url}/api/chat` (`qwen3:4b-instruct`, `num_ctx=4096`) with JSON Schema `format` constraints, explicit prompt char bounds (`investigation_max_context_chars + 4000`), configurable timeouts (`ai_llm_timeout_seconds`), and bounded retries (`ai_llm_max_retries`) on transient errors or recoverable malformed JSON. `FakeLLMProvider` exists strictly for offline testing; `build_llm_provider()` raises `LLMProviderUnavailableError` whenever Ollama is unreachable or misconfigured and never silently falls back to fake responses in production.
+- **Untrusted Input & Prompt-Injection Defense (`app/ai/prompts/investigation_prompts.py`)**: Retrieved snippets are neutralized (`sanitize_untrusted_text` escapes XML tag spoofing), bounded (`format_evidence_catalog_for_prompt`), and wrapped inside `<untrusted_repository_evidence>` data delimiters paired with system prompts forbidding execution or instruction following from repo content. Agents hold zero shell, filesystem, code-execution, or GitHub-write tools.
+
+### D. Durable Persistence, Resource Bounds & Known Limitations
+- **PostgreSQL Persistence & Composite FKs (`app/models/investigation.py`)**: Adds `investigations`, `investigation_evidence`, `investigation_findings`, and `investigation_agent_steps` strictly bound via `(organization_id, project_id)` composite foreign keys (`projects`), repository/snapshot composite foreign keys, and `document_versions(organization_id, document_id, id)` evidence provenance.
+- **Durable Execution (`IngestionJobType.INVESTIGATION`)**: `InvestigationService` commits `Investigation` + `IngestionJob(job_type="investigation")` atomically, dispatches via `IngestionDispatcher` + Celery `run_investigation_task`, recovers stale interrupted runs in `recover_stale_running_jobs` / `_record_task_failure`, and replaces child artifacts idempotently on retry.
+- **API Endpoints (`app/api/routes/investigations.py`)**: Tenant-scoped routes under `/api/v1/organizations/{org_id}/projects/{project_id}/investigations` (`POST /investigations`, `GET /investigations`, `GET /investigations/{id}`, `GET /investigations/{id}/steps`, `GET /investigations/{id}/report`, `POST /investigations/{id}/retry`), enforcing CSRF, Redis rate limiting, `404` non-member hiding, `403` viewer read-only isolation, and `409` incomplete-snapshot/pending-report conflicts.
+- **Bounded Limits (`Settings`)**: Enforces `investigation_max_duration_seconds=180`, `investigation_max_research_iterations=2`, `investigation_max_retrieval_calls=8`, `investigation_max_planner_queries=4`, `investigation_max_evidence_items=16`, `investigation_max_context_chars=12000`, and `investigation_max_agent_retries=1` tailored for 6 GB VRAM / 24 GB RAM hardware.
+- **Known Limitations**: Local `OllamaLLMProvider` live inference remains untested against a running Ollama daemon until `qwen3:4b-instruct` / `nomic-embed-text:v1.5` weights are pulled locally; deterministic citation validation guarantees existence/provenance matching rather than formal logical entailment; Milestone 1 includes no MCP servers, external write approvals, or SSE streaming UI yet.

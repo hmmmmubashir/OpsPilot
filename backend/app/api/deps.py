@@ -30,6 +30,7 @@ from app.services.code_analysis_service import CodeAnalysisService
 from app.services.document_service import DocumentService
 from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
+from app.services.investigation_service import InvestigationService
 from app.services.knowledge_indexing_service import KnowledgeIndexingService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
@@ -249,6 +250,19 @@ def get_retrieval_service(
     )
 
 
+def get_investigation_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> InvestigationService:
+    """Provide an InvestigationService wired to PostgreSQL and Celery."""
+    return InvestigationService(
+        db=db,
+        settings=settings,
+        celery_client=celery_client,
+    )
+
+
 def raise_for_github_api_error(exc: GitHubAPIError) -> None:
     """Convert an upstream GitHubAPIError into a sanitized FastAPI HTTPException."""
     headers = (
@@ -349,6 +363,20 @@ def rate_limit_knowledge_search(
         scope="knowledge_search",
         limit=settings.ai_retrieval_rate_limit,
         window_seconds=settings.ai_retrieval_rate_limit_window_seconds,
+    )
+
+
+def rate_limit_investigation(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply Redis-backed rate limiting to AI investigation starts and retries."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="investigation_start",
+        limit=settings.investigation_rate_limit,
+        window_seconds=settings.investigation_rate_limit_window_seconds,
     )
 
 

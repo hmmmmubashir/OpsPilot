@@ -24,16 +24,18 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.document import Document
+    from app.models.investigation import Investigation
     from app.models.repository import Repository
 
 
 class IngestionJobType(StrEnum):
-    """Supported asynchronous ingestion job types."""
+    """Supported asynchronous ingestion and investigation job types."""
 
     REPO_SYNC = "repo_sync"
     DOC_EXTRACT = "doc_extract"
     KNOWLEDGE_INDEX = "knowledge_index"
     CODE_ANALYSIS = "code_analysis"
+    INVESTIGATION = "investigation"
 
 
 class IngestionJobStatus(StrEnum):
@@ -102,6 +104,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_ingestion_jobs_org_snapshot_analysis_run",
             ondelete="SET NULL (analysis_run_id)",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "project_id", "investigation_id"],
+            ["investigations.organization_id", "investigations.project_id", "investigations.id"],
+            name="fk_ingestion_jobs_org_proj_investigation",
+            ondelete="CASCADE",
+        ),
         CheckConstraint(
             "rescan_repository_id IS NULL OR job_type = 'knowledge_index'",
             name="rescan_repository_only_for_knowledge_index",
@@ -111,7 +119,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="analysis_targets_only_for_code_analysis",
         ),
         CheckConstraint(
-            "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index', 'code_analysis')",
+            "investigation_id IS NULL OR job_type = 'investigation'",
+            name="investigation_target_only_for_investigation",
+        ),
+        CheckConstraint(
+            "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index', "
+            "'code_analysis', 'investigation')",
             name="valid_job_type",
         ),
         CheckConstraint(
@@ -122,6 +135,8 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(job_type = 'repo_sync' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
             "(job_type = 'doc_extract' AND document_id IS NOT NULL AND repository_id IS NULL) OR "
             "(job_type = 'code_analysis' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
+            "(job_type = 'investigation' AND investigation_id IS NOT NULL "
+            "AND document_id IS NULL) OR "
             "(job_type = 'knowledge_index' AND "
             "NOT (repository_id IS NOT NULL AND document_id IS NOT NULL))",
             name="valid_job_target",
@@ -150,6 +165,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "snapshot_id",
             unique=True,
             postgresql_where=text("job_type = 'code_analysis' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_ingestion_jobs_active_investigation",
+            "investigation_id",
+            unique=True,
+            postgresql_where=text("job_type = 'investigation' AND status IN ('queued', 'running')"),
         ),
         Index(
             "ix_ingestion_jobs_org_project_created",
@@ -223,6 +244,10 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid(as_uuid=True),
         nullable=True,
     )
+    investigation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
     total_items: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -287,7 +312,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     document: Mapped["Document | None"] = relationship(
         back_populates="ingestion_jobs",
         foreign_keys=[organization_id, document_id],
-        overlaps="repository,ingestion_jobs",
+        overlaps="repository,investigation,ingestion_jobs",
+    )
+    investigation: Mapped["Investigation | None"] = relationship(
+        back_populates="ingestion_jobs",
+        foreign_keys=[organization_id, project_id, investigation_id],
+        overlaps="repository,document,ingestion_jobs",
     )
 
     def __repr__(self) -> str:

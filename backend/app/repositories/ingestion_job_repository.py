@@ -14,6 +14,7 @@ from app.models.ingestion_job import (
     IngestionJobStatus,
     IngestionJobType,
 )
+from app.models.investigation import Investigation, InvestigationStatus
 from app.models.repository import Repository, RepositoryIndexStatus
 
 
@@ -484,6 +485,50 @@ class IngestionJobRepository:
         self._db.flush()
         return job
 
+    def get_active_investigation_job(
+        self,
+        organization_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+    ) -> IngestionJob | None:
+        """Return currently queued or running investigation job for an investigation, if any."""
+        stmt = select(IngestionJob).where(
+            IngestionJob.organization_id == organization_id,
+            IngestionJob.investigation_id == investigation_id,
+            IngestionJob.job_type == IngestionJobType.INVESTIGATION.value,
+            IngestionJob.status.in_(
+                [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+            ),
+        )
+        return self._db.scalar(stmt)
+
+    def create_investigation_job(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+        repository_id: uuid.UUID | None = None,
+        triggered_by_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+        max_attempts: int = 3,
+    ) -> IngestionJob:
+        """Insert a queued durable investigation execution job in PostgreSQL."""
+        job = IngestionJob(
+            organization_id=organization_id,
+            project_id=project_id,
+            repository_id=repository_id,
+            document_id=None,
+            investigation_id=investigation_id,
+            triggered_by_user_id=triggered_by_user_id,
+            job_type=IngestionJobType.INVESTIGATION.value,
+            status=IngestionJobStatus.QUEUED.value,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+        )
+        self._db.add(job)
+        self._db.flush()
+        return job
+
     def mark_dispatched(
         self,
         organization_id: uuid.UUID,
@@ -858,6 +903,23 @@ class IngestionJobRepository:
                 job.dispatch_claim_expires_at = None
                 job.error_code = "stale_job_recovered"
                 job.error_message = "Worker heartbeat timed out; job requeued for recovery."
+                if (
+                    job.job_type == IngestionJobType.INVESTIGATION.value
+                    and job.investigation_id is not None
+                ):
+                    self._db.execute(
+                        update(Investigation)
+                        .where(
+                            Investigation.organization_id == job.organization_id,
+                            Investigation.id == job.investigation_id,
+                            Investigation.status == InvestigationStatus.RUNNING.value,
+                        )
+                        .values(
+                            status=InvestigationStatus.QUEUED.value,
+                            error_code=job.error_code,
+                            error_message=job.error_message,
+                        )
+                    )
                 requeued += 1
             else:
                 self._mark_exhausted_job_and_target_failed(
@@ -914,33 +976,52 @@ class IngestionJobRepository:
         job.error_code = error_code
         job.error_message = error_message
 
-        if job.job_type != IngestionJobType.KNOWLEDGE_INDEX.value:
-            if job.repository_id is not None:
-                self._db.execute(
-                    update(Repository)
-                    .where(
-                        Repository.organization_id == job.organization_id,
-                        Repository.id == job.repository_id,
-                        Repository.index_status == RepositoryIndexStatus.INDEXING.value,
-                    )
-                    .values(
-                        index_status=RepositoryIndexStatus.FAILED.value,
-                        last_error_message=error_message,
-                    )
+        if job.job_type == IngestionJobType.REPO_SYNC.value and job.repository_id is not None:
+            self._db.execute(
+                update(Repository)
+                .where(
+                    Repository.organization_id == job.organization_id,
+                    Repository.id == job.repository_id,
+                    Repository.index_status == RepositoryIndexStatus.INDEXING.value,
                 )
-            if job.document_id is not None:
-                self._db.execute(
-                    update(Document)
-                    .where(
-                        Document.organization_id == job.organization_id,
-                        Document.id == job.document_id,
-                        Document.status.in_(
-                            [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
-                        ),
-                    )
-                    .values(
-                        status=DocumentStatus.FAILED.value,
-                        error_code=error_code,
-                        error_message=error_message,
-                    )
+                .values(
+                    index_status=RepositoryIndexStatus.FAILED.value,
+                    last_error_message=error_message,
                 )
+            )
+        if job.job_type == IngestionJobType.DOC_EXTRACT.value and job.document_id is not None:
+            self._db.execute(
+                update(Document)
+                .where(
+                    Document.organization_id == job.organization_id,
+                    Document.id == job.document_id,
+                    Document.status.in_(
+                        [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
+                    ),
+                )
+                .values(
+                    status=DocumentStatus.FAILED.value,
+                    error_code=error_code,
+                    error_message=error_message,
+                )
+            )
+        if (
+            job.job_type == IngestionJobType.INVESTIGATION.value
+            and job.investigation_id is not None
+        ):
+            self._db.execute(
+                update(Investigation)
+                .where(
+                    Investigation.organization_id == job.organization_id,
+                    Investigation.id == job.investigation_id,
+                    Investigation.status.in_(
+                        [InvestigationStatus.QUEUED.value, InvestigationStatus.RUNNING.value]
+                    ),
+                )
+                .values(
+                    status=InvestigationStatus.FAILED.value,
+                    error_code=error_code,
+                    error_message=error_message,
+                    completed_at=now,
+                )
+            )

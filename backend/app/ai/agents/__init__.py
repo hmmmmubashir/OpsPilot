@@ -1,1 +1,56 @@
-"""Specialized investigation agents (future tasks)."""
+"""Multi-agent investigation contracts, evidence catalog, citation validation, and nodes."""
+
+from app.ai.agents.contracts import (
+    AgentStepRecord,
+    AnalystOutput,
+    CandidateHypothesis,
+    EvidenceCatalogItem,
+    EvidenceCitationRef,
+    FinalInvestigationOutcome,
+    InvestigationBounds,
+    InvestigationReportDraft,
+    InvestigationScope,
+    PlannedSearchQuery,
+    PlannerOutput,
+    ReportFindingDraft,
+    RetrievalTraceRecord,
+    SupportClassification,
+    ValidatedCitation,
+    ValidatedFinding,
+    VerifiedHypothesisReview,
+    VerifierOutput,
+)
+from app.ai.agents.evidence import DeterministicCitationValidator, EvidenceCatalog
+from app.ai.agents.nodes import (
+    InvestigationAgentSuite,
+    InvestigationExecutionError,
+    InvestigationGraphState,
+    render_canonical_report_markdown,
+)
+
+__all__ = [
+    "AgentStepRecord",
+    "AnalystOutput",
+    "CandidateHypothesis",
+    "DeterministicCitationValidator",
+    "EvidenceCatalog",
+    "EvidenceCatalogItem",
+    "EvidenceCitationRef",
+    "FinalInvestigationOutcome",
+    "InvestigationAgentSuite",
+    "InvestigationBounds",
+    "InvestigationExecutionError",
+    "InvestigationGraphState",
+    "InvestigationReportDraft",
+    "InvestigationScope",
+    "PlannedSearchQuery",
+    "PlannerOutput",
+    "ReportFindingDraft",
+    "RetrievalTraceRecord",
+    "SupportClassification",
+    "ValidatedCitation",
+    "ValidatedFinding",
+    "VerifiedHypothesisReview",
+    "VerifierOutput",
+    "render_canonical_report_markdown",
+]
