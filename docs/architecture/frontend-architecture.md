@@ -77,7 +77,18 @@ frontend/src/
 ```
 
 ### State & Data Fetching Rules
-- **Server State (`TanStack Query`)**: All REST API data (projects, repos, documents, investigations, approvals, evaluation metrics) is cached, invalidated, and refetched via TanStack Query.
-- **Live Streaming (`EventSource` / SSE)**: Investigation progress streams update TanStack Query caches or local stream buffers incrementally and gracefully fall back to refetching persisted state on reconnect.
-- **Client UI State (`Zustand`)**: Reserved strictly for cross-route client state (e.g., selected `organizationId` / `projectId`, inspector panel open state)—never duplicating server entities.
+- **Server State (`TanStack Query`)**: All REST API data (projects, repos, documents, investigations, approvals, evaluation metrics) is cached, invalidated, and refetched via TanStack Query using tenant- and project-scoped keys (for investigations: `["organizations", orgId, "projects", projectId, "investigations", ...]`).
+- **Live Streaming (`EventSource` / SSE)**: `useInvestigationStream` streams `investigation_events` over credentialed `EventSource`, deduplicates events by `sequence_no`, invalidates affected TanStack Query caches incrementally, closes cleanly on terminal status, and automatically falls back to `2.5s` TanStack Query polling on repeated stream failures.
+- **Client UI State (`Zustand`)**: Reserved strictly for cross-route client preferences (`useWorkspaceStore` active organization ID; `useInvestigationStore` per-organization `selectedProjectByOrg`), never duplicating authorization state or caching secrets.
 - **Strict TypeScript**: `"strict": true`, zero unjustified `any`, and typed `ApiClientError` handling across all `src/services/` modules.
+
+---
+
+## 5. Investigation Workspace Components (Task 09 — Milestone 2)
+
+- **Routes (`src/router.tsx`)**: `/investigations`, `/projects/:projectId/investigations`, `/projects/:projectId/investigations/:investigationId`, plus live project summary card and CTA on `ProjectDetailPage`.
+- **Workspace & Detail Modules (`src/features/investigations/`)**:
+  - `NewInvestigationCard`: Question validation (3–2,000 chars), example prompts, project/repository/`source_scope` selectors, `COMPLETE`-only `RepositorySnapshot` pinning, duplicate-submission protection, and read-only viewer guard.
+  - `InvestigationListCard`: Paginated investigation list with server-driven status filtering (`queued`, `running`, `completed`, `partial`, `failed`), scope/commit tags, duration, finding/evidence counts, and loading/empty/error states.
+  - `InvestigationTimeline`: 6-stage deterministic progress tracker (`request_validator` → `planner` → `researcher` → `hypothesis_analyst` → `evidence_verifier` → `report_composer`), stream connection badge (`Live SSE stream`, `Reconnecting stream...`, `Live polling fallback`, terminal state), and collapsible deduplicated event log.
+  - `InvestigationReportView` & `EvidenceExplorer`: Tiered verification cards (`SUPPORTED`, `PARTIALLY SUPPORTED`, `UNSUPPORTED`/`CONTRADICTED`), clickable `[E#]` citation cross-linking, Raw Canonical Markdown toggle, snippet expand/collapse, Ref/Path clipboard copy, provenance metadata, and `FailureRetryBanner` honoring backend `retryable` + RBAC.

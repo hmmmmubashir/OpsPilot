@@ -6,6 +6,7 @@ import { AppShell } from "@/components/layout/AppShell";
 import { ApprovalsPage } from "@/pages/ApprovalsPage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { IntegrationsPage } from "@/pages/IntegrationsPage";
+import { InvestigationDetailPage } from "@/pages/InvestigationDetailPage";
 import { InvestigationsPage } from "@/pages/InvestigationsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
@@ -34,6 +35,14 @@ export const routes = [
           { index: true, element: <OverviewPage /> },
           { path: "projects", element: <ProjectsPage /> },
           { path: "projects/:projectId", element: <ProjectDetailPage /> },
+          {
+            path: "projects/:projectId/investigations",
+            element: <InvestigationsPage />,
+          },
+          {
+            path: "projects/:projectId/investigations/:investigationId",
+            element: <InvestigationDetailPage />,
+          },
           { path: "repositories", element: <RepositoriesPage /> },
           { path: "investigations", element: <InvestigationsPage /> },
           { path: "history", element: <HistoryPage /> },

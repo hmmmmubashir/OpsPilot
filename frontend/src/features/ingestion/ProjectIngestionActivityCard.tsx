@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { Activity, AlertCircle, FileText, FolderGit2, RefreshCw } from "lucide-react";
+import {
+  Activity,
+  AlertCircle,
+  Cpu,
+  FileText,
+  FolderGit2,
+  RefreshCw,
+  SearchCode,
+} from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,6 +100,23 @@ export function ProjectIngestionActivityCard({
         sublabel: job.target_commit_sha ? `commit ${shortSha(job.target_commit_sha)}` : null,
       };
     }
+    if (job.job_type === "investigation") {
+      const repo = job.repository_id ? reposById.get(job.repository_id) : undefined;
+      return {
+        label: repo?.full_name ?? "AI Investigation",
+        sublabel: job.target_commit_sha
+          ? `commit ${shortSha(job.target_commit_sha)}`
+          : "Project scope",
+      };
+    }
+    if (job.job_type === "knowledge_index" || job.job_type === "code_analysis") {
+      const repo = job.repository_id ? reposById.get(job.repository_id) : undefined;
+      const doc = job.document_id ? docsById.get(job.document_id) : undefined;
+      return {
+        label: repo?.full_name ?? doc?.title ?? doc?.filename ?? "Project Knowledge",
+        sublabel: job.target_commit_sha ? `commit ${shortSha(job.target_commit_sha)}` : null,
+      };
+    }
     const doc = job.document_id ? docsById.get(job.document_id) : undefined;
     return {
       label: doc?.title ?? doc?.filename ?? "Uploaded Document",
@@ -146,6 +171,9 @@ export function ProjectIngestionActivityCard({
             <option value="">All job types</option>
             <option value="repo_sync">Repository Sync</option>
             <option value="doc_extract">Document Extraction</option>
+            <option value="knowledge_index">Knowledge Indexing</option>
+            <option value="code_analysis">OSKE Analysis</option>
+            <option value="investigation">AI Investigation</option>
           </select>
 
           <select
@@ -232,6 +260,16 @@ export function ProjectIngestionActivityCard({
                             <>
                               <FolderGit2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                               Repo Sync
+                            </>
+                          ) : job.job_type === "investigation" ? (
+                            <>
+                              <SearchCode className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+                              Investigation
+                            </>
+                          ) : job.job_type === "knowledge_index" || job.job_type === "code_analysis" ? (
+                            <>
+                              <Cpu className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                              {job.job_type === "knowledge_index" ? "Knowledge Index" : "OSKE Analysis"}
                             </>
                           ) : (
                             <>

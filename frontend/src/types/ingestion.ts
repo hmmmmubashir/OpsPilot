@@ -1,4 +1,9 @@
-export type IngestionJobType = "repo_sync" | "doc_extract";
+export type IngestionJobType =
+  | "repo_sync"
+  | "doc_extract"
+  | "knowledge_index"
+  | "code_analysis"
+  | "investigation";
 
 export type IngestionJobStatus =
   | "queued"

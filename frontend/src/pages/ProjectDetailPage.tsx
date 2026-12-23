@@ -5,6 +5,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowRight,
   ChevronDown,
   ChevronUp,
   ExternalLink,
@@ -13,7 +14,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  SearchCheck,
+  SearchCode,
   Trash2,
   Unlink,
   Unlock,
@@ -41,6 +42,8 @@ import {
 } from "@/features/ingestion/formatters";
 import { ProjectIngestionActivityCard } from "@/features/ingestion/ProjectIngestionActivityCard";
 import { RepositorySyncPanel } from "@/features/ingestion/RepositorySyncPanel";
+import { InvestigationStatusBadge } from "@/features/investigations/InvestigationStatusBadge";
+import { formatDurationMs } from "@/features/investigations/formatters";
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { DeleteProjectDialog } from "@/features/projects/DeleteProjectDialog";
 import { EditProjectDialog } from "@/features/projects/EditProjectDialog";
@@ -48,6 +51,7 @@ import { ProjectStatusBadge } from "@/features/projects/ProjectStatusBadge";
 import { ConnectRepositoryDialog } from "@/features/repositories/ConnectRepositoryDialog";
 import { RemoveRepositoryDialog } from "@/features/repositories/RemoveRepositoryDialog";
 import { RepositoryStatusBadge } from "@/features/repositories/RepositoryStatusBadge";
+import { useProjectInvestigations } from "@/hooks/useInvestigations";
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjectDetail, useUpdateProject } from "@/hooks/useProjects";
 import { useProjectRepositories } from "@/hooks/useRepositories";
@@ -75,6 +79,7 @@ export function ProjectDetailPage() {
   const orgId = activeOrganization?.id ?? null;
   const projectQuery = useProjectDetail(orgId, projectId);
   const projectReposQuery = useProjectRepositories(orgId, projectId, { limit: 100 });
+  const investigationsQuery = useProjectInvestigations(orgId, projectId, { limit: 5 });
   const updateMutation = useUpdateProject(orgId ?? "", projectId ?? "");
   const quickSyncMutation = useTriggerRepositorySync(orgId ?? "", projectId ?? "");
 
@@ -562,20 +567,100 @@ export function ProjectDetailPage() {
         canRetry={canEdit}
       />
 
-      {/* Honest Future Capability Slot */}
+      {/* Project Investigations */}
       <Card>
-        <CardHeader>
-          <CardTitle>Investigations</CardTitle>
-          <CardDescription>
-            Evidence-backed AI repository investigations.
-          </CardDescription>
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <SearchCode className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+              Investigations
+            </CardTitle>
+            <CardDescription>
+              Evidence-backed AI investigations scoped to this project&apos;s indexed repositories and docs.
+            </CardDescription>
+          </div>
+          <Link
+            to={`/projects/${project.id}/investigations`}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/40 hover:text-[var(--accent)]"
+          >
+            {canEdit ? "Open Investigation Workspace" : "View Investigations"}
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
         </CardHeader>
         <CardContent>
-          <EmptyState
-            icon={SearchCheck}
-            title="No investigations run yet"
-            description="Autonomous diagnostic investigations for this project will appear here once vector indexing and RAG pipelines are enabled in Task 08+."
-          />
+          {investigationsQuery.isLoading ? (
+            <div className="space-y-2.5" aria-label="Loading project investigations">
+              <Skeleton className="h-14 w-full rounded-md" />
+              <Skeleton className="h-14 w-full rounded-md" />
+            </div>
+          ) : investigationsQuery.isError ? (
+            <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300 sm:flex-row sm:items-center">
+              <span>
+                Unable to load recent investigations: {investigationsQuery.error.message}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => investigationsQuery.refetch()}
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                Reload
+              </Button>
+            </div>
+          ) : (investigationsQuery.data?.items.length ?? 0) === 0 ? (
+            <EmptyState
+              icon={SearchCode}
+              title="No investigations run yet"
+              description={
+                canEdit
+                  ? "Start an evidence-backed investigation to trace code symbols, retrieval evidence, and verified findings."
+                  : "No investigations have been run in this project yet."
+              }
+              action={
+                canEdit ? (
+                  <Link
+                    to={`/projects/${project.id}/investigations`}
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-medium text-[var(--accent-foreground)] transition-opacity hover:opacity-90"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Start Investigation
+                  </Link>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)]">
+              {(investigationsQuery.data?.items ?? []).map((inv) => (
+                <Link
+                  key={inv.id}
+                  to={`/projects/${project.id}/investigations/${inv.id}`}
+                  className="flex flex-col gap-2 p-3 transition-colors hover:bg-[var(--bg-surface-elevated)]/70 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                      {inv.question}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--text-muted)]">
+                      <span>Scope: {inv.source_scope}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{inv.finding_count} findings</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{inv.evidence_count} evidence</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatDateTime(inv.created_at)}</span>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    <span className="font-mono text-xs text-[var(--text-secondary)]">
+                      {formatDurationMs(inv.duration_ms, inv.started_at, inv.completed_at)}
+                    </span>
+                    <InvestigationStatusBadge status={inv.status} />
+                  </div>
+                </Link>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
 
