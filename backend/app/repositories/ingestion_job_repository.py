@@ -14,7 +14,11 @@ from app.models.ingestion_job import (
     IngestionJobStatus,
     IngestionJobType,
 )
-from app.models.investigation import Investigation, InvestigationStatus
+from app.models.investigation import (
+    Investigation,
+    InvestigationEventType,
+    InvestigationStatus,
+)
 from app.models.repository import Repository, RepositoryIndexStatus
 
 
@@ -103,9 +107,7 @@ class IngestionJobRepository:
         if document_id is not None:
             conditions.append(IngestionJob.document_id == document_id)
 
-        total = int(
-            self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0
-        )
+        total = int(self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0)
         items = list(
             self._db.scalars(
                 select(IngestionJob)
@@ -222,9 +224,7 @@ class IngestionJobRepository:
         if status is not None:
             conditions.append(IngestionJob.status == status.value)
 
-        total = int(
-            self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0
-        )
+        total = int(self._db.scalar(select(func.count(IngestionJob.id)).where(*conditions)) or 0)
         items = list(
             self._db.scalars(
                 select(IngestionJob)
@@ -780,8 +780,7 @@ class IngestionJobRepository:
             job.status = IngestionJobStatus.FAILED.value
             job.error_code = job.error_code or "retry_exhausted"
             job.error_message = (
-                job.error_message
-                or "Ingestion job exceeded maximum retry attempts."
+                job.error_message or "Ingestion job exceeded maximum retry attempts."
             )
             job.completed_at = current_time
             job.last_heartbeat_at = current_time
@@ -920,6 +919,17 @@ class IngestionJobRepository:
                             error_message=job.error_message,
                         )
                     )
+                    from app.repositories.investigation_repository import InvestigationRepository
+
+                    InvestigationRepository(self._db).append_event(
+                        job.organization_id,
+                        job.project_id,
+                        job.investigation_id,
+                        event_type=InvestigationEventType.INVESTIGATION_QUEUED,
+                        status=InvestigationStatus.QUEUED.value,
+                        message="Worker interruption detected; investigation requeued.",
+                        metadata_json={"error_code": "stale_job_recovered"},
+                    )
                 requeued += 1
             else:
                 self._mark_exhausted_job_and_target_failed(
@@ -1024,4 +1034,15 @@ class IngestionJobRepository:
                     error_message=error_message,
                     completed_at=now,
                 )
+            )
+            from app.repositories.investigation_repository import InvestigationRepository
+
+            InvestigationRepository(self._db).append_event(
+                job.organization_id,
+                job.project_id,
+                job.investigation_id,
+                event_type=InvestigationEventType.INVESTIGATION_FAILED,
+                status=InvestigationStatus.FAILED.value,
+                message=error_message,
+                metadata_json={"error_code": error_code},
             )

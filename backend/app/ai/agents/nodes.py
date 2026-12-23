@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Sequence
-from typing import TypedDict
+from collections.abc import Callable, Sequence
+from typing import Any, TypedDict
 
 from app.ai.agents.contracts import (
     AgentStepRecord,
@@ -202,6 +202,9 @@ def render_canonical_report_markdown(
     return "\n".join(lines).strip() + "\n"
 
 
+ProgressCallback = Callable[[str, str | None, int, str, str, dict[str, Any]], None]
+
+
 class InvestigationAgentSuite:
     """Coordinated read-only LangGraph node suite bound to a single tenant & snapshot scope."""
 
@@ -213,18 +216,81 @@ class InvestigationAgentSuite:
         llm_provider: StructuredLLMProvider,
         scope: InvestigationScope,
         bounds: InvestigationBounds,
+        progress_callback: ProgressCallback | None = None,
     ) -> None:
         self._organization = organization
         self._retrieval = retrieval_service
         self._llm = llm_provider
         self._scope = scope
         self._bounds = bounds
+        self._progress_callback = progress_callback
         self._catalog = EvidenceCatalog(
             scope=scope,
             max_items=bounds.max_evidence_items,
             max_excerpt_chars=max(512, bounds.max_context_chars // 4),
         )
         self._validator = DeterministicCitationValidator()
+
+    def _emit_progress(
+        self,
+        event_type: str,
+        agent_name: str | None,
+        iteration_number: int,
+        status: str,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if self._progress_callback is None:
+            return
+        try:
+            self._progress_callback(
+                event_type,
+                agent_name,
+                iteration_number,
+                status,
+                message,
+                metadata or {},
+            )
+        except Exception:
+            logger.warning("Progress callback failed for event_type=%s", event_type, exc_info=True)
+
+    def _run_stage(
+        self,
+        *,
+        agent_name: str,
+        iteration_number: int,
+        start_message: str,
+        fn: Callable[[], dict[str, object]],
+    ) -> dict[str, object]:
+        self._emit_progress("agent.started", agent_name, iteration_number, "running", start_message)
+        try:
+            update_dict = fn()
+        except InvestigationExecutionError as exc:
+            self._emit_progress(
+                "agent.failed",
+                agent_name,
+                iteration_number,
+                "failed",
+                str(exc),
+                {"error_code": exc.error_code},
+            )
+            raise
+        steps = update_dict.get("agent_steps")
+        if isinstance(steps, list) and steps:
+            last = steps[-1]
+            if isinstance(last, AgentStepRecord):
+                self._emit_progress(
+                    "agent.completed",
+                    agent_name,
+                    last.iteration_number,
+                    last.status,
+                    last.summary,
+                    {
+                        "duration_ms": last.duration_ms,
+                        "tool_calls_count": last.tool_calls_count,
+                    },
+                )
+        return update_dict
 
     @property
     def catalog(self) -> EvidenceCatalog:
@@ -288,7 +354,16 @@ class InvestigationAgentSuite:
         )
 
     def validate_request_node(self, state: InvestigationGraphState) -> dict[str, object]:
-        """Validate question bounds and initialize immutable run state."""
+        """Validate question bounds and initialize immutable run state with progress events."""
+        return self._run_stage(
+            agent_name="request_validator",
+            iteration_number=0,
+            start_message="Validating investigation question and immutable scope.",
+            fn=lambda: self._validate_request_impl(state),
+        )
+
+    def _validate_request_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of request validation stage."""
         t0 = time.monotonic()
         raw_question = state.get("question", "")
         clean_question = sanitize_untrusted_text(" ".join(raw_question.split()))
@@ -332,6 +407,15 @@ class InvestigationAgentSuite:
 
     def planner_node(self, state: InvestigationGraphState) -> dict[str, object]:
         """Decompose investigation question into bounded retrieval sub-queries."""
+        return self._run_stage(
+            agent_name="planner",
+            iteration_number=0,
+            start_message="Planning investigation strategy and bounded search queries.",
+            fn=lambda: self._planner_impl(state),
+        )
+
+    def _planner_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of planner stage."""
         self._check_deadline(state, "planner")
         step_idx = state.get("step_counter", 1)
         scope = self._scope
@@ -390,6 +474,18 @@ class InvestigationAgentSuite:
 
     def researcher_node(self, state: InvestigationGraphState) -> dict[str, object]:
         """Execute bounded queries via OpsPilot Hybrid RetrievalService."""
+        next_iter = state.get("research_iterations", 0) + 1
+        return self._run_stage(
+            agent_name="researcher",
+            iteration_number=next_iter,
+            start_message=(
+                f"Retrieving hybrid code, lexical, and OSKE evidence (pass {next_iter})."
+            ),
+            fn=lambda: self._researcher_impl(state),
+        )
+
+    def _researcher_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of evidence researcher stage."""
         self._check_deadline(state, "researcher")
         step_idx = state.get("step_counter", 2)
         iteration = state.get("research_iterations", 0) + 1
@@ -537,6 +633,18 @@ class InvestigationAgentSuite:
 
     def hypothesis_analyst_node(self, state: InvestigationGraphState) -> dict[str, object]:
         """Analyze retrieved evidence and separate observed facts from inferred hypotheses."""
+        iteration = state.get("research_iterations", 1)
+        return self._run_stage(
+            agent_name="hypothesis_analyst",
+            iteration_number=iteration,
+            start_message=(
+                f"Analyzing retrieved evidence and formulating hypotheses (pass {iteration})."
+            ),
+            fn=lambda: self._hypothesis_analyst_impl(state),
+        )
+
+    def _hypothesis_analyst_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of hypothesis analyst stage."""
         self._check_deadline(state, "hypothesis_analyst")
         step_idx = state.get("step_counter", 3)
         iteration = state.get("research_iterations", 1)
@@ -596,6 +704,18 @@ class InvestigationAgentSuite:
 
     def evidence_verifier_node(self, state: InvestigationGraphState) -> dict[str, object]:
         """Challenge hypotheses semantically AND apply deterministic citation validation."""
+        iteration = state.get("research_iterations", 1)
+        return self._run_stage(
+            agent_name="evidence_verifier",
+            iteration_number=iteration,
+            start_message=(
+                f"Verifying claims against evidence catalogue and citations (pass {iteration})."
+            ),
+            fn=lambda: self._evidence_verifier_impl(state),
+        )
+
+    def _evidence_verifier_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of evidence verifier stage."""
         self._check_deadline(state, "evidence_verifier")
         step_idx = state.get("step_counter", 4)
         iteration = state.get("research_iterations", 1)
@@ -716,6 +836,16 @@ class InvestigationAgentSuite:
 
     def report_composer_node(self, state: InvestigationGraphState) -> dict[str, object]:
         """Compose final structured & Markdown report backed strictly by validated citations."""
+        iteration = state.get("research_iterations", 1)
+        return self._run_stage(
+            agent_name="report_composer",
+            iteration_number=iteration,
+            start_message="Composing verified findings and grounded investigation report.",
+            fn=lambda: self._report_composer_impl(state),
+        )
+
+    def _report_composer_impl(self, state: InvestigationGraphState) -> dict[str, object]:
+        """Internal implementation of report composer stage."""
         self._check_deadline(state, "report_composer")
         step_idx = state.get("step_counter", 5)
         iteration = state.get("research_iterations", 1)

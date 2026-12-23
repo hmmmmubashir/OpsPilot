@@ -542,6 +542,7 @@ def test_langgraph_follow_up_loop_bounds_snapshot_pinning_and_contradictions() -
         max_planner_queries=1,
     )
 
+    events: list[tuple[str, str | None, int, str, str, dict[str, object]]] = []
     outcome = run_investigation_graph(
         question="Why is auth failing?",
         organization=org,
@@ -549,7 +550,21 @@ def test_langgraph_follow_up_loop_bounds_snapshot_pinning_and_contradictions() -
         llm_provider=fake_llm,
         scope=scope,
         bounds=bounds,
+        progress_callback=lambda et, an, it, st, msg, md: events.append((et, an, it, st, msg, md)),
     )
+
+    assert len(events) >= 12
+    started_agents = [e[1] for e in events if e[0] == "agent.started"]
+    completed_agents = [e[1] for e in events if e[0] == "agent.completed"]
+    assert started_agents == completed_agents
+    assert started_agents[:5] == [
+        "request_validator",
+        "planner",
+        "researcher",
+        "hypothesis_analyst",
+        "evidence_verifier",
+    ]
+    assert started_agents[-1] == "report_composer"
 
     # First call resolved snap_1; second call (iteration 2) MUST pass snapshot_id=snap_1!
     assert len(stub_retrieval.calls) == 2
@@ -583,6 +598,7 @@ def test_graph_fails_loudly_when_llm_unavailable_or_persistently_malformed() -> 
     unavailable_llm = FakeLLMProvider(
         responses_by_agent={"planner": LLMProviderUnavailableError("Ollama offline")}
     )
+    fail_events: list[tuple[str, str | None, str]] = []
     with pytest.raises(InvestigationExecutionError) as unavail_exc:
         run_investigation_graph(
             question="Why did deploy fail?",
@@ -591,9 +607,11 @@ def test_graph_fails_loudly_when_llm_unavailable_or_persistently_malformed() -> 
             llm_provider=unavailable_llm,
             scope=scope,
             bounds=bounds,
+            progress_callback=lambda et, an, _it, st, _msg, _md: fail_events.append((et, an, st)),
         )
     assert unavail_exc.value.error_code == "llm_provider_unavailable"
     assert unavail_exc.value.retryable is True
+    assert ("agent.failed", "planner", "failed") in fail_events
 
     malformed_llm = FakeLLMProvider(
         responses_by_agent={"planner": ["not json at all", "still invalid json"]}

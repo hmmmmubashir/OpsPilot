@@ -43,6 +43,19 @@ class InvestigationStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class InvestigationEventType(StrEnum):
+    """Allowlisted durable lifecycle progress events emitted for SSE replay and live tracking."""
+
+    INVESTIGATION_QUEUED = "investigation.queued"
+    INVESTIGATION_STARTED = "investigation.started"
+    AGENT_STARTED = "agent.started"
+    AGENT_COMPLETED = "agent.completed"
+    AGENT_FAILED = "agent.failed"
+    INVESTIGATION_COMPLETED = "investigation.completed"
+    INVESTIGATION_PARTIAL = "investigation.partial"
+    INVESTIGATION_FAILED = "investigation.failed"
+
+
 class Investigation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Persistent root record for an asynchronous multi-agent repository investigation."""
 
@@ -208,6 +221,13 @@ class Investigation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         order_by="InvestigationAgentStep.step_order",
+        overlaps="project,repository",
+    )
+    events: Mapped[list[InvestigationEvent]] = relationship(
+        back_populates="investigation",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="InvestigationEvent.sequence_no",
         overlaps="project,repository",
     )
     ingestion_jobs: Mapped[list[IngestionJob]] = relationship(
@@ -463,5 +483,65 @@ class InvestigationAgentStep(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     investigation: Mapped[Investigation] = relationship(
         back_populates="agent_steps",
         foreign_keys=[organization_id, project_id, investigation_id],
-        overlaps="evidence_items,findings,ingestion_jobs",
+        overlaps="evidence_items,findings,events,ingestion_jobs",
+    )
+
+
+class InvestigationEvent(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
+    """Durable replayable progress event emitted during investigation queuing and execution."""
+
+    __tablename__ = "investigation_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "project_id", "investigation_id"],
+            ["investigations.organization_id", "investigations.project_id", "investigations.id"],
+            name="fk_inv_events_org_proj_investigation",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "investigation_id",
+            "sequence_no",
+            name="uq_inv_events_investigation_seq",
+        ),
+        CheckConstraint("sequence_no >= 1", name="positive_sequence_no"),
+        CheckConstraint("iteration_number >= 0", name="non_negative_iteration_number"),
+        CheckConstraint(
+            "event_type IN ("
+            "'investigation.queued', 'investigation.started', "
+            "'agent.started', 'agent.completed', 'agent.failed', "
+            "'investigation.completed', 'investigation.partial', 'investigation.failed')",
+            name="valid_event_type",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'partial', 'failed', 'skipped')",
+            name="valid_event_status",
+        ),
+        Index("ix_inv_events_investigation_seq", "investigation_id", "sequence_no"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    iteration_number: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+
+    investigation: Mapped[Investigation] = relationship(
+        back_populates="events",
+        foreign_keys=[organization_id, project_id, investigation_id],
+        overlaps="evidence_items,findings,agent_steps,ingestion_jobs",
     )

@@ -17,6 +17,8 @@ from app.models.integration import Integration, IntegrationProvider, Integration
 from app.models.investigation import (
     Investigation,
     InvestigationAgentStep,
+    InvestigationEvent,
+    InvestigationEventType,
     InvestigationEvidence,
     InvestigationFinding,
     InvestigationStatus,
@@ -63,6 +65,8 @@ __all__ = [
     "IntegrationStatus",
     "Investigation",
     "InvestigationAgentStep",
+    "InvestigationEvent",
+    "InvestigationEventType",
     "InvestigationEvidence",
     "InvestigationFinding",
     "InvestigationStatus",

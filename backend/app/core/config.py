@@ -190,6 +190,10 @@ class Settings(BaseSettings):
     investigation_max_agent_retries: int = Field(default=1, ge=0, le=3)
     investigation_rate_limit: int = Field(default=20, ge=1, le=200)
     investigation_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    investigation_sse_poll_interval_seconds: float = Field(default=0.5, ge=0.05, le=10.0)
+    investigation_sse_heartbeat_seconds: float = Field(default=15.0, ge=0.1, le=60.0)
+    investigation_sse_max_stream_seconds: float = Field(default=300.0, ge=1.0, le=900.0)
+    investigation_sse_batch_limit: int = Field(default=100, ge=10, le=500)
 
     @model_validator(mode="after")
     def validate_embedding_compatibility(self) -> "Settings":

@@ -4,19 +4,48 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.ai.agents.contracts import FinalInvestigationOutcome
+from app.ai.agents.contracts import FinalInvestigationOutcome, SupportClassification
 from app.models.ingestion_job import IngestionJob, IngestionJobType
 from app.models.investigation import (
     Investigation,
     InvestigationAgentStep,
+    InvestigationEvent,
+    InvestigationEventType,
     InvestigationEvidence,
     InvestigationFinding,
     InvestigationStatus,
 )
+
+_ALLOWLISTED_EVENT_METADATA_KEYS = frozenset(
+    {
+        "duration_ms",
+        "tool_calls_count",
+        "evidence_count",
+        "finding_count",
+        "supported_finding_count",
+        "error_code",
+        "attempt_count",
+        "resolved_commit_sha",
+    }
+)
+
+
+def _sanitize_event_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Filter event metadata strictly to allowlisted primitive diagnostic fields."""
+    if not metadata:
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if key not in _ALLOWLISTED_EVENT_METADATA_KEYS:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            clean[key] = value
+    return clean
 
 
 def _utcnow() -> datetime:
@@ -49,6 +78,7 @@ class InvestigationRepository:
                 selectinload(Investigation.evidence_items),
                 selectinload(Investigation.findings),
                 selectinload(Investigation.agent_steps),
+                selectinload(Investigation.events),
                 selectinload(Investigation.ingestion_jobs),
             )
         if for_update:
@@ -331,3 +361,157 @@ class InvestigationRepository:
                     model.investigation_id == investigation_id,
                 )
             )
+
+    def append_event(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+        *,
+        event_type: InvestigationEventType | str,
+        status: str,
+        message: str,
+        agent_name: str | None = None,
+        iteration_number: int = 0,
+        metadata_json: dict[str, Any] | None = None,
+    ) -> InvestigationEvent | None:
+        """Persist a monotonically ordered, allowlisted investigation progress event."""
+        inv_exists = self._db.scalar(
+            select(Investigation.id)
+            .where(
+                Investigation.organization_id == organization_id,
+                Investigation.project_id == project_id,
+                Investigation.id == investigation_id,
+            )
+            .with_for_update()
+        )
+        if inv_exists is None:
+            return None
+
+        current_max = int(
+            self._db.scalar(
+                select(func.coalesce(func.max(InvestigationEvent.sequence_no), 0)).where(
+                    InvestigationEvent.investigation_id == investigation_id
+                )
+            )
+            or 0
+        )
+        ev_type_val = (
+            event_type.value if isinstance(event_type, InvestigationEventType) else str(event_type)
+        )
+        clean_msg = " ".join(message.split())[:500]
+        event = InvestigationEvent(
+            organization_id=organization_id,
+            project_id=project_id,
+            investigation_id=investigation_id,
+            sequence_no=current_max + 1,
+            event_type=ev_type_val,
+            agent_name=agent_name,
+            iteration_number=max(0, iteration_number),
+            status=status,
+            message=clean_msg,
+            metadata_json=_sanitize_event_metadata(metadata_json),
+        )
+        self._db.add(event)
+        self._db.flush()
+        return event
+
+    def list_events_after(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+        *,
+        after_sequence: int = 0,
+        limit: int = 100,
+    ) -> list[InvestigationEvent]:
+        """Fetch bounded durable progress events strictly after after_sequence."""
+        stmt = (
+            select(InvestigationEvent)
+            .where(
+                InvestigationEvent.organization_id == organization_id,
+                InvestigationEvent.project_id == project_id,
+                InvestigationEvent.investigation_id == investigation_id,
+                InvestigationEvent.sequence_no > after_sequence,
+            )
+            .order_by(InvestigationEvent.sequence_no.asc())
+            .limit(limit)
+        )
+        return list(self._db.scalars(stmt).all())
+
+    def get_summary_counts(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        investigation_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, tuple[int, int, int, str | None]]:
+        """Batch-load (evidence_count, finding_count, supported_count, stage) without N+1."""
+        if not investigation_ids:
+            return {}
+
+        ev_rows = self._db.execute(
+            select(InvestigationEvidence.investigation_id, func.count(InvestigationEvidence.id))
+            .where(
+                InvestigationEvidence.organization_id == organization_id,
+                InvestigationEvidence.project_id == project_id,
+                InvestigationEvidence.investigation_id.in_(investigation_ids),
+            )
+            .group_by(InvestigationEvidence.investigation_id)
+        ).all()
+        ev_map = {row[0]: int(row[1]) for row in ev_rows}
+
+        f_rows = self._db.execute(
+            select(
+                InvestigationFinding.investigation_id,
+                func.count(InvestigationFinding.id),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                InvestigationFinding.support_status
+                                == SupportClassification.SUPPORTED.value,
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+            )
+            .where(
+                InvestigationFinding.organization_id == organization_id,
+                InvestigationFinding.project_id == project_id,
+                InvestigationFinding.investigation_id.in_(investigation_ids),
+            )
+            .group_by(InvestigationFinding.investigation_id)
+        ).all()
+        finding_map = {row[0]: (int(row[1]), int(row[2] or 0)) for row in f_rows}
+
+        latest_seq_sub = (
+            select(
+                InvestigationEvent.investigation_id,
+                func.max(InvestigationEvent.sequence_no).label("max_seq"),
+            )
+            .where(
+                InvestigationEvent.organization_id == organization_id,
+                InvestigationEvent.project_id == project_id,
+                InvestigationEvent.investigation_id.in_(investigation_ids),
+                InvestigationEvent.agent_name.is_not(None),
+            )
+            .group_by(InvestigationEvent.investigation_id)
+            .subquery()
+        )
+        stage_rows = self._db.execute(
+            select(InvestigationEvent.investigation_id, InvestigationEvent.agent_name).join(
+                latest_seq_sub,
+                (InvestigationEvent.investigation_id == latest_seq_sub.c.investigation_id)
+                & (InvestigationEvent.sequence_no == latest_seq_sub.c.max_seq),
+            )
+        ).all()
+        stage_map = {row[0]: row[1] for row in stage_rows}
+
+        result: dict[uuid.UUID, tuple[int, int, int, str | None]] = {}
+        for iid in investigation_ids:
+            f_cnt, s_cnt = finding_map.get(iid, (0, 0))
+            result[iid] = (ev_map.get(iid, 0), f_cnt, s_cnt, stage_map.get(iid))
+        return result

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
@@ -37,6 +38,7 @@ from app.models.document_chunk import DocumentChunk, DocumentChunkKind
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus
 from app.models.investigation import (
     Investigation,
+    InvestigationEvent,
     InvestigationEvidence,
     InvestigationStatus,
 )
@@ -72,6 +74,8 @@ def _settings(**overrides: object) -> Settings:
         "ai_chunker_version": "v1",
         "investigation_rate_limit": 30,
         "investigation_rate_limit_window_seconds": 60,
+        "investigation_sse_poll_interval_seconds": 0.05,
+        "investigation_sse_heartbeat_seconds": 0.5,
     }
     cfg.update(overrides)
     return base.model_copy(update=cfg)
@@ -445,7 +449,8 @@ def test_investigation_api_lifecycle_snapshot_isolation_and_worker_execution(
                 f"/api/v1/organizations/{org_id}/projects/{proj_id}/investigations/{hist_inv_id}/steps"
             )
             assert steps_resp.status_code == 200
-            step_names = [s["agent_name"] for s in steps_resp.json()["steps"]]
+            steps_body = steps_resp.json()
+            step_names = [s["agent_name"] for s in steps_body["steps"]]
             assert step_names == [
                 "request_validator",
                 "planner",
@@ -454,6 +459,40 @@ def test_investigation_api_lifecycle_snapshot_isolation_and_worker_execution(
                 "evidence_verifier",
                 "report_composer",
             ]
+            events = steps_body["events"]
+            assert [e["sequence_no"] for e in events] == list(range(1, len(events) + 1))
+            assert events[0]["event_type"] == "investigation.queued"
+            assert events[1]["event_type"] == "investigation.started"
+            assert events[-1]["event_type"] == "investigation.completed"
+
+            # Verify SSE stream replays all durable events cleanly and closes when terminal
+            sse_resp = client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/investigations/{hist_inv_id}/events"
+            )
+            assert sse_resp.status_code == 200
+            assert "text/event-stream" in sse_resp.headers["content-type"]
+            sse_lines = sse_resp.text.splitlines()
+            parsed_events = [
+                json.loads(line[6:])
+                for line in sse_lines
+                if line.startswith("data: ") and '"sequence_no"' in line
+            ]
+            assert len(parsed_events) == len(events)
+            assert parsed_events[-1]["event_type"] == "investigation.completed"
+
+            # Verify Last-Event-ID replay omits already received sequence numbers
+            mid_seq = events[-3]["sequence_no"]
+            replay_resp = client.get(
+                f"/api/v1/organizations/{org_id}/projects/{proj_id}/investigations/{hist_inv_id}/events",
+                headers={"Last-Event-ID": str(mid_seq)},
+            )
+            assert replay_resp.status_code == 200
+            replayed = [
+                json.loads(line[6:])
+                for line in replay_resp.text.splitlines()
+                if line.startswith("data: ") and '"sequence_no"' in line
+            ]
+            assert [e["sequence_no"] for e in replayed] == [mid_seq + 1, mid_seq + 2]
 
             # 5. Provider unavailable -> retry exhaustion -> manual retry succeeds!
             fail_start = client.post(
@@ -493,6 +532,7 @@ def test_investigation_api_lifecycle_snapshot_isolation_and_worker_execution(
             assert status_resp.status_code == 200
             assert status_resp.json()["status"] == "failed"
             assert status_resp.json()["error_code"] == "llm_provider_unavailable"
+            assert status_resp.json()["retryable"] is True
 
             # Manual retry transitions failed -> queued and succeeds on re-execution!
             retry_resp = client.post(
@@ -515,12 +555,18 @@ def test_investigation_api_lifecycle_snapshot_isolation_and_worker_execution(
                 "src/jwt_auth.py"
             }
 
-            # List investigations returns both
+            # List investigations returns both with summary counts populated without N+1
             list_resp = client.get(
                 f"/api/v1/organizations/{org_id}/projects/{proj_id}/investigations"
             )
             assert list_resp.status_code == 200
             assert list_resp.json()["total"] == 2
+            for item in list_resp.json()["items"]:
+                assert item["evidence_count"] == 1
+                assert item["finding_count"] == 1
+                assert item["supported_finding_count"] == 1
+                assert item["current_stage"] == "report_composer"
+                assert item["retryable"] is False
     finally:
         redis_client.flushdb()
         redis_client.close()
@@ -614,13 +660,26 @@ def test_investigation_rbac_csrf_idor_worker_recovery_and_composite_fk(
             assert viewer_list.status_code == 200
             assert viewer_list.json()["total"] == 1
 
-            # Cross-tenant read returns 404
+            # Cross-tenant read and SSE stream return 404; unauthenticated returns 401
             assert (
                 client_b.get(
                     f"/api/v1/organizations/{org_a}/projects/{proj_a}/investigations/{inv_id}"
                 ).status_code
                 == 404
             )
+            assert (
+                client_b.get(
+                    f"/api/v1/organizations/{org_a}/projects/{proj_a}/investigations/{inv_id}/events"
+                ).status_code
+                == 404
+            )
+            with TestClient(app) as anon_client:
+                assert (
+                    anon_client.get(
+                        f"/api/v1/organizations/{org_a}/projects/{proj_a}/investigations/{inv_id}/events"
+                    ).status_code
+                    == 401
+                )
 
             # 4. Simulate interrupted worker mid-run (RUNNING + stale heartbeat) ->
             # IngestionDispatcher recovers job AND Investigation back to QUEUED, then runs cleanly!
@@ -671,6 +730,23 @@ def test_investigation_rbac_csrf_idor_worker_recovery_and_composite_fk(
                     )
                 ).all()
                 assert len(ev_rows) == 1
+                prog_rows = check_db.scalars(
+                    select(InvestigationEvent)
+                    .where(InvestigationEvent.investigation_id == inv_id)
+                    .order_by(InvestigationEvent.sequence_no.asc())
+                ).all()
+                assert any(
+                    (r.metadata_json or {}).get("error_code") == "stale_job_recovered"
+                    for r in prog_rows
+                )
+                assert prog_rows[-1].event_type == "investigation.completed"
+
+            # Viewer can stream persisted SSE events cleanly and cannot retry completed run
+            viewer_sse = client_viewer.get(
+                f"/api/v1/organizations/{org_a}/projects/{proj_a}/investigations/{inv_id}/events"
+            )
+            assert viewer_sse.status_code == 200
+            assert "investigation.completed" in viewer_sse.text
 
             # 5. Database composite-FK invariant rejects cross-tenant project/repo binding
             with factory() as fk_db:

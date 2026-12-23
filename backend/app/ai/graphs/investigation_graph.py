@@ -15,6 +15,7 @@ from app.ai.agents.contracts import (
 from app.ai.agents.nodes import (
     InvestigationAgentSuite,
     InvestigationGraphState,
+    ProgressCallback,
 )
 from app.ai.llm.base import StructuredLLMProvider
 from app.models.organization import Organization
@@ -58,6 +59,7 @@ def run_investigation_graph(
     llm_provider: StructuredLLMProvider,
     scope: InvestigationScope,
     bounds: InvestigationBounds,
+    progress_callback: ProgressCallback | None = None,
 ) -> FinalInvestigationOutcome:
     """Execute the full bounded LangGraph workflow and return validated evidence and report."""
     suite = InvestigationAgentSuite(
@@ -66,6 +68,7 @@ def run_investigation_graph(
         llm_provider=llm_provider,
         scope=scope,
         bounds=bounds,
+        progress_callback=progress_callback,
     )
     compiled = build_investigation_graph(suite)
 

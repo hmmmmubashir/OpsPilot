@@ -15,7 +15,11 @@ from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
-from app.models.investigation import Investigation, InvestigationStatus
+from app.models.investigation import (
+    Investigation,
+    InvestigationEventType,
+    InvestigationStatus,
+)
 from app.models.oske import CodeAnalysisRun, CodeAnalysisStatus, RepositorySnapshotStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
@@ -76,13 +80,23 @@ def _record_task_failure(
                     job.job_type == IngestionJobType.INVESTIGATION.value
                     and job.investigation_id is not None
                 ):
-                    InvestigationRepository(db).mark_queued_for_retry(
+                    inv_repo = InvestigationRepository(db)
+                    inv_repo.mark_queued_for_retry(
                         organization_id,
                         job.project_id,
                         job.investigation_id,
                         error_code=error_code,
                         error_message=retry_message,
                         clear_previous_output=False,
+                    )
+                    inv_repo.append_event(
+                        organization_id,
+                        job.project_id,
+                        job.investigation_id,
+                        event_type=InvestigationEventType.INVESTIGATION_QUEUED,
+                        status=InvestigationStatus.QUEUED.value,
+                        message=retry_message,
+                        metadata_json={"error_code": error_code},
                     )
             else:
                 jobs.mark_terminal(
@@ -124,12 +138,22 @@ def _record_task_failure(
                         InvestigationStatus.QUEUED.value,
                         InvestigationStatus.RUNNING.value,
                     }:
-                        InvestigationRepository(db).mark_failed(
+                        inv_repo = InvestigationRepository(db)
+                        inv_repo.mark_failed(
                             organization_id,
                             job.project_id,
                             job.investigation_id,
                             error_code=error_code,
                             error_message=final_message,
+                        )
+                        inv_repo.append_event(
+                            organization_id,
+                            job.project_id,
+                            job.investigation_id,
+                            event_type=InvestigationEventType.INVESTIGATION_FAILED,
+                            status=InvestigationStatus.FAILED.value,
+                            message=final_message,
+                            metadata_json={"error_code": error_code},
                         )
             db.commit()
 

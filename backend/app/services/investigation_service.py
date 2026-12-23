@@ -18,7 +18,12 @@ from app.ai.llm.base import LLMProviderUnavailableError
 from app.ai.rag.embeddings import EmbeddingProvider
 from app.core.config import Settings
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus
-from app.models.investigation import Investigation, InvestigationStatus
+from app.models.investigation import (
+    Investigation,
+    InvestigationEvent,
+    InvestigationEventType,
+    InvestigationStatus,
+)
 from app.models.organization import Organization
 from app.models.oske import RepositorySnapshotStatus
 from app.repositories.ingestion_job_repository import IngestionJobRepository
@@ -164,6 +169,14 @@ class InvestigationService:
             idempotency_key=f"inv:{inv.id}:initial",
             max_attempts=3,
         )
+        self._investigations.append_event(
+            organization.id,
+            project_id,
+            inv.id,
+            event_type=InvestigationEventType.INVESTIGATION_QUEUED,
+            status=InvestigationStatus.QUEUED.value,
+            message="Investigation queued for multi-agent execution.",
+        )
         self._db.commit()
 
         dispatch_committed_job_best_effort(
@@ -304,6 +317,14 @@ class InvestigationService:
             inv.id,
             clear_previous_output=True,
         )
+        self._investigations.append_event(
+            organization.id,
+            project_id,
+            inv.id,
+            event_type=InvestigationEventType.INVESTIGATION_QUEUED,
+            status=InvestigationStatus.QUEUED.value,
+            message="Investigation re-queued for manual retry.",
+        )
         if latest_job is not None and latest_job.status in {
             IngestionJobStatus.FAILED.value,
             IngestionJobStatus.PARTIAL.value,
@@ -337,6 +358,39 @@ class InvestigationService:
         self._db.refresh(inv)
         self._db.refresh(job)
         return inv, job
+
+    def get_summary_counts(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        investigation_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, tuple[int, int, int, str | None]]:
+        """Batch-fetch investigation evidence/finding counts and latest active stage."""
+        return self._investigations.get_summary_counts(
+            organization_id,
+            project_id,
+            investigation_ids,
+        )
+
+    def get_events_batch(
+        self,
+        organization: Organization,
+        project_id: uuid.UUID,
+        investigation_id: uuid.UUID,
+        *,
+        after_sequence: int = 0,
+        limit: int = 100,
+    ) -> tuple[list[InvestigationEvent], str]:
+        """Fetch replayable investigation progress events strictly after after_sequence."""
+        inv, _ = self.get_investigation(organization, project_id, investigation_id)
+        events = self._investigations.list_events_after(
+            organization.id,
+            project_id,
+            investigation_id,
+            after_sequence=after_sequence,
+            limit=limit,
+        )
+        return events, inv.status
 
 
 class InvestigationExecutor:
@@ -429,6 +483,15 @@ class InvestigationExecutor:
                 )
 
             invs.mark_running(organization_id, job.project_id, inv.id)
+            invs.append_event(
+                organization_id,
+                job.project_id,
+                inv.id,
+                event_type=InvestigationEventType.INVESTIGATION_STARTED,
+                status=InvestigationStatus.RUNNING.value,
+                message=f"Starting multi-agent investigation run (attempt {job.attempt_count}).",
+                metadata_json={"attempt_count": job.attempt_count},
+            )
             db.commit()
 
             scope = InvestigationScope(
@@ -462,6 +525,28 @@ class InvestigationExecutor:
                 local_llm = build_llm_provider(self._settings)
                 llm_to_use = local_llm
 
+            def _emit_live_event(
+                ev_type: str,
+                agent_name: str | None,
+                iteration_num: int,
+                ev_status: str,
+                ev_message: str,
+                ev_meta: dict[str, object],
+            ) -> None:
+                with self._session_factory() as ev_db:
+                    InvestigationRepository(ev_db).append_event(
+                        organization_id,
+                        proj_id,
+                        inv_id,
+                        event_type=ev_type,
+                        agent_name=agent_name,
+                        iteration_number=iteration_num,
+                        status=ev_status,
+                        message=ev_message,
+                        metadata_json=ev_meta,
+                    )
+                    ev_db.commit()
+
             with self._session_factory() as graph_db:
                 retrieval_service = RetrievalService(
                     graph_db,
@@ -475,6 +560,7 @@ class InvestigationExecutor:
                     llm_provider=llm_to_use,
                     scope=scope,
                     bounds=bounds,
+                    progress_callback=_emit_live_event,
                 )
         except LLMProviderUnavailableError as exc:
             return self._handle_failure(
@@ -546,6 +632,32 @@ class InvestigationExecutor:
             )
             if term_job is not None and outcome.resolved_commit_sha is not None:
                 term_job.target_commit_sha = outcome.resolved_commit_sha
+            term_ev_type = (
+                InvestigationEventType.INVESTIGATION_PARTIAL
+                if outcome.status == "partial"
+                else InvestigationEventType.INVESTIGATION_COMPLETED
+            )
+            supported_cnt = sum(
+                1 for f in outcome.findings if f.support_status.value == "supported"
+            )
+            invs.append_event(
+                organization_id,
+                proj_id,
+                inv_id,
+                event_type=term_ev_type,
+                status=outcome.status,
+                message=(
+                    f"Investigation {outcome.status} with {len(outcome.findings)} finding(s) "
+                    f"and {len(outcome.evidence_catalog)} evidence item(s)."
+                ),
+                metadata_json={
+                    "evidence_count": len(outcome.evidence_catalog),
+                    "finding_count": len(outcome.findings),
+                    "supported_finding_count": supported_cnt,
+                    "duration_ms": int(outcome.execution_metadata.get("total_duration_ms") or 0),
+                    "resolved_commit_sha": outcome.resolved_commit_sha or "",
+                },
+            )
             save_db.commit()
             return InvestigationExecutionResult(
                 outcome=term_status.value,
@@ -590,6 +702,17 @@ class InvestigationExecutor:
                     error_message=sanitized,
                     clear_previous_output=False,
                 )
+                invs.append_event(
+                    organization_id,
+                    project_id,
+                    investigation_id,
+                    event_type=InvestigationEventType.INVESTIGATION_QUEUED,
+                    status=InvestigationStatus.QUEUED.value,
+                    message=(
+                        f"Attempt {attempt_count} paused ({error_code}); automatic retry queued."
+                    ),
+                    metadata_json={"error_code": error_code, "attempt_count": attempt_count},
+                )
                 db.commit()
             raise RetryableInvestigationTaskError(sanitized, delay_seconds=delay)
 
@@ -602,6 +725,15 @@ class InvestigationExecutor:
                 investigation_id,
                 error_code=error_code,
                 error_message=sanitized,
+            )
+            invs.append_event(
+                organization_id,
+                project_id,
+                investigation_id,
+                event_type=InvestigationEventType.INVESTIGATION_FAILED,
+                status=InvestigationStatus.FAILED.value,
+                message=sanitized,
+                metadata_json={"error_code": error_code, "attempt_count": attempt_count},
             )
             jobs.mark_terminal(
                 organization_id,

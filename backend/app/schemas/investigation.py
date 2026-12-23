@@ -106,6 +106,22 @@ class InvestigationAgentStepResponse(BaseModel):
     created_at: datetime
 
 
+class InvestigationProgressEventResponse(BaseModel):
+    """Allowlisted replayable progress event emitted during an investigation run."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    sequence_no: int
+    event_type: str
+    agent_name: str | None = None
+    iteration_number: int = 0
+    status: str
+    message: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
 class InvestigationResponse(BaseModel):
     """Status and summary response for a single investigation."""
 
@@ -120,6 +136,12 @@ class InvestigationResponse(BaseModel):
     question: str
     source_scope: Literal["all", "code", "docs"]
     status: str
+    current_stage: str | None = None
+    evidence_count: int = 0
+    finding_count: int = 0
+    supported_finding_count: int = 0
+    duration_ms: int | None = None
+    retryable: bool = False
     job_id: uuid.UUID | None = None
     job_status: str | None = None
     attempt_count: int = 0
@@ -144,7 +166,7 @@ class InvestigationListResponse(BaseModel):
 
 
 class InvestigationStepsResponse(BaseModel):
-    """Detailed execution run trace and LangGraph step breakdown."""
+    """Detailed execution run trace, durable progress events, and LangGraph step breakdown."""
 
     investigation_id: uuid.UUID
     status: str
@@ -154,6 +176,7 @@ class InvestigationStepsResponse(BaseModel):
     max_attempts: int = 3
     execution_metadata: dict[str, Any] = Field(default_factory=dict)
     steps: list[InvestigationAgentStepResponse] = Field(default_factory=list)
+    events: list[InvestigationProgressEventResponse] = Field(default_factory=list)
 
 
 class InvestigationReportResponse(BaseModel):
