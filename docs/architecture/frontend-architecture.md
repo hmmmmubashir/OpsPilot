@@ -55,7 +55,7 @@ Core design principles:
      - Raw Canonical Markdown report view and retry diagnostics for eligible failures.
 4. **Agent Execution Visualizer**: Step-by-step timeline (`request_validator` -> `planner` -> `researcher` -> `hypothesis_analyst` -> `evidence_verifier` -> `report_composer`), step counts, durations, and sanitized status events (see Section 5).
 5. **Investigation History**: Searchable/filterable archive of past investigations with report/evidence replay inspection.
-6. **Approval Centre *(Task 10 — Policy Placeholder Currently)***: Currently renders the mandatory human-in-the-loop policy and empty queue (`ApprovalsPage.tsx`); live `pending`/`approved`/`rejected`/`executed` queues, payload previews, and decision actions will be wired in Task 10.
+6. **Approval Centre *(Task 10 — Milestone 1 Implemented)* **: Functional workspace (`ApprovalsPage.tsx`, `CreateProposalDialog`, `ProposalDetailPanel`, `ProposalStatusBadge`) supporting draft creation/submission, status/project filtering, file operation diffs & counts, linked investigation `[E#]` evidence, cryptographic SHA-256 verification status, separation-of-duties / RBAC guards, hash-bound approve/reject confirmation dialogs explicitly stating `"Approved — execution has not occurred."`, and chronological `proposal_audit_events` history.
 7. **Integrations**: GitHub App connection configuration, installation status, and repository linking.
 8. **Settings**: User profile, organization & member management, project configuration, and personal read-only MCP tokens (`MCPAccessPanel`).
 
@@ -91,3 +91,13 @@ frontend/src/
   - `InvestigationListCard`: Paginated investigation list with server-driven status filtering (`queued`, `running`, `completed`, `partial`, `failed`), scope/commit tags, duration, finding/evidence counts, and loading/empty/error states.
   - `InvestigationTimeline`: 6-stage deterministic progress tracker (`request_validator` → `planner` → `researcher` → `hypothesis_analyst` → `evidence_verifier` → `report_composer`), stream connection badge (`Live SSE stream`, `Reconnecting stream...`, `Live polling fallback`, terminal state), and collapsible deduplicated event log.
   - `InvestigationReportView` & `EvidenceExplorer`: Tiered verification cards (`SUPPORTED`, `PARTIALLY SUPPORTED`, `UNSUPPORTED`/`CONTRADICTED`), clickable `[E#]` citation cross-linking, Raw Canonical Markdown toggle, snippet expand/collapse, Ref/Path clipboard copy, provenance metadata, and `FailureRetryBanner` honoring backend `retryable` + RBAC.
+
+
+---
+
+## 6. Approval Governance Workspace (Task 10 — Milestone 1)
+
+- **Route & Query Layer (`src/pages/ApprovalsPage.tsx`, `src/services/approvalService.ts`, `src/hooks/useApprovals.ts`)**: Uses tenant-scoped query keys (`["organizations", orgId, "proposals", ...]`) synced with `useWorkspaceStore` and `useCurrentUser` (for client-side separation-of-duties visibility hints backed by authoritative backend RBAC).
+- **Interactive Modules (`src/features/approvals/`)**:
+  - `CreateProposalDialog`: Role-gated (`owner`/`admin`/`member`) creation & immediate optional submission across `CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, and `CREATE_PULL_REQUEST`, with complete snapshot baseline selection.
+  - `ProposalDetailPanel`: Inspects typed diffs/content, `+added/~modified/-deleted` counts, `SHA-256 Verified` vs `Integrity Mismatch` status, explicit `"Approved — execution has not occurred."` state banner, confirmation dialogs binding `expected_payload_sha256`, and chronological `proposal_audit_events`.

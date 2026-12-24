@@ -1,7 +1,7 @@
 # OpsPilot Database Design & Implementation Status
 
-> **Implementation Status (Alembic Head `9c8e1d4a7b55`)**: Core tenant tables (`users`, `organizations`, `memberships`, `projects`), session security (`refresh_tokens`), GitHub integrations & repositories (`integrations`, `repositories`), versioned ingestion (`documents`, `document_versions`, `ingestion_jobs`), pgvector hybrid RAG (`document_chunks`), Tree-sitter OSKE (`repository_snapshots`, `repository_snapshot_files`, `code_analysis_runs`, `code_entities`, `code_relationships`), multi-agent investigations & SSE logs (`investigations`, `investigation_evidence`, `investigation_findings`, `investigation_agent_steps`, `investigation_events`), and read-only MCP credentials (`mcp_tokens`) are **implemented** in `backend/app/models/` and `backend/migrations/versions/`.
-> **Pending Entities:** `approval_requests` and `action_logs` remain blueprints for **Task 10 (Human-in-the-Loop Action Governance)**, while `conversations`, `tool_executions`, and `evaluation_results` remain deferred conceptual tables.
+> **Implementation Status (Alembic Head `a7c4e9b12d08`)**: Core tenant tables (`users`, `organizations`, `memberships`, `projects`), session security (`refresh_tokens`), GitHub integrations & repositories (`integrations`, `repositories`), versioned ingestion (`documents`, `document_versions`, `ingestion_jobs`), pgvector hybrid RAG (`document_chunks`), Tree-sitter OSKE (`repository_snapshots`, `repository_snapshot_files`, `code_analysis_runs`, `code_entities`, `code_relationships`), multi-agent investigations & SSE logs (`investigations`, `investigation_evidence`, `investigation_findings`, `investigation_agent_steps`, `investigation_events`), read-only MCP credentials (`mcp_tokens`), and Task 10 Milestone 1 action governance (`action_proposals`, `proposal_audit_events`, `proposal_idempotency_records` with PostgreSQL immutability/append-only triggers) are **implemented** in `backend/app/models/` and `backend/migrations/versions/`.
+> **Pending Entities:** Post-approval external write execution logs (`action_logs` for Milestone 2+) and deferred conceptual tables (`conversations`, `tool_executions`, `evaluation_results`).
 
 ---
 
@@ -136,19 +136,15 @@ erDiagram
 - **Ownership**: Derived from parent `investigation` / `organization`.
 - **Constraints**: Sanitized inputs only (no secrets); index on `(investigation_id, created_at)`.
 
-### 3.14 `approval_requests`
-- **Purpose**: Queues proposed external write actions (e.g., creating a GitHub issue or PR) awaiting explicit human decision.
-- **Important Attributes**: `id` (UUID PK), `organization_id` (FK), `project_id` (FK -> `projects.id`), `investigation_id` (FK -> `investigations.id`), `requested_by_agent` (`report`), `action_type` (`github_create_issue | github_create_pr | github_comment`), `target_resource`, `payload_json` (JSONB), `rationale`, `status` (`pending | approved | rejected | executed | failed`), `reviewed_by_user_id` (nullable FK -> `users.id`), `reviewed_at` (nullable), `review_note` (nullable), `created_at`.
-- **Relationships**: Belongs to `investigations` and `projects`; reviewed by `users`; triggers `action_logs`.
-- **Ownership**: Owned by parent `project` / `organization`; reviewable only by authorized `owner` / `admin` / `member` (never `viewer`).
-- **Constraints**: Check constraint on `status` and `action_type`; `reviewed_by_user_id` and `reviewed_at` required when `status IN ('approved', 'rejected', 'executed', 'failed')`.
+### 3.14 `action_proposals` & `proposal_idempotency_records` *(Implemented; Task 10 Milestone 1)*
+- **Purpose**: Stores tenant-scoped, cryptographically hashed code modification and PR proposals (`CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, `CREATE_PULL_REQUEST`) awaiting explicit human governance decisions.
+- **Important Attributes**: `id`, `organization_id`, `project_id`, `repository_id`, `requested_by_user_id`, `source_investigation_id`, `source_snapshot_id`, `action_type`, `title`, `description`, `target_branch`, `base_commit_sha`, `payload_schema_version` (`1.0`), `payload_json` (JSONB), `canonical_payload_snapshot` (Text), `payload_sha256`, `status` (`DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | EXPIRED | CANCELLED | STALE`), `submitted_at`, `expires_at`, `reviewed_by_user_id`, `reviewed_at`, `decision_comment`, `approved_payload_sha256`, `cancelled_by_user_id`, `cancelled_at`, `cancellation_reason`, `stale_at`, `stale_reason`.
+- **Relationships & Composite FKs**: Enforces `(organization_id, project_id)` -> `projects`, `(organization_id, project_id, repository_id)` -> `repositories`, `(organization_id, requested_by_user_id)` -> `memberships`, `(organization_id, project_id, source_investigation_id)` -> `investigations`, and `(organization_id, project_id, repository_id, source_snapshot_id)` -> `repository_snapshots`. Paired with `proposal_idempotency_records` (`uq_proposal_idem_actor_op_key`).
+- **Constraints & Triggers**: Check constraints guarantee valid states, 64-char hashes, `canonical_payload_snapshot IS NOT NULL` once submitted, and `approved_payload_sha256 = payload_sha256` when `APPROVED`; PostgreSQL trigger `trg_enforce_action_proposal_immutability` freezes payload and execution fields after leaving `DRAFT`.
 
-### 3.15 `action_logs`
-- **Purpose**: Immutable audit log of every human approval decision and external write execution attempt.
-- **Important Attributes**: `id` (UUID PK), `organization_id` (FK), `approval_request_id` (FK -> `approval_requests.id`), `actor_user_id` (FK -> `users.id`), `event_type` (`approved | rejected | execution_started | execution_succeeded | execution_failed`), `external_reference` (nullable URL/ID, e.g. GitHub issue URL), `details_json` (JSONB), `created_at`.
-- **Relationships**: Belongs to `approval_requests` and references `actor_user_id`.
-- **Ownership**: Owned by parent `organization` (audit trail).
-- **Constraints**: Append-only by application policy (no updates or deletes); `NOT NULL` on `actor_user_id` and `event_type`.
+### 3.15 `proposal_audit_events` *(Implemented; Task 10 Milestone 1)* & `action_logs` *(Pending Execution Milestone)*
+- **Purpose**: `proposal_audit_events` stores the append-only decision lifecycle (`CREATED`, `SUBMITTED`, `APPROVED`, `REJECTED`, `CANCELLED`, `EXPIRED`, `MARKED_STALE`) with `(proposal_id, sequence_no)` ordering, `actor_user_id`, `previous_status`, `new_status`, `payload_sha256`, and sanitized `decision_metadata_json`. Protected at the PostgreSQL level by `trg_prevent_proposal_audit_event_mutation` (`BEFORE UPDATE OR DELETE`).
+- **Future `action_logs`**: Reserved for Milestone 2+ execution auditing (`execution_started | execution_succeeded | execution_failed` + external GitHub reference + executor idempotency keys).
 
 ### 3.16 `evaluation_results`
 - **Purpose**: Persists automated and human evaluation metrics, latency, token usage, and cost per investigation.

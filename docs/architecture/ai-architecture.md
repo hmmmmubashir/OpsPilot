@@ -260,3 +260,13 @@ OpsPilot coordinates specialized investigation roles using **LangGraph `StateGra
 ## 11. Read-Only MCP STDIO Integration (Task 09 — Milestone 3)
 
 OpsPilot exposes read-only project knowledge, OSKE entities/relationships, immutable repository snapshots, and sanitized investigation reports through the official Python MCP SDK (`mcp==2.4.1`) over STDIO (`python -m app.mcp.server`), authenticated via project-scoped SHA-256-hashed personal tokens (`mcp_tokens`). See [`docs/architecture/mcp-integration.md`](mcp-integration.md) for the full tool catalogue, resource bounds, client configuration, and security model.
+
+---
+
+## 12. Human-in-the-Loop Action Governance (Task 10 — Milestone 1)
+
+OpsPilot separates investigation synthesis from external repository mutations using cryptographically bound `ActionProposal` records (`CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, `CREATE_PULL_REQUEST`) anchored to complete `RepositorySnapshot` baselines and validated `InvestigationEvidence` citations (`[E#]`):
+
+- **Proposal-Only Boundary**: No external GitHub write operations execute in Milestone 1; GitHub App permissions remain strictly read-only (`contents: read`, `metadata: read`).
+- **Canonical Payload SHA-256 (`v1.0`)**: Execution-relevant fields (org/project/repo IDs, branch, base commit, snapshot ID, typed file operations sorted by path, findings, evidence snapshots, and PR spec) are normalized (LF, NFC, zero floats, explicit nulls) and SHA-256 hashed. Submitted payloads are frozen in `canonical_payload_snapshot` and verified on every review decision.
+- **Bounded State Machine**: Enforces `DRAFT -> PENDING_APPROVAL -> APPROVED | REJECTED | EXPIRED | CANCELLED | STALE`, `APPROVED -> STALE`, `SELECT ... FOR UPDATE` locking, strict non-self-approval separation of duties, and PostgreSQL trigger-protected `proposal_audit_events`. See [`security-architecture.md`](security-architecture.md) and [`database-design.md`](database-design.md).

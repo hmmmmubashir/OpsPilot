@@ -61,12 +61,14 @@ Mitigations:
 
 ---
 
-## 5. Human-in-the-Loop External Write Controls
+## 5. Human-in-the-Loop Action Governance (`ActionProposal` — Task 10 Milestone 1)
 
-- Agents can only **propose** external write actions (`approval_requests` with `status='pending'`).
-- The **Approval Centre** displays the exact target repository, action type, payload preview, and linked investigation evidence.
-- Execution occurs **only** after an authenticated, authorized user explicitly approves the request, creating an immutable audit trail in `action_logs`.
-- Execution endpoints enforce idempotency so an approved request cannot be executed twice.
+- **State Machine & Submitted Immutability**: Proposals follow strict transitions across `DRAFT`, `PENDING_APPROVAL`, `APPROVED`, `REJECTED`, `EXPIRED`, `CANCELLED`, and `STALE` (`DRAFT` editable; submitted records frozen in both `ApprovalService` and PostgreSQL trigger `trg_enforce_action_proposal_immutability`).
+- **Cryptographic Payload Hash (`payload_schema_version="1.0"`)**: Deterministic UTF-8 canonical JSON covers tenant/repo IDs, branch, commit/snapshot IDs, sorted typed `ProposedFileOperation`s, investigation findings/evidence snapshots, and PR specs without mutable status/timestamps or floats. Approval and rejection require passing `expected_payload_sha256`, re-verifying reconstructed canonical bytes inside `SELECT ... FOR UPDATE`.
+- **Path, Secret & Snapshot Controls**: Enforces POSIX repository-relative paths (rejecting traversal, backslashes, drive letters, `.git/`, `.github/workflows/`, `.env*`, lockfiles, and binaries), `scan_content_for_secrets`, bounded file/diff/total byte limits, and baseline checks against complete `RepositorySnapshot` blob SHAs.
+- **Separation of Duties**: `owner`/`admin`/`member` may create drafts; `owner`/`admin` only may approve or reject; **the requesting user cannot approve their own proposal, even as `owner` or `admin`**. Members may cancel only their own proposals; `viewer` is strictly read-only; MCP tokens (`opmcp_...`) remain read-only and cannot access proposal REST routes.
+- **Append-Only Audit Trail & Concurrency**: `proposal_audit_events` records `CREATED`, `SUBMITTED`, `APPROVED`, `REJECTED`, `CANCELLED`, `EXPIRED`, and `MARKED_STALE` protected against `UPDATE` and direct `DELETE` by PostgreSQL trigger `trg_prevent_proposal_audit_event_mutation`. Concurrent decisions serialize under `SELECT ... FOR UPDATE` + `proposal_idempotency_records`.
+- **GitHub Permissions & Future Executor Safety Contract**: GitHub App permissions stay strictly read-only in Milestone 1 (`contents: read`, `metadata: read`). Future execution must re-verify: `status == APPROVED`, canonical payload SHA-256 match, active org membership/approval validity, matching project-repository ownership, unchanged branch/base commit & expected blob SHAs, active GitHub installation with newly authorized write scopes, and unexecuted execution idempotency key. Any mismatch transitions or blocks execution as `STALE` rather than mutating newer code.
 
 ---
 
