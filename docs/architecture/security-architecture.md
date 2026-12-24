@@ -43,6 +43,8 @@ OpsPilot connects to source repositories, technical documentation, LLM providers
   - Every repository query and hybrid RAG vector/lexical query **must** require `organization_id` (and `project_id` where applicable) extracted from verified auth context—never trusted from arbitrary client body fields alone.
 - **Least Privilege**:
   - GitHub tokens/installations request only minimum required scopes for repository read access and explicit approved write actions.
+- **Scoped Read-Only MCP Credentials (`mcp_tokens`)**:
+  - External STDIO MCP clients authenticate with personal project-scoped tokens (`opmcp_...`) stored strictly as SHA-256 digests (`token_hash`), scoped to read-only capabilities (`knowledge:read`, `oske:read`, `investigations:read`), bounded to 1–90 days TTL, re-checked for active user & `Membership` on every request, and strictly isolated from REST cookie-JWT sessions. See [`mcp-integration.md`](mcp-integration.md).
 
 ---
 

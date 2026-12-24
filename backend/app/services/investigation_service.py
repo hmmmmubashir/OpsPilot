@@ -102,7 +102,7 @@ class InvestigationService:
         db: Session,
         *,
         settings: Settings,
-        celery_client: Celery,
+        celery_client: Celery | None = None,
     ) -> None:
         self._db = db
         self._settings = settings

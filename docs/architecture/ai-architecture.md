@@ -252,3 +252,9 @@ OpsPilot coordinates specialized investigation roles using **LangGraph `StateGra
 ### C. Frontend Workspace & Reconnect Resilience (`frontend/src/features/investigations/`)
 - **Live Stream Hook (`useInvestigationStream.ts`)**: Connects `EventSource(..., { withCredentials: true })` using the highest seen `sequence_no`, deduplicates frames by `sequence_no`, invalidates detail/steps/report TanStack Query caches on arrival, closes cleanly on terminal events, and automatically degrades to bounded `2.5s` polling (`polling` mode) if SSE disconnects repeatedly (>3 errors) or `EventSource` is unavailable.
 - **Report & Evidence UI**: `InvestigationReportView` prioritizes `SUPPORTED` claims before `PARTIALLY SUPPORTED` and `UNSUPPORTED`/`CONTRADICTED` items, separates `observed_facts` from `inferred_explanations`, provides a Raw Canonical Markdown view toggle, and wires clickable `[E#]` citations directly to `EvidenceExplorer` (snippet expand/collapse, Ref/Path copy, commit/snapshot provenance badges, GitHub deep link when `html_url` + commit exist). `FailureRetryBanner` renders honest diagnostics (including `llm_provider_unavailable` without fabricated reports) and respects backend `retryable` + member/owner RBAC.
+
+---
+
+## 11. Read-Only MCP STDIO Integration (Task 09 — Milestone 3)
+
+OpsPilot exposes read-only project knowledge, OSKE entities/relationships, immutable repository snapshots, and sanitized investigation reports through the official Python MCP SDK (`mcp==2.4.1`) over STDIO (`python -m app.mcp.server`), authenticated via project-scoped SHA-256-hashed personal tokens (`mcp_tokens`). See [`docs/architecture/mcp-integration.md`](mcp-integration.md) for the full tool catalogue, resource bounds, client configuration, and security model.
