@@ -51,6 +51,7 @@ from app.repositories.integration_repository import IntegrationRepository
 from app.repositories.oske_repository import OSKERepository, SnapshotManifestEntryInput
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.repository_repository import RepositoryRepository
+from app.services.approval_service import invalidate_superseded_proposals_best_effort
 from app.services.github_token_service import GitHubTokenService
 from app.workers.dispatcher import dispatch_committed_job_best_effort
 
@@ -1155,10 +1156,7 @@ class RepositorySyncExecutor:
                         status=DocumentStatus.EXTRACTED,
                     )
                     current_ver = doc_repo.get_current_version(organization_id, doc.id)
-                    if (
-                        current_ver is not None
-                        and current_ver.content_hash == parsed.content_hash
-                    ):
+                    if current_ver is not None and current_ver.content_hash == parsed.content_hash:
                         resolved_ver = (
                             doc_repo.mark_version_seen_at_commit(
                                 organization_id,
@@ -1280,6 +1278,7 @@ class RepositorySyncExecutor:
             )
             recorded_snapshot_id = snapshot.id
             recorded_snapshot_status = snapshot.status
+            repo_default_branch = repo.default_branch
             repo.index_status = final_repo_status.value
             if final_job_status in {IngestionJobStatus.COMPLETED, IngestionJobStatus.PARTIAL}:
                 repo.last_indexed_commit_sha = branch_head.commit_sha
@@ -1288,6 +1287,17 @@ class RepositorySyncExecutor:
             else:
                 repo.last_error_message = final_error_message
             db.commit()
+
+        if snapshot_status_enum == RepositorySnapshotStatus.COMPLETE:
+            invalidate_superseded_proposals_best_effort(
+                self._session_factory,
+                settings=self._settings,
+                organization_id=organization_id,
+                project_id=project_id,
+                repository_id=repository_id,
+                default_branch=repo_default_branch,
+                commit_sha=branch_head.commit_sha,
+            )
 
         logger.info(
             "Completed repository sync job_id=%s repo_id=%s status=%s snapshot_id=%s "

@@ -25,6 +25,7 @@ from app.models.user import User
 from app.repositories.membership_repository import MembershipRepository
 from app.repositories.organization_repository import OrganizationRepository
 from app.repositories.user_repository import UserRepository
+from app.services.approval_service import ApprovalService
 from app.services.auth_service import AuthService
 from app.services.code_analysis_service import CodeAnalysisService
 from app.services.document_service import DocumentService
@@ -272,6 +273,14 @@ def get_investigation_service(
     )
 
 
+def get_approval_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ApprovalService:
+    """Provide an ApprovalService scoped to the current DB session and settings."""
+    return ApprovalService(db=db, settings=settings)
+
+
 def raise_for_github_api_error(exc: GitHubAPIError) -> None:
     """Convert an upstream GitHubAPIError into a sanitized FastAPI HTTPException."""
     headers = (
@@ -400,6 +409,20 @@ def rate_limit_mcp_tokens(
         scope="mcp_token_manage",
         limit=settings.mcp_token_rate_limit,
         window_seconds=settings.mcp_token_rate_limit_window_seconds,
+    )
+
+
+def rate_limit_approvals(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply Redis-backed rate limiting to action proposal mutations."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="approval_manage",
+        limit=settings.approval_rate_limit,
+        window_seconds=settings.approval_rate_limit_window_seconds,
     )
 
 

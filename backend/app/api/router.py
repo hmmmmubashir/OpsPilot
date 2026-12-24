@@ -2,6 +2,10 @@
 
 from fastapi import APIRouter
 
+from app.api.routes.approvals import (
+    org_approvals_router,
+    project_approvals_router,
+)
 from app.api.routes.auth import router as auth_router
 from app.api.routes.code_structure import code_structure_router
 from app.api.routes.documents import (
@@ -40,3 +44,5 @@ api_router.include_router(knowledge_router)
 api_router.include_router(code_structure_router)
 api_router.include_router(investigations_router)
 api_router.include_router(mcp_tokens_router)
+api_router.include_router(org_approvals_router)
+api_router.include_router(project_approvals_router)
