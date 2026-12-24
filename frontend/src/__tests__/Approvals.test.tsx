@@ -250,8 +250,21 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
       offset: 0,
     });
     vi.spyOn(investigationService, "listRepositorySnapshots").mockResolvedValue({
-      items: [],
-      total: 0,
+      items: [
+        {
+          id: "66666666-6666-6666-6666-666666666666",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          repository_id: REPO_ID,
+          commit_sha: "b".repeat(40),
+          tree_sha: "c".repeat(40),
+          status: "complete",
+          file_count: 12,
+          expected_file_count: 12,
+          created_at: "2026-12-24T12:00:00Z",
+        },
+      ],
+      total: 1,
       limit: 20,
       offset: 0,
     });
@@ -388,7 +401,14 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create & Submit" }));
 
     await waitFor(() => {
-      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(createSpy).toHaveBeenCalledWith(
+        ORG_ID,
+        PROJ_ID,
+        expect.objectContaining({
+          source_snapshot_id: "66666666-6666-6666-6666-666666666666",
+          target_branch: "main",
+        }),
+      );
       expect(submitSpy).toHaveBeenCalledTimes(1);
     });
     unmount();

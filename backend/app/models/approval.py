@@ -123,7 +123,7 @@ class ActionProposal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
                 "repository_snapshots.id",
             ],
             name="fk_action_proposals_org_proj_repo_snapshot",
-            ondelete="SET NULL (source_snapshot_id)",
+            ondelete="CASCADE",
         ),
         UniqueConstraint(
             "organization_id",
@@ -151,6 +151,26 @@ class ActionProposal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(status = 'DRAFT') OR "
             "(canonical_payload_snapshot IS NOT NULL AND submitted_at IS NOT NULL)",
             name="submitted_requires_canonical_snapshot",
+        ),
+        CheckConstraint(
+            "(status = 'DRAFT') OR (source_snapshot_id IS NOT NULL)",
+            name="submitted_requires_snapshot",
+        ),
+        CheckConstraint(
+            "(status NOT IN ('APPROVED', 'REJECTED')) OR (reviewed_at IS NOT NULL)",
+            name="reviewed_requires_timestamp",
+        ),
+        CheckConstraint(
+            "(status IN ('APPROVED', 'STALE')) OR (approved_payload_sha256 IS NULL)",
+            name="approved_hash_only_when_approved_or_stale",
+        ),
+        CheckConstraint(
+            "(status != 'CANCELLED') OR (cancelled_at IS NOT NULL)",
+            name="cancelled_requires_timestamp",
+        ),
+        CheckConstraint(
+            "(status != 'STALE') OR (stale_at IS NOT NULL)",
+            name="stale_requires_timestamp",
         ),
         Index(
             "ix_action_proposals_org_proj_created",

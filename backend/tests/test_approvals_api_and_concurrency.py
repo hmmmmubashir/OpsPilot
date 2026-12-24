@@ -541,6 +541,7 @@ def test_separation_of_duties_rbac_idor_csrf_rate_limit_and_mcp_restriction(
         )
         proj_id = seeded["project_id"]
         repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
         base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
 
         # Owner creates and submits own proposal
@@ -548,10 +549,11 @@ def test_separation_of_duties_rbac_idor_csrf_rate_limit_and_mcp_restriction(
             base_url,
             json={
                 "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
                 "action_type": "CREATE_FILE",
                 "title": "Owner created fix",
                 "description": "Tests self-approval ban",
-                "target_branch": "fix/owner",
+                "target_branch": "main",
                 "base_commit_sha": "a" * 40,
                 "file_operations": [
                     {
@@ -615,6 +617,7 @@ def test_separation_of_duties_rbac_idor_csrf_rate_limit_and_mcp_restriction(
                 base_url,
                 json={
                     "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
                     "action_type": "CREATE_FILE",
                     "title": "Viewer forbidden",
                     "description": "Viewer cannot propose",
@@ -727,10 +730,11 @@ def test_separation_of_duties_rbac_idor_csrf_rate_limit_and_mcp_restriction(
             csrf = _csrf_headers(member_client)
             draft_body = {
                 "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
                 "action_type": "CREATE_FILE",
                 "title": "Rate limit check",
                 "description": "Checks rate limit",
-                "target_branch": "fix/rl",
+                "target_branch": "main",
                 "base_commit_sha": "a" * 40,
                 "file_operations": [
                     {
@@ -1048,10 +1052,22 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
             html_url="https://github.com/acme/conc-repo",
         )
         db.add(repo)
+        db.flush()
+        snapshot = OSKERepository(db).record_snapshot_with_manifest(
+            organization_id=org.id,
+            project_id=proj.id,
+            repository_id=repo.id,
+            commit_sha="a" * 40,
+            tree_sha="9" * 40,
+            status=RepositorySnapshotStatus.COMPLETE,
+            expected_file_count=0,
+            manifest_entries=[],
+        )
         db.commit()
         org_id = org.id
         proj_id = proj.id
         repo_id = repo.id
+        snap_id = snapshot.id
         req_id = requester.id
         adm1_id = admin1.id
         adm2_id = admin2.id
@@ -1070,6 +1086,7 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
                 actor=req_row,
                 payload=ActionProposalCreateRequest(
                     repository_id=repo_id,
+                    source_snapshot_id=snap_id,
                     action_type=ProposalActionType.CREATE_FILE,
                     title=title,
                     description="Concurrency test",
@@ -1205,6 +1222,7 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
             actor=req_row,
             payload=ActionProposalCreateRequest(
                 repository_id=repo_id,
+                source_snapshot_id=snap_id,
                 action_type=ProposalActionType.CREATE_FILE,
                 title="Concurrent submit race",
                 description="Race test",
@@ -1264,3 +1282,471 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
                 ),
                 idempotency_key="key-123",
             )
+
+
+def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) -> None:
+    """Verify strict snapshot baselines, default-branch scope, and terminal replay safety."""
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"snap-own-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"snap-adm-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+
+        seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine,
+            org_id=org_id,
+            owner_id=owner_id,
+            suffix=f"main-{suffix}",
+        )
+        other_seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine,
+            org_id=org_id,
+            owner_id=owner_id,
+            suffix=f"other-{suffix}",
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        base_sha = seeded["commit_sha"]
+        blob_sha = seeded["blob_sha"]
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        # Seed an incomplete snapshot on the same repo and a snapshot entry lacking git_blob_sha
+        with _session_factory(db_engine)() as db:
+            incomplete_snap = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                commit_sha="c" * 40,
+                tree_sha="8" * 40,
+                status=RepositorySnapshotStatus.INCOMPLETE,
+                expected_file_count=1,
+                manifest_entries=[],
+            )
+            incomplete_snap_id = incomplete_snap.id
+
+            # Snapshot + doc version missing git_blob_sha
+            missing_blob_doc = Document(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                source_type=DocumentSourceType.REPO_FILE.value,
+                title="nobob.py",
+                file_path="src/noblob.py",
+                mime_type="text/x-python",
+                language="python",
+                raw_file_sha256=None,
+                status=DocumentStatus.INDEXED.value,
+            )
+            db.add(missing_blob_doc)
+            db.flush()
+            missing_blob_ver = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=missing_blob_doc.id,
+                version_number=1,
+                content_hash="4" * 64,
+                git_blob_sha=None,
+                commit_sha="d" * 40,
+                content_text="x = 1\n",
+                size_bytes=6,
+                line_count=1,
+                is_current=True,
+            )
+            db.add(missing_blob_ver)
+            db.flush()
+            noblob_snap = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                commit_sha="d" * 40,
+                tree_sha="5" * 40,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=missing_blob_doc.id,
+                        document_version_id=missing_blob_ver.id,
+                        file_path="src/noblob.py",
+                        git_blob_sha=None,
+                        language="python",
+                    )
+                ],
+            )
+            noblob_snap_id = noblob_snap.id
+            db.commit()
+
+        # 1. Missing or explicit null source_snapshot_id -> 422
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Missing snapshot",
+                    "description": "Must fail 422",
+                    "target_branch": "main",
+                    "base_commit_sha": base_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/a.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # 2. Incomplete snapshot -> 409; cross-project snapshot -> 404; commit mismatch -> 422
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(incomplete_snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Incomplete snap",
+                    "description": "Reject incomplete",
+                    "target_branch": "main",
+                    "base_commit_sha": "c" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/a.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 409
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(other_seeded["snapshot_id"]),
+                    "action_type": "CREATE_FILE",
+                    "title": "Cross-project snap",
+                    "description": "Reject cross-project",
+                    "target_branch": "main",
+                    "base_commit_sha": other_seeded["commit_sha"],
+                    "file_operations": [
+                        {
+                            "path": "src/a.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 404
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Commit mismatch",
+                    "description": "Reject mismatch",
+                    "target_branch": "main",
+                    "base_commit_sha": "e" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/a.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # 3. Missing manifest file for DELETE_FILE -> 422; missing git_blob_sha -> 422
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "DELETE_FILE",
+                    "title": "Missing target path",
+                    "description": "File absent in manifest",
+                    "target_branch": "main",
+                    "base_commit_sha": base_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/does_not_exist.py",
+                            "operation_type": "DELETE_FILE",
+                            "expected_blob_sha": blob_sha,
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(noblob_snap_id),
+                    "action_type": "MODIFY_FILE",
+                    "title": "Missing git_blob_sha",
+                    "description": "Reject missing manifest blob SHA",
+                    "target_branch": "main",
+                    "base_commit_sha": "d" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/noblob.py",
+                            "operation_type": "MODIFY_FILE",
+                            "expected_blob_sha": "f" * 40,
+                            "proposed_content": "x = 2\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # 4. Branch scope enforcement: non-default branch rejected, invalid PR branches rejected
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Non-default branch",
+                    "description": "Milestone 1 restricts to default branch",
+                    "target_branch": "feature/unsupported",
+                    "base_commit_sha": base_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/a.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_PULL_REQUEST",
+                    "title": "Mismatched PR base",
+                    "description": "PR base must match target_branch",
+                    "target_branch": "main",
+                    "base_commit_sha": base_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/existing.py",
+                            "operation_type": "MODIFY_FILE",
+                            "expected_blob_sha": blob_sha,
+                            "proposed_content": "def verify_token():\n    return False\n",
+                        }
+                    ],
+                    "pull_request": {
+                        "title": "PR fix",
+                        "body": "Body",
+                        "head_branch": "fix/auth",
+                        "base_branch": "develop",
+                        "draft": True,
+                    },
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_PULL_REQUEST",
+                    "title": "Same head and base PR",
+                    "description": "head_branch == base_branch forbidden",
+                    "target_branch": "main",
+                    "base_commit_sha": base_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/existing.py",
+                            "operation_type": "MODIFY_FILE",
+                            "expected_blob_sha": blob_sha,
+                            "proposed_content": "def verify_token():\n    return False\n",
+                        }
+                    ],
+                    "pull_request": {
+                        "title": "PR fix",
+                        "body": "Body",
+                        "head_branch": "main",
+                        "base_branch": "main",
+                        "draft": True,
+                    },
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # Valid default-branch CREATE_PULL_REQUEST works + PATCH source_snapshot_id=null rejected
+        pr_resp = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_PULL_REQUEST",
+                "title": "Valid default-branch PR",
+                "description": "Fixes verify_token",
+                "target_branch": "main",
+                "base_commit_sha": base_sha,
+                "file_operations": [
+                    {
+                        "path": "src/existing.py",
+                        "operation_type": "MODIFY_FILE",
+                        "expected_blob_sha": blob_sha,
+                        "proposed_content": "def verify_token():\n    return False\n",
+                    }
+                ],
+                "pull_request": {
+                    "title": "PR fix",
+                    "body": "Fix verify_token",
+                    "head_branch": "fix/auth",
+                    "base_branch": "main",
+                    "draft": True,
+                },
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert pr_resp.status_code == 201, pr_resp.text
+        pr_id = pr_resp.json()["id"]
+
+        assert (
+            owner_client.patch(
+                f"{base_url}/{pr_id}",
+                json={"source_snapshot_id": None},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # 5. Authoritative re-validation on submit & terminal idempotency replay safety
+        submit_headers = {**_csrf_headers(owner_client), "Idempotency-Key": f"sub-{suffix}"}
+        sub1 = owner_client.post(f"{base_url}/{pr_id}/submit", json={}, headers=submit_headers)
+        assert sub1.status_code == 200
+        sub1_replay = owner_client.post(
+            f"{base_url}/{pr_id}/submit", json={}, headers=submit_headers
+        )
+        assert sub1_replay.status_code == 200
+        assert sub1_replay.json()["payload_sha256"] == sub1.json()["payload_sha256"]
+
+        # Cancel proposal, then replay submit idempotency key -> MUST return 409 Conflict
+        assert (
+            owner_client.post(
+                f"{base_url}/{pr_id}/cancel",
+                json={"reason": "Withdrawn"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 200
+        )
+        assert (
+            owner_client.post(
+                f"{base_url}/{pr_id}/submit", json={}, headers=submit_headers
+            ).status_code
+            == 409
+        )
+
+        # 6. Authoritative validation at submit fails if snapshot becomes incomplete before submit
+        draft2 = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "DELETE_FILE",
+                "title": "Delete existing file",
+                "description": "Tests submit-time baseline re-check",
+                "target_branch": "main",
+                "base_commit_sha": base_sha,
+                "file_operations": [
+                    {
+                        "path": "src/existing.py",
+                        "operation_type": "DELETE_FILE",
+                        "expected_blob_sha": blob_sha,
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        ).json()
+        with _session_factory(db_engine)() as db:
+            snap_row = OSKERepository(db).get_snapshot_by_id(org_id, proj_id, repo_id, snap_id)
+            assert snap_row is not None
+            snap_row.status = RepositorySnapshotStatus.INCOMPLETE.value
+            db.commit()
+        assert (
+            owner_client.post(
+                f"{base_url}/{draft2['id']}/submit",
+                json={},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 409
+        )
+        with _session_factory(db_engine)() as db:
+            snap_row = OSKERepository(db).get_snapshot_by_id(org_id, proj_id, repo_id, snap_id)
+            assert snap_row is not None
+            snap_row.status = RepositorySnapshotStatus.COMPLETE.value
+            db.commit()
+
+        sub2 = owner_client.post(
+            f"{base_url}/{draft2['id']}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub2.status_code == 200
+
+        # 7. Repository default_branch change makes PENDING_APPROVAL proposal fail closed -> STALE
+        with _session_factory(db_engine)() as db:
+            repo_row = db.get(Repository, repo_id)
+            assert repo_row is not None
+            repo_row.default_branch = "trunk"
+            db.commit()
+
+        branch_stale_resp = admin_client.post(
+            f"{base_url}/{draft2['id']}/approve",
+            json={"expected_payload_sha256": sub2.json()["payload_sha256"]},
+            headers=_csrf_headers(admin_client),
+        )
+        assert branch_stale_resp.status_code == 409
+        assert "default branch" in branch_stale_resp.json()["detail"].lower()
+        assert owner_client.get(f"{base_url}/{draft2['id']}").json()["status"] == "STALE"

@@ -263,10 +263,10 @@ OpsPilot exposes read-only project knowledge, OSKE entities/relationships, immut
 
 ---
 
-## 12. Human-in-the-Loop Action Governance (Task 10 — Milestone 1)
+## 12. Human-in-the-Loop Action Governance (Task 10 — Milestones 1 & 1.1)
 
-OpsPilot separates investigation synthesis from external repository mutations using cryptographically bound `ActionProposal` records (`CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, `CREATE_PULL_REQUEST`) anchored to complete `RepositorySnapshot` baselines and validated `InvestigationEvidence` citations (`[E#]`):
+OpsPilot separates investigation synthesis from external repository mutations using cryptographically bound `ActionProposal` records (`CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, `CREATE_PULL_REQUEST`) strictly anchored to `COMPLETE` `RepositorySnapshot` baselines (`git_blob_sha` / absent-file verified), repository default branch scope (`target_branch == repo.default_branch`), and validated `InvestigationEvidence` citations (`[E#]`):
 
-- **Proposal-Only Boundary**: No external GitHub write operations execute in Milestone 1; GitHub App permissions remain strictly read-only (`contents: read`, `metadata: read`).
-- **Canonical Payload SHA-256 (`v1.0`)**: Execution-relevant fields (org/project/repo IDs, branch, base commit, snapshot ID, typed file operations sorted by path, findings, evidence snapshots, and PR spec) are normalized (LF, NFC, zero floats, explicit nulls) and SHA-256 hashed. Submitted payloads are frozen in `canonical_payload_snapshot` and verified on every review decision.
-- **Bounded State Machine**: Enforces `DRAFT -> PENDING_APPROVAL -> APPROVED | REJECTED | EXPIRED | CANCELLED | STALE`, `APPROVED -> STALE`, `SELECT ... FOR UPDATE` locking, strict non-self-approval separation of duties, and PostgreSQL trigger-protected `proposal_audit_events`. See [`security-architecture.md`](security-architecture.md) and [`database-design.md`](database-design.md).
+- **Proposal-Only Boundary & Branch Limitation**: No external GitHub write operations execute in Milestone 1; GitHub App permissions remain strictly read-only (`contents: read`, `metadata: read`). Proposals are restricted to the repository's verified default branch until per-branch snapshots and live branch-head checks are added in future milestones.
+- **Canonical Payload SHA-256 (`v1.0`)**: Execution-relevant fields (org/project/repo IDs, branch, base commit, required snapshot ID, typed file operations sorted by path, findings, evidence snapshots, and PR spec) are normalized (LF, NFC, zero floats, explicit nulls) and SHA-256 hashed. Submitted payloads are frozen in `canonical_payload_snapshot` and verified on every review decision.
+- **Bounded State Machine**: Enforces `DRAFT -> PENDING_APPROVAL | CANCELLED`, `PENDING_APPROVAL -> APPROVED | REJECTED | EXPIRED | CANCELLED | STALE`, `APPROVED -> STALE`, `SELECT ... FOR UPDATE` locking, strict non-self-approval separation of duties, and PostgreSQL trigger-enforced transitions + deferred commit-verified `proposal_audit_events`. See [`security-architecture.md`](security-architecture.md) and [`database-design.md`](database-design.md).

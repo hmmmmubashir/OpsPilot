@@ -219,6 +219,10 @@ def validate_and_normalize_proposal_payload(
         )
         if norm_head == norm_base:
             raise ProposalValidationError("pull_request.head_branch and base_branch must differ.")
+        if norm_base != norm_branch:
+            raise ProposalValidationError(
+                "pull_request.base_branch must match the proposal target_branch."
+            )
         for label, text_val in (
             ("pull_request.title", norm_pr_title),
             ("pull_request.body", norm_pr_body),

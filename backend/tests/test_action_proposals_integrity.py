@@ -7,9 +7,9 @@ from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import delete, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.models.approval import (
@@ -303,7 +303,7 @@ def test_path_secret_float_duplicate_and_size_validation() -> None:
             action_type=ProposalActionType.CREATE_PULL_REQUEST,
             title="Duplicate paths",
             description="Duplicate path check",
-            target_branch="fix/dup",
+            target_branch="main",
             base_commit_sha="a" * 40,
             file_operations=[
                 ProposedFileOperation(
@@ -494,7 +494,7 @@ def test_postgresql_composite_fks_and_append_only_triggers(db_session: Session) 
             )
             db_session.flush()
 
-    # Persist valid submitted proposal + audit event
+    # Persist valid DRAFT proposal + CREATED audit event, then transition to PENDING_APPROVAL
     proposal = ActionProposal(
         organization_id=org_a.id,
         project_id=proj_a.id,
@@ -505,23 +505,47 @@ def test_postgresql_composite_fks_and_append_only_triggers(db_session: Session) 
         action_type=ProposalActionType.CREATE_FILE.value,
         title="Valid proposal",
         description="Safe fix",
-        target_branch="fix/test",
+        target_branch="main",
         base_commit_sha="a" * 40,
         payload_schema_version=PAYLOAD_SCHEMA_VERSION,
         payload_json=stored,
-        canonical_payload_snapshot=canon,
         payload_sha256=digest,
-        status=ProposalStatus.PENDING_APPROVAL.value,
-        submitted_at=datetime.now(UTC),
+        status=ProposalStatus.DRAFT.value,
     )
     db_session.add(proposal)
+    db_session.flush()
+
+    created_event = ProposalAuditEvent(
+        organization_id=org_a.id,
+        project_id=proj_a.id,
+        proposal_id=proposal.id,
+        sequence_no=1,
+        event_type=ProposalAuditEventType.CREATED.value,
+        actor_user_id=user_a.id,
+        previous_status=None,
+        new_status=ProposalStatus.DRAFT.value,
+        payload_sha256=digest,
+        decision_metadata_json={"source": "test"},
+    )
+    db_session.add(created_event)
+    db_session.flush()
+
+    db_session.execute(
+        update(ActionProposal)
+        .where(ActionProposal.id == proposal.id)
+        .values(
+            canonical_payload_snapshot=canon,
+            status=ProposalStatus.PENDING_APPROVAL.value,
+            submitted_at=datetime.now(UTC),
+        )
+    )
     db_session.flush()
 
     audit_event = ProposalAuditEvent(
         organization_id=org_a.id,
         project_id=proj_a.id,
         proposal_id=proposal.id,
-        sequence_no=1,
+        sequence_no=2,
         event_type=ProposalAuditEventType.SUBMITTED.value,
         actor_user_id=user_a.id,
         previous_status=ProposalStatus.DRAFT.value,
@@ -566,3 +590,373 @@ def test_postgresql_composite_fks_and_append_only_triggers(db_session: Session) 
     db_session.execute(text("DELETE FROM projects WHERE id = :pid"), {"pid": proj_a.id})
     db_session.flush()
     assert db_session.get(ActionProposal, proposal_id) is None
+
+
+def test_postgresql_state_transition_audit_and_identity_triggers(db_engine) -> None:
+    """Verify PostgreSQL triggers enforce DAG transitions, metadata, and commit audits."""
+    factory = sessionmaker(
+        bind=db_engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    suffix = uuid.uuid4().hex[:8]
+    created_org_id: uuid.UUID | None = None
+    created_user_ids: list[uuid.UUID] = []
+
+    try:
+        with factory() as db:
+            org = Organization(name=f"Trig Org {suffix}", slug=f"trig-org-{suffix}")
+            requester = User(
+                email=f"trig-req-{suffix}@example.com",
+                password_hash="argon2-test-hash",
+                full_name="Trigger Requester",
+            )
+            reviewer = User(
+                email=f"trig-rev-{suffix}@example.com",
+                password_hash="argon2-test-hash",
+                full_name="Trigger Reviewer",
+            )
+            db.add_all([org, requester, reviewer])
+            db.flush()
+            created_org_id = org.id
+            created_user_ids = [requester.id, reviewer.id]
+
+            db.add_all(
+                [
+                    Membership(
+                        organization_id=org.id,
+                        user_id=requester.id,
+                        role=MembershipRole.MEMBER.value,
+                    ),
+                    Membership(
+                        organization_id=org.id,
+                        user_id=reviewer.id,
+                        role=MembershipRole.ADMIN.value,
+                    ),
+                ]
+            )
+            proj = Project(
+                organization_id=org.id, name=f"Trig Proj {suffix}", slug=f"trig-proj-{suffix}"
+            )
+            db.add(proj)
+            db.flush()
+            repo = Repository(
+                organization_id=org.id,
+                project_id=proj.id,
+                github_repo_id=abs(hash(f"trig-{suffix}")) % 10_000_000 + 2000,
+                owner_name="acme",
+                repo_name=f"trig-repo-{suffix}",
+                full_name=f"acme/trig-repo-{suffix}",
+                default_branch="main",
+                is_private=True,
+                html_url=f"https://github.com/acme/trig-repo-{suffix}",
+            )
+            db.add(repo)
+            db.flush()
+            snapshot = RepositorySnapshot(
+                organization_id=org.id,
+                project_id=proj.id,
+                repository_id=repo.id,
+                commit_sha="a" * 40,
+                tree_sha="b" * 40,
+                status=RepositorySnapshotStatus.COMPLETE.value,
+                file_count=0,
+                expected_file_count=0,
+            )
+            db.add(snapshot)
+            db.flush()
+
+            ops = [
+                ProposedFileOperation(
+                    path="src/new.py",
+                    operation_type="CREATE_FILE",
+                    proposed_content="VALUE = 1\n",
+                )
+            ]
+            stored, canon, digest = compute_canonical_payload_and_hash(
+                organization_id=org.id,
+                project_id=proj.id,
+                repository_id=repo.id,
+                action_type=ProposalActionType.CREATE_FILE,
+                target_branch="main",
+                base_commit_sha="a" * 40,
+                source_snapshot_id=snapshot.id,
+                source_investigation_id=None,
+                finding_ids=[],
+                evidence_references=[],
+                file_operations=ops,
+                pull_request=None,
+            )
+            org_id, proj_id, repo_id, snap_id = org.id, proj.id, repo.id, snapshot.id
+            req_id, rev_id = requester.id, reviewer.id
+            db.commit()
+
+        # 1. Deferred constraint trigger MUST abort COMMIT if DRAFT lacks a CREATED audit event
+        unaudited_id = uuid.uuid4()
+        with pytest.raises(Exception, match="missing CREATED audit event"):
+            with factory() as db:
+                db.add(
+                    ActionProposal(
+                        id=unaudited_id,
+                        organization_id=org_id,
+                        project_id=proj_id,
+                        repository_id=repo_id,
+                        requested_by_user_id=req_id,
+                        source_snapshot_id=snap_id,
+                        action_type=ProposalActionType.CREATE_FILE.value,
+                        title="Unaudited insert",
+                        description="Should roll back on commit",
+                        target_branch="main",
+                        base_commit_sha="a" * 40,
+                        payload_schema_version=PAYLOAD_SCHEMA_VERSION,
+                        payload_json=stored,
+                        payload_sha256=digest,
+                        status=ProposalStatus.DRAFT.value,
+                    )
+                )
+                db.commit()
+
+        with factory() as db:
+            assert db.get(ActionProposal, unaudited_id) is None
+
+        # 2. Direct INSERT in non-DRAFT status is rejected immediately
+        with pytest.raises(Exception, match="must be inserted in DRAFT state"):
+            with factory() as db:
+                db.add(
+                    ActionProposal(
+                        organization_id=org_id,
+                        project_id=proj_id,
+                        repository_id=repo_id,
+                        requested_by_user_id=req_id,
+                        source_snapshot_id=snap_id,
+                        action_type=ProposalActionType.CREATE_FILE.value,
+                        title="Direct approved insert",
+                        description="Must fail",
+                        target_branch="main",
+                        base_commit_sha="a" * 40,
+                        payload_schema_version=PAYLOAD_SCHEMA_VERSION,
+                        payload_json=stored,
+                        canonical_payload_snapshot=canon,
+                        payload_sha256=digest,
+                        status=ProposalStatus.APPROVED.value,
+                        submitted_at=datetime.now(UTC),
+                        reviewed_by_user_id=rev_id,
+                        reviewed_at=datetime.now(UTC),
+                        approved_payload_sha256=digest,
+                    )
+                )
+                db.flush()
+
+        # 3. Create valid DRAFT + CREATED audit event and commit
+        with factory() as db:
+            p = ActionProposal(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                requested_by_user_id=req_id,
+                source_snapshot_id=snap_id,
+                action_type=ProposalActionType.CREATE_FILE.value,
+                title="Trigger test proposal",
+                description="Lifecycle trigger test",
+                target_branch="main",
+                base_commit_sha="a" * 40,
+                payload_schema_version=PAYLOAD_SCHEMA_VERSION,
+                payload_json=stored,
+                payload_sha256=digest,
+                status=ProposalStatus.DRAFT.value,
+            )
+            db.add(p)
+            db.flush()
+            db.add(
+                ProposalAuditEvent(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    proposal_id=p.id,
+                    sequence_no=1,
+                    event_type=ProposalAuditEventType.CREATED.value,
+                    actor_user_id=req_id,
+                    previous_status=None,
+                    new_status=ProposalStatus.DRAFT.value,
+                    payload_sha256=digest,
+                    decision_metadata_json={"source": "test"},
+                )
+            )
+            db.commit()
+            prop_id = p.id
+
+        # 4. Invalid status transition DRAFT -> APPROVED is rejected
+        with pytest.raises(Exception, match="Invalid action_proposals status transition"):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(
+                        status=ProposalStatus.APPROVED.value,
+                        reviewed_by_user_id=rev_id,
+                        reviewed_at=datetime.now(UTC),
+                        approved_payload_sha256=digest,
+                    )
+                )
+                db.flush()
+
+        # 5. Modifying requested_by_user_id while membership exists is rejected (even in DRAFT)
+        with pytest.raises(Exception, match="requested_by_user_id is immutable"):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(requested_by_user_id=rev_id)
+                )
+                db.flush()
+
+        # 6. Transition DRAFT -> PENDING_APPROVAL WITHOUT audit event is aborted at COMMIT
+        with pytest.raises(Exception, match="lacks matching SUBMITTED audit event"):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(
+                        canonical_payload_snapshot=canon,
+                        status=ProposalStatus.PENDING_APPROVAL.value,
+                        submitted_at=datetime.now(UTC),
+                    )
+                )
+                db.commit()
+
+        # Verify status remained DRAFT after rollback
+        with factory() as db:
+            row = db.get(ActionProposal, prop_id)
+            assert row is not None
+            assert row.status == ProposalStatus.DRAFT.value
+
+        # 7. Valid DRAFT -> PENDING_APPROVAL WITH SUBMITTED audit event commits cleanly
+        with factory() as db:
+            db.execute(
+                update(ActionProposal)
+                .where(ActionProposal.id == prop_id)
+                .values(
+                    canonical_payload_snapshot=canon,
+                    status=ProposalStatus.PENDING_APPROVAL.value,
+                    submitted_at=datetime.now(UTC),
+                )
+            )
+            db.add(
+                ProposalAuditEvent(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    proposal_id=prop_id,
+                    sequence_no=2,
+                    event_type=ProposalAuditEventType.SUBMITTED.value,
+                    actor_user_id=req_id,
+                    previous_status=ProposalStatus.DRAFT.value,
+                    new_status=ProposalStatus.PENDING_APPROVAL.value,
+                    payload_sha256=digest,
+                    decision_metadata_json={},
+                )
+            )
+            db.commit()
+
+        # 8. Self-approval at SQL layer is rejected; missing reviewer metadata is rejected
+        with pytest.raises(Exception, match="Self-approval"):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(
+                        status=ProposalStatus.APPROVED.value,
+                        reviewed_by_user_id=req_id,
+                        reviewed_at=datetime.now(UTC),
+                        approved_payload_sha256=digest,
+                    )
+                )
+                db.flush()
+
+        with pytest.raises(
+            Exception, match="reviewed_by_user_id|check_constraint|ck_action_proposals"
+        ):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(
+                        status=ProposalStatus.APPROVED.value,
+                        reviewed_by_user_id=None,
+                        reviewed_at=datetime.now(UTC),
+                        approved_payload_sha256=digest,
+                    )
+                )
+                db.flush()
+
+        # 9. Valid PENDING_APPROVAL -> APPROVED with audit event commits cleanly
+        with factory() as db:
+            db.execute(
+                update(ActionProposal)
+                .where(ActionProposal.id == prop_id)
+                .values(
+                    status=ProposalStatus.APPROVED.value,
+                    reviewed_by_user_id=rev_id,
+                    reviewed_at=datetime.now(UTC),
+                    approved_payload_sha256=digest,
+                )
+            )
+            db.add(
+                ProposalAuditEvent(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    proposal_id=prop_id,
+                    sequence_no=3,
+                    event_type=ProposalAuditEventType.APPROVED.value,
+                    actor_user_id=rev_id,
+                    previous_status=ProposalStatus.PENDING_APPROVAL.value,
+                    new_status=ProposalStatus.APPROVED.value,
+                    payload_sha256=digest,
+                    decision_metadata_json={},
+                )
+            )
+            db.commit()
+
+        # 10. Terminal transition APPROVED -> REJECTED is rejected
+        with pytest.raises(Exception, match="Invalid action_proposals status transition"):
+            with factory() as db:
+                db.execute(
+                    update(ActionProposal)
+                    .where(ActionProposal.id == prop_id)
+                    .values(
+                        status=ProposalStatus.REJECTED.value,
+                        approved_payload_sha256=None,
+                    )
+                )
+                db.flush()
+
+        # 11. Deleting requester's Membership cascades requested_by_user_id -> NULL cleanly
+        with factory() as db:
+            db.execute(
+                delete(Membership).where(
+                    Membership.organization_id == org_id,
+                    Membership.user_id == req_id,
+                )
+            )
+            db.commit()
+        with factory() as db:
+            row = db.get(ActionProposal, prop_id)
+            assert row is not None
+            assert row.requested_by_user_id is None
+
+        # 12. Deleting Organization cascades ActionProposals, Snapshots, and AuditEvents cleanly
+        with factory() as db:
+            db.execute(delete(Organization).where(Organization.id == org_id))
+            db.commit()
+            created_org_id = None
+        with factory() as db:
+            assert db.get(ActionProposal, prop_id) is None
+            assert (
+                db.scalars(
+                    select(ProposalAuditEvent).where(ProposalAuditEvent.proposal_id == prop_id)
+                ).all()
+                == []
+            )
+    finally:
+        with factory() as cleanup_db:
+            if created_org_id is not None:
+                cleanup_db.execute(delete(Organization).where(Organization.id == created_org_id))
+            if created_user_ids:
+                cleanup_db.execute(delete(User).where(User.id.in_(created_user_ids)))
+            cleanup_db.commit()

@@ -129,13 +129,13 @@ class EvidenceReferenceSnapshot(BaseModel):
 
 
 class ActionProposalCreateRequest(BaseModel):
-    """Create a DRAFT ActionProposal scoped to a project repository."""
+    """Create a DRAFT ActionProposal anchored to a complete RepositorySnapshot."""
 
     model_config = ConfigDict(extra="forbid")
 
     repository_id: uuid.UUID
     source_investigation_id: uuid.UUID | None = None
-    source_snapshot_id: uuid.UUID | None = None
+    source_snapshot_id: uuid.UUID
     action_type: ProposalActionType
     title: str = Field(min_length=3, max_length=200)
     description: str = Field(min_length=1, max_length=8000)
@@ -165,6 +165,13 @@ class ActionProposalUpdateRequest(BaseModel):
     pull_request: PullRequestProposalSpec | None = None
     finding_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     evidence_ids: list[uuid.UUID] | None = Field(default=None, max_length=40)
+
+    @model_validator(mode="after")
+    def validate_non_null_snapshot_if_provided(self) -> ActionProposalUpdateRequest:
+        """Disallow clearing source_snapshot_id to null once explicitly set."""
+        if "source_snapshot_id" in self.model_fields_set and self.source_snapshot_id is None:
+            raise ValueError("source_snapshot_id cannot be cleared to null.")
+        return self
 
 
 class ActionProposalSubmitRequest(BaseModel):

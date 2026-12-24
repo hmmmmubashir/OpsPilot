@@ -158,7 +158,7 @@ export interface ProposalListParams {
 export interface ActionProposalCreatePayload {
   repository_id: string;
   source_investigation_id?: string | null;
-  source_snapshot_id?: string | null;
+  source_snapshot_id: string;
   action_type: ProposalActionType;
   title: string;
   description: string;

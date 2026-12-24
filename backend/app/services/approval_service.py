@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.models.approval import (
+    TERMINAL_PROPOSAL_STATUSES,
     ActionProposal,
     ProposalActionType,
     ProposalAuditEvent,
@@ -47,6 +48,7 @@ from app.services.proposal_integrity import (
     ProposalValidationError,
     compute_canonical_payload_and_hash,
     validate_and_normalize_proposal_payload,
+    validate_branch_name,
     verify_proposal_payload_integrity,
 )
 
@@ -171,6 +173,46 @@ class ApprovalService:
         ).all()
         return {snap_file.file_path: (snap_file, doc_ver) for snap_file, _, doc_ver in rows}
 
+    def _validate_branch_scope(
+        self,
+        *,
+        repo: Repository,
+        action_type: ProposalActionType,
+        target_branch: str,
+        pull_request: PullRequestProposalSpec | None,
+    ) -> str:
+        """Restrict Milestone 1 proposals strictly to the repository's verified default branch."""
+        try:
+            default_branch = validate_branch_name(
+                repo.default_branch, field_name="repository.default_branch"
+            )
+            norm_target = validate_branch_name(target_branch, field_name="target_branch")
+        except ProposalValidationError as exc:
+            raise ApprovalValidationError(str(exc)) from exc
+
+        if norm_target != default_branch:
+            raise ApprovalValidationError(
+                f"Milestone 1 restricts proposals to repository default branch '{default_branch}'; "
+                f"non-default branch '{norm_target}' is not supported without "
+                "branch-specific snapshots."
+            )
+
+        if action_type == ProposalActionType.CREATE_PULL_REQUEST:
+            if pull_request is None:
+                raise ApprovalValidationError(
+                    "CREATE_PULL_REQUEST proposals require pull_request metadata."
+                )
+            if pull_request.base_branch != norm_target:
+                raise ApprovalValidationError(
+                    f"pull_request.base_branch must equal verified default branch '{norm_target}'."
+                )
+            if pull_request.head_branch == pull_request.base_branch:
+                raise ApprovalValidationError(
+                    "pull_request.head_branch and pull_request.base_branch must differ."
+                )
+
+        return norm_target
+
     def _validate_snapshot_and_file_baselines(
         self,
         *,
@@ -180,9 +222,11 @@ class ApprovalService:
         source_snapshot_id: uuid.UUID | None,
         base_commit_sha: str,
         file_operations: list[ProposedFileOperation],
-    ) -> RepositorySnapshot | None:
+    ) -> RepositorySnapshot:
         if source_snapshot_id is None:
-            return None
+            raise ApprovalValidationError(
+                "A verified complete repository snapshot (source_snapshot_id) is required."
+            )
 
         snapshot = self._oske.get_snapshot_by_id(
             organization_id,
@@ -382,6 +426,12 @@ class ApprovalService:
         except ProposalValidationError as exc:
             raise ApprovalValidationError(str(exc)) from exc
 
+        norm_branch = self._validate_branch_scope(
+            repo=repo,
+            action_type=payload.action_type,
+            target_branch=norm_branch,
+            pull_request=norm_pr,
+        )
         self._validate_snapshot_and_file_baselines(
             organization_id=organization.id,
             project_id=project_id,
@@ -522,6 +572,10 @@ class ApprovalService:
                 if "source_snapshot_id" in fields_set
                 else proposal.source_snapshot_id
             )
+            if next_snapshot_id is None:
+                raise ApprovalValidationError(
+                    "A verified complete repository snapshot (source_snapshot_id) is required."
+                )
             next_investigation_id = (
                 payload.source_investigation_id
                 if "source_investigation_id" in fields_set
@@ -577,6 +631,17 @@ class ApprovalService:
             except ProposalValidationError as exc:
                 raise ApprovalValidationError(str(exc)) from exc
 
+            repo = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                proposal.repository_id,
+            )
+            norm_branch = self._validate_branch_scope(
+                repo=repo,
+                action_type=next_action_type,
+                target_branch=norm_branch,
+                pull_request=norm_pr,
+            )
             self._validate_snapshot_and_file_baselines(
                 organization_id=organization.id,
                 project_id=project_id,
@@ -680,6 +745,19 @@ class ApprovalService:
                         raise ApprovalConflictError(
                             "Idempotency-Key was already used with different submission settings."
                         )
+                    integrity = verify_proposal_payload_integrity(proposal)
+                    if not integrity.valid:
+                        raise ApprovalConflictError(
+                            integrity.reason or "Payload integrity verification failed."
+                        )
+                    if (
+                        proposal.status != existing_idem.recorded_status
+                        and proposal.status in TERMINAL_PROPOSAL_STATUSES
+                    ):
+                        raise ApprovalConflictError(
+                            f"Proposal has since transitioned to '{proposal.status}' "
+                            "and cannot replay submit."
+                        )
                     self._db.rollback()
                     return proposal
 
@@ -704,6 +782,17 @@ class ApprovalService:
                 uuid.UUID(str(ev["evidence_id"])) for ev in raw.get("evidence_references", [])
             ]
 
+            repo = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                proposal.repository_id,
+            )
+            self._validate_branch_scope(
+                repo=repo,
+                action_type=ProposalActionType(proposal.action_type),
+                target_branch=proposal.target_branch,
+                pull_request=pr,
+            )
             self._validate_snapshot_and_file_baselines(
                 organization_id=organization.id,
                 project_id=project_id,
@@ -787,7 +876,10 @@ class ApprovalService:
         if repo is None:
             return "Target repository is no longer connected to the project."
         if repo.default_branch != proposal.target_branch:
-            return None
+            return (
+                f"Proposal target branch '{proposal.target_branch}' does not match "
+                f"repository default branch '{repo.default_branch}'."
+            )
 
         latest_complete = self._oske.get_latest_snapshot(
             proposal.organization_id,
@@ -1004,15 +1096,35 @@ class ApprovalService:
                         raise ApprovalConflictError(
                             "Idempotency-Key was reused with different decision parameters."
                         )
+                    integrity = verify_proposal_payload_integrity(proposal)
+                    if not integrity.valid:
+                        raise ApprovalConflictError(
+                            integrity.reason or "Proposal cryptographic payload integrity failed."
+                        )
+                    if (
+                        proposal.status != existing_idem.recorded_status
+                        and proposal.status in TERMINAL_PROPOSAL_STATUSES
+                    ):
+                        raise ApprovalConflictError(
+                            f"Proposal has since transitioned to '{proposal.status}' "
+                            f"and cannot replay '{operation}'."
+                        )
                     self._db.rollback()
                     return proposal
 
             # 5. Handle already-decided proposals cleanly (idempotent same reviewer vs conflict).
             if proposal.status == decision.value:
-                if (
-                    proposal.reviewed_by_user_id == actor.id
-                    and proposal.payload_sha256 == expected_sha
-                ):
+                hash_matches = (
+                    proposal.approved_payload_sha256 == expected_sha
+                    if decision == ProposalStatus.APPROVED
+                    else proposal.payload_sha256 == expected_sha
+                )
+                if proposal.reviewed_by_user_id == actor.id and hash_matches:
+                    integrity = verify_proposal_payload_integrity(proposal)
+                    if not integrity.valid:
+                        raise ApprovalConflictError(
+                            integrity.reason or "Proposal cryptographic payload integrity failed."
+                        )
                     self._db.rollback()
                     return proposal
                 raise ApprovalConflictError(
@@ -1155,6 +1267,14 @@ class ApprovalService:
                     if existing_idem.request_digest != req_digest:
                         raise ApprovalConflictError(
                             "Idempotency-Key was reused with a different cancellation reason."
+                        )
+                    if (
+                        proposal.status != existing_idem.recorded_status
+                        and proposal.status != ProposalStatus.CANCELLED.value
+                    ):
+                        raise ApprovalConflictError(
+                            f"Proposal has since transitioned to '{proposal.status}' "
+                            "and cannot replay cancel."
                         )
                     self._db.rollback()
                     return proposal

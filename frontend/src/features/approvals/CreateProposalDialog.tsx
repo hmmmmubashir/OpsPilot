@@ -61,6 +61,7 @@ export function CreateProposalDialog({
 
   const reposQuery = useProjectRepositories(orgId, projectId || undefined, { limit: 100 });
   const repositories = reposQuery.data?.items ?? [];
+  const selectedRepo = repositories.find((r) => r.id === repositoryId) ?? null;
 
   const snapshotsQuery = useRepositorySnapshots(
     orgId,
@@ -83,12 +84,31 @@ export function CreateProposalDialog({
     if (repositories.length > 0 && !repositories.some((r) => r.id === repositoryId)) {
       const first = repositories[0];
       setRepositoryId(first.id);
+      setSnapshotId("");
       setTargetBranch(first.default_branch || "main");
-      if (first.last_indexed_commit_sha) {
-        setBaseCommitSha(first.last_indexed_commit_sha);
-      }
+      setBaseCommitSha(first.last_indexed_commit_sha || "");
     }
   }, [repositories, repositoryId]);
+
+  useEffect(() => {
+    if (selectedRepo) {
+      setTargetBranch(selectedRepo.default_branch || "main");
+    }
+  }, [selectedRepo]);
+
+  useEffect(() => {
+    if (completeSnapshots.length === 0) {
+      if (snapshotId) {
+        setSnapshotId("");
+      }
+      return;
+    }
+    if (!completeSnapshots.some((s) => s.id === snapshotId)) {
+      const latest = completeSnapshots[0];
+      setSnapshotId(latest.id);
+      setBaseCommitSha(latest.commit_sha);
+    }
+  }, [completeSnapshots, snapshotId]);
 
   const handleSnapshotChange = (nextSnapId: string) => {
     setSnapshotId(nextSnapId);
@@ -118,6 +138,12 @@ export function CreateProposalDialog({
       setFormError("Select a project and connected repository.");
       return;
     }
+    if (!snapshotId) {
+      setFormError(
+        "A verified complete repository snapshot is required to anchor a proposal.",
+      );
+      return;
+    }
 
     const opType =
       actionType === "CREATE_PULL_REQUEST" ? "MODIFY_FILE" : actionType;
@@ -128,7 +154,7 @@ export function CreateProposalDialog({
         autoSubmit,
         payload: {
           repository_id: repositoryId,
-          source_snapshot_id: snapshotId || null,
+          source_snapshot_id: snapshotId,
           action_type: actionType,
           title: title.trim(),
           description: description.trim(),
@@ -253,20 +279,24 @@ export function CreateProposalDialog({
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Baseline Complete Snapshot (Optional)
+                Baseline Complete Snapshot
               </label>
               <select
                 aria-label="Baseline snapshot"
                 value={snapshotId}
                 onChange={(e) => handleSnapshotChange(e.target.value)}
+                required
                 className="h-9 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
               >
-                <option value="">Unpinned (explicit commit SHA)</option>
-                {completeSnapshots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.commit_sha.slice(0, 8)} ({s.file_count} files)
-                  </option>
-                ))}
+                {completeSnapshots.length === 0 ? (
+                  <option value="">No complete snapshots available</option>
+                ) : (
+                  completeSnapshots.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.commit_sha.slice(0, 8)} ({s.file_count} files)
+                    </option>
+                  ))
+                )}
               </select>
             </div>
           </div>
@@ -274,14 +304,19 @@ export function CreateProposalDialog({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Target Branch
+                Target Branch (Default Branch Only)
               </label>
               <Input
                 value={targetBranch}
-                onChange={(e) => setTargetBranch(e.target.value)}
+                readOnly
+                aria-label="Target branch"
                 placeholder="main"
+                className="bg-[var(--bg-canvas)] text-[var(--text-secondary)]"
                 required
               />
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Milestone 1 restricts proposals to the repository default branch.
+              </p>
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
@@ -440,7 +475,10 @@ export function CreateProposalDialog({
             >
               Cancel
             </Button>
-            <Button type="submit" disabled={createMutation.isPending || !repositoryId}>
+            <Button
+              type="submit"
+              disabled={createMutation.isPending || !repositoryId || !snapshotId}
+            >
               {createMutation.isPending ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />

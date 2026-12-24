@@ -94,10 +94,10 @@ workers/ ──> services/, ai/, integrations/, db/
 4. Celery worker executes the bounded LangGraph state machine (`validate_request` -> `planner` -> `researcher` -> `hypothesis_analyst` -> `evidence_verifier` -> `report_composer`), persisting `investigation_agent_steps`, `investigation_evidence`, `investigation_findings`, and sanitized `investigation_events`.
 5. Frontend renders live stage transitions, retrieved evidence citations (`[E#]`), and structured findings in real time.
 
-### C. Action Proposal & Approval Governance Flow *(Task 10 — Milestone 1)*
-1. Authorized users (`owner`/`admin`/`member`) create a `DRAFT` `ActionProposal` scoped to a project repository (optionally anchored to a `COMPLETE` `RepositorySnapshot` and validated investigation finding/evidence references), edit as needed, and submit (`DRAFT -> PENDING_APPROVAL`) to lock `canonical_payload_snapshot` and `payload_sha256`.
+### C. Action Proposal & Approval Governance Flow *(Task 10 — Milestones 1 & 1.1)*
+1. Authorized users (`owner`/`admin`/`member`) create a `DRAFT` `ActionProposal` scoped to a project repository's verified `default_branch` and anchored to a required `COMPLETE` `RepositorySnapshot` (verifying `base_commit_sha`, `expected_blob_sha` / absent-file rules, and optional validated investigation finding/evidence references), edit as needed, and submit (`DRAFT -> PENDING_APPROVAL`) with authoritative baseline re-validation to lock `canonical_payload_snapshot` and `payload_sha256`.
 2. Organization `owner` or `admin` reviewers (excluding the requester under separation of duties) inspect the diffs, SHA-256 hash, and evidence references in the Approval Centre, and approve or reject bound to `expected_payload_sha256` under `SELECT ... FOR UPDATE`.
-3. Repository sync invalidates active conflicting proposals to `STALE`, and every transition writes to the trigger-protected `proposal_audit_events` log. **External GitHub write execution (`action_logs`) remains disabled in Milestone 1.**
+3. Repository sync (or default branch drift) invalidates active conflicting proposals to `STALE`, and every insert and status transition is verified at `COMMIT` against trigger-protected `proposal_audit_events`. **External GitHub write execution (`action_logs`) remains disabled in Milestone 1.**
 
 ---
 
