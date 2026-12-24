@@ -1,0 +1,304 @@
+"""Pydantic v2 request, response, and typed action payload schemas for Task 10 approvals."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.models.approval import (
+    ProposalActionType,
+    ProposalAuditEventType,
+    ProposalStatus,
+)
+
+
+def _check_no_floats(value: object, *, field_name: str = "payload") -> None:
+    if isinstance(value, float):
+        raise ValueError(
+            f"Floating-point values are prohibited in {field_name} for canonical hashing."
+        )
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _check_no_floats(v, field_name=f"{field_name}.{k}")
+    elif isinstance(value, list | tuple):
+        for idx, item in enumerate(value):
+            _check_no_floats(item, field_name=f"{field_name}[{idx}]")
+
+
+class FileOperationSourceMetadata(BaseModel):
+    """Typed non-arbitrary provenance metadata for a single proposed file operation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str | None = Field(default=None, max_length=300)
+    language: str | None = Field(default=None, max_length=64)
+    finding_ref: uuid.UUID | None = None
+    evidence_refs: list[str] = Field(default_factory=list, max_length=16)
+
+
+class ProposedFileOperation(BaseModel):
+    """Strongly typed representation of a proposed file change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=512)
+    operation_type: Literal["CREATE_FILE", "MODIFY_FILE", "DELETE_FILE"]
+    expected_blob_sha: str | None = Field(default=None, max_length=64)
+    proposed_content: str | None = Field(default=None)
+    unified_diff: str | None = Field(default=None)
+    encoding: Literal["utf-8"] = "utf-8"
+    source_metadata: FileOperationSourceMetadata = Field(
+        default_factory=FileOperationSourceMetadata
+    )
+
+    @model_validator(mode="after")
+    def validate_operation_contract(self) -> ProposedFileOperation:
+        """Enforce type-specific invariants without accepting untyped dictionaries."""
+        _check_no_floats(self.model_dump(mode="python"), field_name="file_operation")
+
+        if self.operation_type == "CREATE_FILE":
+            if self.expected_blob_sha is not None and self.expected_blob_sha.strip():
+                raise ValueError("CREATE_FILE operations must not specify expected_blob_sha.")
+            self.expected_blob_sha = None
+            if self.proposed_content is None:
+                raise ValueError("CREATE_FILE operations require proposed_content.")
+        elif self.operation_type == "MODIFY_FILE":
+            if not self.expected_blob_sha or not self.expected_blob_sha.strip():
+                raise ValueError("MODIFY_FILE operations require expected_blob_sha.")
+            if self.proposed_content is None and self.unified_diff is None:
+                raise ValueError("MODIFY_FILE operations require proposed_content or unified_diff.")
+        elif self.operation_type == "DELETE_FILE":
+            if not self.expected_blob_sha or not self.expected_blob_sha.strip():
+                raise ValueError("DELETE_FILE operations require expected_blob_sha.")
+            if self.proposed_content is not None:
+                raise ValueError("DELETE_FILE operations must not carry proposed_content.")
+
+        cleaned_refs = sorted(
+            {ref.strip().upper() for ref in self.source_metadata.evidence_refs if ref.strip()}
+        )
+        self.source_metadata = FileOperationSourceMetadata(
+            summary=self.source_metadata.summary.strip() if self.source_metadata.summary else None,
+            language=(
+                self.source_metadata.language.strip().lower()
+                if self.source_metadata.language
+                else None
+            ),
+            finding_ref=self.source_metadata.finding_ref,
+            evidence_refs=cleaned_refs,
+        )
+        return self
+
+
+class PullRequestProposalSpec(BaseModel):
+    """Typed pull-request proposal metadata (never executed in Milestone 1)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=3, max_length=200)
+    body: str = Field(min_length=1, max_length=8000)
+    head_branch: str = Field(min_length=1, max_length=255)
+    base_branch: str = Field(min_length=1, max_length=255)
+    draft: bool = True
+
+    @model_validator(mode="after")
+    def validate_branches(self) -> PullRequestProposalSpec:
+        if self.head_branch.strip() == self.base_branch.strip():
+            raise ValueError("head_branch and base_branch must differ.")
+        return self
+
+
+class EvidenceReferenceSnapshot(BaseModel):
+    """Authoritative server-resolved investigation evidence citation attached to a proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: uuid.UUID
+    evidence_ref: str = Field(min_length=2, max_length=16)
+    document_id: uuid.UUID
+    document_version_id: uuid.UUID
+    repository_id: uuid.UUID | None = None
+    repository_snapshot_id: uuid.UUID | None = None
+    file_path: str = Field(min_length=1, max_length=1024)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    git_blob_sha: str | None = Field(default=None, max_length=64)
+
+
+class ActionProposalCreateRequest(BaseModel):
+    """Create a DRAFT ActionProposal scoped to a project repository."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository_id: uuid.UUID
+    source_investigation_id: uuid.UUID | None = None
+    source_snapshot_id: uuid.UUID | None = None
+    action_type: ProposalActionType
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(min_length=1, max_length=8000)
+    target_branch: str = Field(min_length=1, max_length=255)
+    base_commit_sha: str = Field(min_length=7, max_length=64)
+    file_operations: list[ProposedFileOperation] = Field(min_length=1, max_length=20)
+    pull_request: PullRequestProposalSpec | None = None
+    finding_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
+    evidence_ids: list[uuid.UUID] = Field(default_factory=list, max_length=40)
+
+
+class ActionProposalUpdateRequest(BaseModel):
+    """Edit an existing DRAFT ActionProposal (rejected once submitted)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_investigation_id: uuid.UUID | None = None
+    source_snapshot_id: uuid.UUID | None = None
+    action_type: ProposalActionType | None = None
+    title: str | None = Field(default=None, min_length=3, max_length=200)
+    description: str | None = Field(default=None, min_length=1, max_length=8000)
+    target_branch: str | None = Field(default=None, min_length=1, max_length=255)
+    base_commit_sha: str | None = Field(default=None, min_length=7, max_length=64)
+    file_operations: list[ProposedFileOperation] | None = Field(
+        default=None, min_length=1, max_length=20
+    )
+    pull_request: PullRequestProposalSpec | None = None
+    finding_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
+    evidence_ids: list[uuid.UUID] | None = Field(default=None, max_length=40)
+
+
+class ActionProposalSubmitRequest(BaseModel):
+    """Submit a DRAFT proposal for human approval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_hours: int | None = Field(default=None, ge=1, le=720)
+
+
+class ActionProposalDecisionRequest(BaseModel):
+    """Explicit human approval or rejection bound to the exact reviewed payload SHA-256."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_payload_sha256: str = Field(min_length=64, max_length=64)
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class ActionProposalCancelRequest(BaseModel):
+    """Cancel a DRAFT or PENDING_APPROVAL proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ActionProposalMarkStaleRequest(BaseModel):
+    """Explicitly mark a pending or approved-unexecuted proposal as STALE."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class ActionProposalCountsResponse(BaseModel):
+    """Summary counts of proposed file modifications for review queues."""
+
+    added: int = 0
+    modified: int = 0
+    deleted: int = 0
+    total_operations: int = 0
+
+
+class ActionProposalResponse(BaseModel):
+    """Summary/list representation of an ActionProposal."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    repository_id: uuid.UUID
+    repository_full_name: str | None = None
+    requested_by_user_id: uuid.UUID | None = None
+    requester_email: str | None = None
+    requester_full_name: str | None = None
+    source_investigation_id: uuid.UUID | None = None
+    source_snapshot_id: uuid.UUID | None = None
+    action_type: ProposalActionType
+    title: str
+    description: str
+    target_branch: str
+    base_commit_sha: str
+    payload_schema_version: str
+    payload_sha256: str
+    status: ProposalStatus
+    submitted_at: datetime | None = None
+    expires_at: datetime | None = None
+    reviewed_by_user_id: uuid.UUID | None = None
+    reviewer_email: str | None = None
+    reviewed_at: datetime | None = None
+    decision_comment: str | None = None
+    approved_payload_sha256: str | None = None
+    cancelled_by_user_id: uuid.UUID | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    stale_at: datetime | None = None
+    stale_reason: str | None = None
+    execution_status: str = "NOT_EXECUTED"
+    integrity_verified: bool
+    file_counts: ActionProposalCountsResponse
+    created_at: datetime
+    updated_at: datetime
+
+
+class ActionProposalDetailResponse(ActionProposalResponse):
+    """Detailed proposal inspection payload including typed operations & verified evidence."""
+
+    file_operations: list[ProposedFileOperation]
+    pull_request: PullRequestProposalSpec | None = None
+    finding_ids: list[uuid.UUID] = Field(default_factory=list)
+    evidence_references: list[EvidenceReferenceSnapshot] = Field(default_factory=list)
+    canonical_payload_snapshot: str | None = None
+    integrity_error: str | None = None
+    execution_notice: str = (
+        "Proposal governance only: approving authorizes the exact payload SHA-256 "
+        "and does not execute external GitHub writes."
+    )
+
+
+class ActionProposalListResponse(BaseModel):
+    """Paginated tenant-scoped ActionProposal list."""
+
+    items: list[ActionProposalResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class ProposalAuditEventResponse(BaseModel):
+    """Append-only audit record returned to authorized reviewers."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    proposal_id: uuid.UUID
+    sequence_no: int
+    event_type: ProposalAuditEventType
+    actor_user_id: uuid.UUID | None = None
+    actor_email: str | None = None
+    previous_status: ProposalStatus | None = None
+    new_status: ProposalStatus
+    payload_sha256: str
+    decision_metadata_json: dict[str, object] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ProposalAuditEventListResponse(BaseModel):
+    """Paginated chronological audit history for one proposal."""
+
+    items: list[ProposalAuditEventResponse]
+    total: int
+    limit: int
+    offset: int

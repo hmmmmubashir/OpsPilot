@@ -207,6 +207,17 @@ class Settings(BaseSettings):
     mcp_max_graph_depth: int = Field(default=2, ge=1, le=2)
     mcp_max_snippet_chars: int = Field(default=2000, ge=200, le=8000)
 
+    # Human-in-the-loop Action Governance limits (Task 10)
+    approval_default_ttl_hours: int = Field(default=72, ge=1, le=720)
+    approval_max_ttl_hours: int = Field(default=720, ge=1, le=2160)
+    approval_max_files_per_proposal: int = Field(default=20, ge=1, le=100)
+    approval_max_file_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
+    approval_max_total_bytes: int = Field(default=1_048_576, ge=4096, le=5_242_880)
+    approval_max_diff_bytes: int = Field(default=524_288, ge=1024, le=2_097_152)
+    approval_max_description_chars: int = Field(default=8_000, ge=100, le=32_000)
+    approval_rate_limit: int = Field(default=30, ge=1, le=300)
+    approval_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
     @model_validator(mode="after")
     def validate_embedding_compatibility(self) -> "Settings":
         """Enforce 768-dim schema compatibility and Nomic 8,192-token context limit."""

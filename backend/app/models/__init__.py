@@ -1,6 +1,14 @@
 """SQLAlchemy ORM models exported for application use and Alembic discovery."""
 
 from app.db.base import Base
+from app.models.approval import (
+    ActionProposal,
+    ProposalActionType,
+    ProposalAuditEvent,
+    ProposalAuditEventType,
+    ProposalIdempotencyRecord,
+    ProposalStatus,
+)
 from app.models.document import (
     Document,
     DocumentSourceType,
@@ -46,7 +54,13 @@ from app.models.user import User
 
 __all__ = [
     "ALLOWED_MCP_READ_SCOPES",
+    "ActionProposal",
     "Base",
+    "ProposalActionType",
+    "ProposalAuditEvent",
+    "ProposalAuditEventType",
+    "ProposalIdempotencyRecord",
+    "ProposalStatus",
     "CodeAnalysisRun",
     "CodeAnalysisStatus",
     "CodeEntity",
