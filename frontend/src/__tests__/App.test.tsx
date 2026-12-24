@@ -5,6 +5,7 @@ import { MemoryRouter, useRoutes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { routes } from "@/router";
+import * as approvalService from "@/services/approvalService";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
 import * as integrationService from "@/services/integrationService";
@@ -78,6 +79,12 @@ describe("OpsPilot Application Shell & Protected Routing", () => {
       offset: 0,
     });
     vi.spyOn(repositoryService, "listOrganizationRepositories").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(approvalService, "listOrganizationProposals").mockResolvedValue({
       items: [],
       total: 0,
       limit: 12,

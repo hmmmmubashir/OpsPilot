@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp.shared.memory import create_client_server_memory_streams
 from redis import Redis
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
@@ -98,6 +98,23 @@ def _make_client(engine: Engine, settings: Settings) -> TestClient:
     return TestClient(app)
 
 
+_TRACKED_ORGS: set[uuid.UUID] = set()
+_TRACKED_USERS: set[uuid.UUID] = set()
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_committed_test_rows(db_engine: Engine):
+    yield
+    with _session_factory(db_engine)() as cleanup_db:
+        if _TRACKED_ORGS:
+            cleanup_db.execute(delete(Organization).where(Organization.id.in_(list(_TRACKED_ORGS))))
+            _TRACKED_ORGS.clear()
+        if _TRACKED_USERS:
+            cleanup_db.execute(delete(User).where(User.id.in_(list(_TRACKED_USERS))))
+            _TRACKED_USERS.clear()
+        cleanup_db.commit()
+
+
 def _register_user(
     client: TestClient,
     *,
@@ -113,7 +130,11 @@ def _register_user(
         headers={"X-CSRF-Token": csrf_token},
     )
     assert resp.status_code == 201, resp.text
-    return resp.json()
+    data = resp.json()
+    _TRACKED_USERS.add(uuid.UUID(data["id"]))
+    for org_entry in data.get("organizations", []):
+        _TRACKED_ORGS.add(uuid.UUID(org_entry["organization_id"]))
+    return data
 
 
 def _csrf_headers(client: TestClient) -> dict[str, str]:
@@ -1034,6 +1055,8 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
         req_id = requester.id
         adm1_id = admin1.id
         adm2_id = admin2.id
+        _TRACKED_ORGS.add(org_id)
+        _TRACKED_USERS.update({req_id, adm1_id, adm2_id})
 
     def _new_draft_and_submit(title: str) -> ActionProposal:
         with factory() as db:

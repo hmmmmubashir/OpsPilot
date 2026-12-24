@@ -57,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Type",
             resolved_settings.auth_csrf_header_name,
             "Authorization",
+            "Idempotency-Key",
         ],
     )
 
