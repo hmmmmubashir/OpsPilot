@@ -15,6 +15,7 @@ from app.api.routes.integrations import (
 )
 from app.api.routes.investigations import investigations_router
 from app.api.routes.knowledge import knowledge_router
+from app.api.routes.mcp_tokens import mcp_tokens_router
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.projects import router as projects_router
 from app.api.routes.repositories import (
@@ -38,3 +39,4 @@ api_router.include_router(project_ingestion_jobs_router)
 api_router.include_router(knowledge_router)
 api_router.include_router(code_structure_router)
 api_router.include_router(investigations_router)
+api_router.include_router(mcp_tokens_router)

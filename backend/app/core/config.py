@@ -195,6 +195,18 @@ class Settings(BaseSettings):
     investigation_sse_max_stream_seconds: float = Field(default=300.0, ge=1.0, le=900.0)
     investigation_sse_batch_limit: int = Field(default=100, ge=10, le=500)
 
+    # MCP credential and STDIO read-only integration limits
+    mcp_token_default_ttl_days: int = Field(default=30, ge=1, le=90)
+    mcp_token_max_ttl_days: int = Field(default=90, ge=1, le=90)
+    mcp_token_max_per_user_per_project: int = Field(default=20, ge=1, le=50)
+    mcp_token_rate_limit: int = Field(default=30, ge=1, le=200)
+    mcp_token_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    mcp_tool_timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
+    mcp_max_search_limit: int = Field(default=10, ge=1, le=10)
+    mcp_max_list_limit: int = Field(default=20, ge=1, le=20)
+    mcp_max_graph_depth: int = Field(default=2, ge=1, le=2)
+    mcp_max_snippet_chars: int = Field(default=2000, ge=200, le=8000)
+
     @model_validator(mode="after")
     def validate_embedding_compatibility(self) -> "Settings":
         """Enforce 768-dim schema compatibility and Nomic 8,192-token context limit."""

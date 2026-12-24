@@ -32,6 +32,7 @@ from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
 from app.services.investigation_service import InvestigationService
 from app.services.knowledge_indexing_service import KnowledgeIndexingService
+from app.services.mcp_token_service import MCPTokenService
 from app.services.membership_service import MembershipService
 from app.services.organization_service import OrganizationService
 from app.services.project_service import ProjectService
@@ -214,6 +215,14 @@ def get_knowledge_indexing_service(
     )
 
 
+def get_mcp_token_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> MCPTokenService:
+    """Provide an MCPTokenService wired to DB and application settings."""
+    return MCPTokenService(db=db, settings=settings)
+
+
 def get_code_analysis_service(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
@@ -377,6 +386,20 @@ def rate_limit_investigation(
         scope="investigation_start",
         limit=settings.investigation_rate_limit,
         window_seconds=settings.investigation_rate_limit_window_seconds,
+    )
+
+
+def rate_limit_mcp_tokens(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply Redis-backed rate limiting to personal MCP credential mutations."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="mcp_token_manage",
+        limit=settings.mcp_token_rate_limit,
+        window_seconds=settings.mcp_token_rate_limit_window_seconds,
     )
 
 

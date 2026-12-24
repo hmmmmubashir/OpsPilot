@@ -23,6 +23,7 @@ from app.models.investigation import (
     InvestigationFinding,
     InvestigationStatus,
 )
+from app.models.mcp_token import ALLOWED_MCP_READ_SCOPES, MCPToken
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
 from app.models.oske import (
@@ -44,6 +45,7 @@ from app.models.repository import Repository, RepositoryIndexStatus
 from app.models.user import User
 
 __all__ = [
+    "ALLOWED_MCP_READ_SCOPES",
     "Base",
     "CodeAnalysisRun",
     "CodeAnalysisStatus",
@@ -70,6 +72,7 @@ __all__ = [
     "InvestigationEvidence",
     "InvestigationFinding",
     "InvestigationStatus",
+    "MCPToken",
     "Membership",
     "MembershipRole",
     "Organization",

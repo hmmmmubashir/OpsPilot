@@ -110,6 +110,20 @@ def hash_refresh_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+MCP_TOKEN_PREFIX = "opmcp_"
+
+
+def generate_mcp_token() -> tuple[str, str]:
+    """Generate a high-entropy read-only project MCP token and its safe public prefix."""
+    raw = f"{MCP_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    return raw, raw[:14]
+
+
+def hash_mcp_token(raw_token: str) -> str:
+    """Hash a raw personal MCP token using SHA-256 before database persistence."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
 def generate_csrf_token(settings: Settings) -> str:
     """Generate an HMAC-signed CSRF token for the double-submit cookie pattern."""
     validate_auth_secrets(settings)
