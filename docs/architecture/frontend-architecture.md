@@ -44,21 +44,20 @@ Core design principles:
 
 ## 3. Major Product Screens
 
-1. **Overview Dashboard**: Project health summary, recent investigations, indexing status, pending approvals count, and evaluation telemetry charts.
+1. **Overview Dashboard**: Workspace summary and quick navigation (`Recharts` evaluation trend charts remain pending persisted evaluation analytics).
 2. **Repository Explorer**: Connected GitHub repositories, sync status, indexed file tree, commit metadata, and uploaded technical documents management.
 3. **Investigation Workspace *(Signature Interface)***:
-   - Query/investigation composer and conversational context.
-   - Live **SSE** progress header and active agent indicator.
+   - Query/investigation composer and source/snapshot scope selectors.
+   - Live **SSE** progress header (`Last-Event-ID` + `2.5s` polling fallback) and stage timeline.
    - Tabbed/split-pane **Findings & Evidence Inspector** displaying:
-     - Structured findings with verification badges.
-     - Clickable source code references (file path + line numbers + snippet).
-     - Retrieved documentation passages.
-     - Proposed GitHub actions with quick link to review/approve.
-4. **Agent Execution Visualizer**: Step-by-step timeline/graph of LangGraph agent runs (`Planner` -> `Repository` / `Documentation` -> `Bug Investigator` -> `Verification` -> `Report`), tool calls, durations, and token usage.
-5. **Investigation History**: Searchable/filterable archive of past investigations with full replay inspection.
-6. **Approval Centre**: Dedicated queue of `pending`, `approved`, `rejected`, and `executed` external write proposals showing exact target repo, diff/payload preview, and linked evidence before explicit human sign-off.
-7. **Integrations**: GitHub connection configuration, installation/token status, and repository linking.
-8. **Settings**: User profile, organization & member management, project configuration, and LLM/evaluation preferences.
+     - Structured findings with verification badges (`SUPPORTED`, `PARTIALLY SUPPORTED`, `UNSUPPORTED`, `CONTRADICTED`).
+     - Clickable `[E#]` source code and documentation citations with snippet preview and line numbers.
+     - Raw Canonical Markdown report view and retry diagnostics for eligible failures.
+4. **Agent Execution Visualizer**: Step-by-step timeline (`request_validator` -> `planner` -> `researcher` -> `hypothesis_analyst` -> `evidence_verifier` -> `report_composer`), step counts, durations, and sanitized status events (see Section 5).
+5. **Investigation History**: Searchable/filterable archive of past investigations with report/evidence replay inspection.
+6. **Approval Centre *(Task 10 — Policy Placeholder Currently)***: Currently renders the mandatory human-in-the-loop policy and empty queue (`ApprovalsPage.tsx`); live `pending`/`approved`/`rejected`/`executed` queues, payload previews, and decision actions will be wired in Task 10.
+7. **Integrations**: GitHub App connection configuration, installation status, and repository linking.
+8. **Settings**: User profile, organization & member management, project configuration, and personal read-only MCP tokens (`MCPAccessPanel`).
 
 ---
 

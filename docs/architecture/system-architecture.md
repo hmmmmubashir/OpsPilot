@@ -37,10 +37,10 @@ OpsPilot is built as a **modular monolith** with a separated React SPA frontend,
                                   +-----------------------+
 ```
 
-External systems connected from backend/workers:
-- **GitHub API** (repository metadata, contents, commits, approval-gated issues/PRs)
-- **LLM & Embedding Provider APIs** (structured reasoning and vector embeddings)
-- **Langfuse** (LLM/agent tracing, latency, token, and cost telemetry)
+External and local runtime systems connected from backend/workers:
+- **GitHub API** (GitHub App installation discovery, read-only repository metadata/trees/blobs; approval-gated writes planned for Task 10)
+- **Local Ollama Runtime** (`OllamaEmbeddingProvider` for `nomic-embed-text:v1.5` with optional `FastEmbedOnnxProvider` CPU fallback; `OllamaLLMProvider` for `qwen3:4b-instruct` — zero external paid LLM APIs)
+- **Langfuse** *(Deferred Post-MVP — not currently wired)*
 
 ---
 
@@ -82,31 +82,31 @@ workers/ ──> services/, ai/, integrations/, db/
 ## 4. Key Runtime Flows
 
 ### A. Repository & Documentation Indexing Flow
-1. Frontend triggers repository sync or uploads documentation to FastAPI (`POST`).
-2. Service validates project ownership, persists metadata (`repositories` / `documents`), and enqueues a Celery task via Redis.
-3. Celery worker clones/fetches files or parses uploaded docs, splits them into chunks, generates embeddings, and stores `document_chunks` with vectors in PostgreSQL (`pgvector`).
-4. Indexing status updates are persisted and surfaced to the frontend via polling or SSE.
+1. Frontend triggers repository sync or uploads documentation to FastAPI (`POST` with CSRF).
+2. Service validates project ownership and RBAC (`owner`/`admin`/`member`), persists metadata (`repositories` / `documents` / `document_versions` / `ingestion_jobs`), and dispatches via the PostgreSQL-backed `IngestionDispatcher` to Celery.
+3. Celery worker (`--pool=solo` on Windows dev) fetches repo trees/blobs via read-only GitHub App tokens or extracts uploaded PDF/DOCX/MD/RST/TXT documents, triggers OSKE Tree-sitter analysis, chunks text/code, generates `768`-dim embeddings, and stores `document_chunks` with vectors in PostgreSQL (`pgvector`).
+4. Indexing status updates are persisted in `ingestion_jobs` and surfaced to the frontend via polling.
 
 ### B. Live Investigation Execution Flow (Celery + SSE)
-1. User submits an investigation query (`POST /api/v1/projects/{id}/investigations`).
-2. Service creates an `investigations` record (`status=queued`), enqueues a Celery worker task, and returns the investigation ID immediately.
-3. Frontend opens an **SSE** stream (`GET /api/v1/investigations/{id}/events`) backed by Redis Pub/Sub (plus DB replay for missed events).
-4. Celery worker executes the LangGraph state machine, persisting `agent_runs`, `tool_executions`, `findings`, and optional `approval_requests` while publishing progress events to Redis.
-5. Frontend renders live agent transitions, retrieved evidence, and final structured findings in real time.
+1. User submits an investigation query (`POST /api/v1/organizations/{org_id}/projects/{project_id}/investigations`).
+2. Service creates an `investigations` record (`status=queued`) and `IngestionJob(job_type=investigation)` atomically, dispatches to Celery, and returns the investigation record immediately.
+3. Frontend opens an authenticated **SSE** stream (`GET /api/v1/organizations/{org_id}/projects/{project_id}/investigations/{investigation_id}/events`) backed by short-tick PostgreSQL polling of `investigation_events` with `Last-Event-ID` / `after_sequence` cursor replay and automatic frontend polling fallback (`2.5s`) if the stream drops.
+4. Celery worker executes the bounded LangGraph state machine (`validate_request` -> `planner` -> `researcher` -> `hypothesis_analyst` -> `evidence_verifier` -> `report_composer`), persisting `investigation_agent_steps`, `investigation_evidence`, `investigation_findings`, and sanitized `investigation_events`.
+5. Frontend renders live stage transitions, retrieved evidence citations (`[E#]`), and structured findings in real time.
 
-### C. Approval-Gated External Write Flow
-1. Report Agent proposes an external action (e.g., `create_github_issue`), creating a `pending` row in `approval_requests`.
-2. User inspects the exact payload and supporting evidence in the Approval Centre and explicitly approves or rejects it.
-3. Only after approval is recorded does the service dispatch the write via the GitHub integration/MCP execution layer and write an immutable audit entry to `action_logs`.
+### C. Approval-Gated External Write Flow *(Scheduled for Task 10)*
+1. Report synthesis will propose structured external actions (`approval_requests` with `status='pending'`) without executing external writes autonomously.
+2. User inspects the exact target repository, payload preview, and supporting evidence in the Approval Centre and explicitly approves or rejects it.
+3. Only after human approval is recorded will the backend execute the GitHub write via explicit write-capable credentials and write an immutable audit entry to `action_logs`.
 
 ---
 
-## 5. Final Technology Stack
+## 5. Technology Stack
 
 | Layer | Technologies |
 | --- | --- |
-| **Frontend** | React 19, TypeScript (strict), Vite 6, Tailwind CSS 4, shadcn/ui, React Router, TanStack Query, Zustand, Lucide React, Framer Motion, Recharts |
-| **Backend** | Python 3.12+, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, Celery |
-| **Data & Messaging** | PostgreSQL 16 + `pgvector`, Redis 7, Server-Sent Events (SSE) |
-| **AI & Tooling** | LangGraph, LLM Provider APIs, Embedding Models, Official MCP Python SDK, Langfuse |
-| **Infrastructure & CI** | Docker, Docker Compose, GitHub Actions |
+| **Frontend** | React, TypeScript (strict), Vite, Tailwind CSS, shadcn/ui, React Router, TanStack Query, Zustand, Lucide React, Framer Motion, Recharts |
+| **Backend** | Python 3.12+, FastAPI, Pydantic v2, SQLAlchemy 2, psycopg 3, Alembic, Celery |
+| **Data & Messaging** | PostgreSQL 16 + `pgvector` (`0.8.7`), Redis 7, PostgreSQL-backed SSE (`investigation_events`) |
+| **AI & Tooling** | LangGraph, local `OllamaEmbeddingProvider` / `FastEmbedOnnxProvider` (`nomic-embed-text:v1.5`), local `OllamaLLMProvider` (`qwen3:4b-instruct`), Tree-sitter, Official Python MCP SDK (`mcp`) |
+| **Infrastructure & CI** | Docker, Docker Compose *(Langfuse telemetry deferred post-MVP)* |

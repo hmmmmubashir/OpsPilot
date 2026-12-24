@@ -1,5 +1,7 @@
 # OpsPilot AI & Orchestration Architecture
 
+> **Implementation vs. Conceptual Roadmap Note:** Sections **6–11** below document the **implemented** Task 08–09 subsystems (`Tree-sitter` OSKE, Hybrid RRF Retrieval, 18-case Retrieval Benchmark Runner, 6-stage `LangGraph` `StateGraph` persisting `investigation_agent_steps` / `investigation_evidence` / `investigation_findings` / `investigation_events`, `DeterministicCitationValidator`, local `OllamaLLMProvider`, and Read-Only STDIO MCP). In Sections 1–5 below, the conceptual `6-agent` labels and `Langfuse` telemetry reflect initial design terminology; `Langfuse` tracing, `tool_executions`, and `approval_requests` proposals (Task 10) are not yet active in runtime code.
+
 ## 1. Isolation & Design Principles
 
 All AI-related logic is strictly isolated under `backend/app/ai/` and `backend/app/mcp/`. Application services invoke AI workflows through typed Pydantic input/output contracts—never by embedding prompts or LangGraph internals inside API routes or database repositories.

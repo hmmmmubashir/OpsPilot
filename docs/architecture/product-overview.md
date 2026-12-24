@@ -18,28 +18,25 @@ Unlike generic AI codebase chatbots that produce plausible-sounding guesses, Ops
   - Retrieved repository context and tool outputs.
 - **Zero fabrication policy**: Agents must never invent file paths, symbols, line numbers, commit hashes, or verification results. If evidence is insufficient, the finding must be marked unverified or inconclusive.
 
-### B. Bounded Multi-Agent Investigation
-OpsPilot uses **LangGraph** to orchestrate six specialized agents with explicit state transitions and clear responsibilities:
-1. **Planner Agent** — Decomposes the user's question or bug report into a structured investigation plan.
-2. **Repository Agent** — Searches and inspects indexed source code, file structures, and Git context.
-3. **Documentation Agent** — Retrieves relevant architecture docs, runbooks, and uploaded specifications.
-4. **Bug Investigator** — Synthesizes code and documentation evidence to form and test root-cause hypotheses.
-5. **Verification Agent** — Challenges unsupported claims, checks citation validity, and flags gaps before reporting.
-6. **Report Agent** — Compiles an evidence-backed investigation report and optional proposed external actions.
+### B. Bounded Multi-Agent Investigation & Read-Only MCP
+OpsPilot uses **LangGraph** (`StateGraph`) to orchestrate six deterministic stages with explicit step budgets and scope locks:
+1. **`validate_request`** — Normalizes the investigation question and locks tenant, project, repository, and snapshot scope.
+2. **`planner`** — Decomposes the question into bounded hybrid retrieval sub-queries without inventing repository facts.
+3. **`researcher`** — Queries the hybrid RAG + OSKE engine, deduplicates chunks into an immutable `EvidenceCatalog` (`E1..En`), and pins resolved `COMPLETE` snapshot revisions across iterations.
+4. **`hypothesis_analyst`** — Forms root-cause hypotheses explicitly separating `observed_facts` from `inferred_explanations` referencing `E#` citations.
+5. **`evidence_verifier`** — Challenges claims (`supported`, `partially_supported`, `unsupported`, `contradicted`) and triggers bounded follow-up retrieval when critical gaps remain, backed by `DeterministicCitationValidator`.
+6. **`report_composer`** — Synthesizes supported findings first and renders deterministic Markdown grounded in verified catalog metadata.
 
-Agents do not engage in unconstrained peer-to-peer chat; orchestration flows through a deterministic LangGraph state machine.
+Agents do not engage in unconstrained peer-to-peer chat; orchestration flows through a deterministic LangGraph state machine. Read-only project knowledge, OSKE entities/relationships, snapshots, and completed reports are also exposed over STDIO via the official Python **MCP** SDK (`mcp_tokens`).
 
 ### C. Investigation Replay & Auditability
-- Every investigation persists its full execution trace: user prompt, plan, individual agent runs, retrieved evidence, tool executions, findings, and evaluation telemetry.
-- Users can inspect any past investigation step by step.
-- **Post-MVP enhancement**: Re-run or replay saved investigations against newer repository commits to verify fixes or detect regressions.
+- Every investigation persists its plan, agent step trace (`investigation_agent_steps`), deduplicated evidence (`investigation_evidence`), findings/citations (`investigation_findings`), and sanitized lifecycle SSE log (`investigation_events`).
+- **Implemented**: Historical `snapshot_id` pinning allows investigating any past `COMPLETE` `RepositorySnapshot` cleanly.
+- **Post-MVP enhancement**: Automated cross-commit diff comparison (`commit A vs commit B`) to compare findings across revisions.
 
-### D. Codebase Knowledge Graph *(Post-MVP)*
-- Future enhancement to model structural software relationships across:
-  - Classes, methods, and interfaces.
-  - Services, controllers, and repositories.
-  - Module and package dependencies.
-- Explicitly scoped **after** the initial MVP so graph construction does not delay core retrieval and investigation delivery.
+### D. OpsPilot Structural Knowledge Engine (OSKE) *(Implemented in Task 08)*
+- Deterministic offline **Tree-sitter** AST parsing extracts structural entities (`repository`, `directory`, `file`, `module`/`package`, `class`/`interface`/`enum`, `method`/`function`, `import`) and cross-file relationships (`IMPORTS`, `CALLS`, `EXTENDS`, `IMPLEMENTS`, `REFERENCES`, `DEPENDS_ON`) with explicit resolution provenance (`statically_resolved`, `heuristically_inferred`, `ambiguous`, `unresolved`).
+- Combined with `pgvector` dense search and PostgreSQL FTS via Reciprocal Rank Fusion (`RRF`).
 
 ### E. Investigation Evaluation
 OpsPilot tracks measurable quality and operational metrics per investigation:
@@ -60,26 +57,27 @@ OpsPilot tracks measurable quality and operational metrics per investigation:
 1. User registers and creates an organization workspace.
 2. User creates a project within the workspace.
 3. User connects a GitHub repository to the project.
-4. User uploads technical documentation (Markdown, PDF, plain text, ADRs, runbooks).
-5. OpsPilot indexes repository files and uploaded documents in the background.
-6. User asks a codebase question or initiates a bug investigation.
-7. Planner Agent produces a structured investigation plan.
-8. Repository, Documentation, and Bug Investigator agents gather and correlate evidence.
-9. Verification Agent challenges unsupported findings and validates citations.
-10. Report Agent generates a structured, evidence-backed report.
-11. The complete investigation and execution trace are persisted for inspection.
-12. If actions are proposed (e.g., creating a GitHub issue or opening a PR), the user reviews and explicitly approves or rejects them before execution.
+4. User uploads technical documentation (Markdown, PDF, DOCX, RST, plain text).
+5. OpsPilot syncs repositories, runs Tree-sitter OSKE parsing, and chunks/embeds content into PostgreSQL (`pgvector` + FTS) in background Celery workers.
+6. User starts an investigation targeting a project, repository, or pinned historical `snapshot_id`.
+7. `planner` decomposes the question into bounded retrieval sub-queries.
+8. `researcher` gathers hybrid RAG + OSKE evidence into an immutable `EvidenceCatalog`, and `hypothesis_analyst` separates observed facts from inferred explanations.
+9. `evidence_verifier` challenges claims and validates `[E#]` citations via `DeterministicCitationValidator`.
+10. `report_composer` generates a structured, evidence-backed Markdown report.
+11. The complete investigation, agent step trace, and SSE event log are persisted for inspection.
+12. *(Task 10 — Next)* If external write actions are proposed (e.g., creating a GitHub issue or opening a PR), the user reviews and explicitly approves or rejects them before execution.
 
 ### MVP Boundaries
 
-| Included in MVP | Explicitly Excluded from MVP |
+| Included in Core Platform (Tasks 03–10) | Explicitly Excluded from MVP |
 | --- | --- |
-| User auth, organizations, projects | Production APM / log monitoring integrations |
-| GitHub repository integration (read + approval-gated write) | Slack, Jira, Linear, PagerDuty integrations |
-| Technical document uploads & hybrid RAG | Automated codebase Knowledge Graph builder |
-| 6-agent LangGraph investigation pipeline + SSE live updates | Autonomous background merges or unapproved commits |
-| Investigation history, inspection & evaluation metrics | Multi-region / microservices deployment |
-| Approval Centre for GitHub write proposals | Replay-against-new-commit diffing (post-MVP) |
+| User auth, organizations, RBAC & projects *(Tasks 03–05)* | Production APM / log monitoring integrations |
+| Read-only GitHub App + PKCE integration *(Task 06)* | Slack, Jira, Linear, PagerDuty integrations |
+| Durable ingestion, PDF/DOCX/MD/RST parsing & snapshots *(Task 07)* | OCR for image-only/scanned PDFs |
+| Hybrid RAG (`pgvector` + FTS) & Tree-sitter OSKE graph *(Task 08)* | Autonomous background merges or unapproved commits |
+| LangGraph investigation pipeline, SSE & read-only MCP *(Task 09)* | Multi-region / microservices deployment |
+| Historical `snapshot_id` investigation pinning *(Tasks 08–09)* | Automated cross-commit diff comparison (`A vs B`) |
+| Approval Centre & gated GitHub write proposals *(Task 10 — Next)* | HTTP MCP OAuth 2.1 public transport |
 
 ---
 

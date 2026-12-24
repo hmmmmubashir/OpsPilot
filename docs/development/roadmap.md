@@ -2,51 +2,44 @@
 
 Each milestone below delivers a **vertical slice** (backend + persistence + frontend + tests) so the UI and API evolve together without placeholder data.
 
----
-
-## Completed Foundation
-
-- **Task 01 — Project Initialization** *(Done)*: Directory structure, FastAPI health service, React + TypeScript + Vite shell, PostgreSQL (`pgvector`) + Redis Docker Compose, initial tests & docs.
-- **Task 02 — Product Specification & Architecture Finalization** *(Done)*: Finalized product differentiation, MVP boundaries, conceptual database schema (16 entities), AI/RAG/MCP architecture, frontend design system, security architecture, ADRs, and development roadmap.
-- **Task 03 — Database Foundation + Frontend Design System** *(Done)*: SQLAlchemy 2 engine/session pooling, Alembic initial migration (`pgvector` + `users`, `organizations`, `memberships`, `projects` with composite-FK tenancy constraint), PostgreSQL model tests, and dark-first React design system shell (`AppShell`, `shadcn/ui` primitives, TanStack Query, Zustand, 7 structural pages + 404).
-- **Task 04 — Authentication & Secure Session Management** *(Done)*: Argon2id password hashing, atomic registration (`User` + default `Organization` + `owner` `Membership`), HttpOnly cookie JWT access + rotating refresh tokens with multi-tab grace window & reuse detection, HMAC CSRF protection, Redis rate limiting, React login/register pages, protected routes, and silent refresh client.
+> **Current Phase:** **Tasks 01–09 Completed** · **Next Phase: Task 10 — Human-in-the-Loop Action Governance**
+> **Local-Model Verification Caveat:** Automated test suites verify all AI, OSKE, hybrid RAG, LangGraph, SSE, and MCP pipelines offline (`DeterministicTestEmbeddingProvider` and `FakeLLMProvider`). Real local Ollama inference (`nomic-embed-text:v1.5` and `qwen3:4b-instruct`) has not yet been executed against live model weights.
 
 ---
 
-## MVP Milestones
+## Completed Milestones (Tasks 01–09)
 
-### Phase 1 — Database Layer, Migrations & Design System Shell *(Completed in Task 03)*
-- **Backend**: SQLAlchemy 2 engine/session (`app/db/`), Alembic migrations (`backend/migrations/`), and core ORM models for `users`, `organizations`, `memberships`, `projects`.
-- **Frontend**: `shadcn/ui` primitives, Lucide icons, Framer Motion, TanStack Query provider, Zustand UI store, and base application shell with all 7 structural pages and explicit empty states.
-
-### Phase 2 — Authentication & Secure Sessions *(Completed in Task 04)* / Organizations & Projects *(Next)*
-- **Completed (Task 04)**: Registration (with default organization + `owner` membership), login, logout, Argon2id hashing, short-lived JWT access cookies, rotating `refresh_tokens` with reuse detection & concurrent grace window, HMAC CSRF, Redis rate limiting, React `/login` & `/register`, `ProtectedRoute`, and silent refresh client.
-- **Remaining**: Organization switcher, `memberships` management, and `projects` CRUD APIs + UI.
-
-### Phase 3 — GitHub Integration & Documentation Uploads
-- **Backend**: Encrypted `integrations` storage, GitHub REST integration (`app/integrations/`), `repositories` linking, `documents` upload API (Markdown/PDF/text), and Celery + Redis worker setup (`app/workers/`).
-- **Frontend**: Integrations screen (GitHub connection), Repository Explorer (connect repos, upload docs, real indexing/sync status polling).
-
-### Phase 4 — Indexing Pipeline & Hybrid RAG Retrieval
-- **Backend**: Repository file & doc parsers/chunkers (`app/ai/rag/`), embedding generation, `document_chunks` storage in `pgvector` + `tsvector`, and tenant-scoped hybrid search (`app/ai/retrieval/`).
-- **Frontend**: Indexed document/chunk status visibility and retrieval search preview inside Repository Explorer.
-
-### Phase 5 — Multi-Agent LangGraph Investigation & Live SSE Workspace
-- **Backend**: LangGraph 6-agent `StateGraph` (`Planner`, `Repository`, `Documentation`, `Bug Investigator`, `Verification`, `Report`), read-only MCP tool servers/clients (`app/mcp/`), persistence of `conversations`, `investigations`, `agent_runs`, `findings`, `tool_executions`, and Redis-backed SSE streaming.
-- **Frontend**: **Investigation Workspace** (live SSE progress, findings + clickable code/doc evidence inspector), **Agent Execution Visualizer**, and **Investigation History** (step-by-step inspection).
-
-### Phase 6 — Approval Centre & GitHub Write Execution
-- **Backend**: `approval_requests` workflow, authorization checks, idempotent GitHub write execution (issues/PRs/comments), and immutable `action_logs` audit trail.
-- **Frontend**: **Approval Centre** queue with payload/diff previews, linked evidence, explicit approve/reject modals, and execution audit history.
-
-### Phase 7 — Evaluation, Langfuse Observability & CI Hardening
-- **Backend**: Langfuse trace/span instrumentation, automated evaluators (`app/ai/evaluation/`), `evaluation_results` persistence (citation accuracy, evidence coverage, retrieval relevance, latency, tokens, cost), and GitHub Actions CI pipeline.
-- **Frontend**: Evaluation & telemetry charts (`Recharts`) in Overview Dashboard and Investigation Workspace.
+- **Task 01 — Project Initialization** *(Completed)*: Monorepo layout, FastAPI health service, React + TypeScript + Vite shell, PostgreSQL (`pgvector`) + Redis Docker Compose, initial tests & docs.
+- **Task 02 — Product Specification & Architecture Finalization** *(Completed)*: Product differentiation, MVP boundaries, conceptual database schema, AI/RAG/MCP architecture, frontend design system, security architecture, ADR-0001..0004, and development roadmap.
+- **Task 03 — Database Foundation + Frontend Design System** *(Completed)*: SQLAlchemy 2 engine/session pooling, Alembic initial migration (`pgvector` + `users`, `organizations`, `memberships`, `projects` with composite-FK tenancy), and dark-first React shell (`AppShell`, `shadcn/ui`, TanStack Query, Zustand, ADR-0005).
+- **Task 04 — Authentication & Secure Session Management** *(Completed)*: Argon2id registration/login/logout, atomic default organization + `owner` membership on registration, `HttpOnly` JWT access cookies, rotating SHA-256 `refresh_tokens` with multi-tab grace window & reuse detection, HMAC CSRF, Redis rate limiting, protected React routes, and silent refresh client (`ADR-0006`).
+- **Task 05 — Organization, Workspace & Project Management** *(Completed)*: Organization switcher (`useWorkspaceStore`), RBAC member management (`owner`/`admin`/`member`/`viewer`), last-owner locking, exact-slug org deletion, and tenant-scoped project CRUD with strict IDOR isolation.
+- **Task 06 — GitHub Integration & Repository Explorer** *(Completed)*: Read-only GitHub App (`contents: read`, `metadata: read`), two-stage installation + OAuth/PKCE flow, AES-256-GCM encrypted Redis token cache, multi-installation discovery, project repository linking, and Repository Explorer UI (`ADR-0007`).
+- **Task 07 — Repository & Documentation Ingestion** *(Completed)*: GitHub repository synchronization, secret/binary filtering, PDF/DOCX/Markdown/RST/TXT extraction, immutable `DocumentVersion` + `LocalBlobStorage`, Celery worker + PostgreSQL durable `IngestionDispatcher`, and Ingestion/Document Manager UI (`ADR-0008`).
+- **Task 08 — Hybrid RAG, OSKE & Evaluation** *(Completed)*: `nomic-embed-text:v1.5` embedding abstraction (with non-truncating FastEmbed input checks), modular source/doc chunking, idempotent `document_chunks` (`VECTOR(768)` + `GIN` FTS), offline Tree-sitter OSKE parsing & cross-file resolution (`repository_snapshots`, `code_analysis_runs`, `code_entities`, `code_relationships`), `ScopeResolver` snapshot pinning, RRF hybrid retrieval, and an 18-case retrieval benchmark runner (`app/ai/evaluation/`).
+- **Task 09 — Agentic Repository Investigations, Live SSE & Read-Only MCP** *(Completed)*: Bounded 6-stage LangGraph `StateGraph` (`validate_request -> planner -> researcher -> hypothesis_analyst -> evidence_verifier -> report_composer`), `EvidenceCatalog` + `DeterministicCitationValidator`, untrusted-input prompt guards, local `OllamaLLMProvider`, PostgreSQL `investigation_events` SSE stream (`Last-Event-ID` + `2.5s` polling fallback), Investigation Workspace & Evidence Explorer UI, and Read-Only STDIO MCP Server (`python -m app.mcp.server`, `mcp_tokens`).
 
 ---
 
-## Post-MVP Roadmap *(Explicitly Deferred)*
+## Current Next Phase: Task 10 — Human-in-the-Loop Action Governance
 
-1. **Codebase Knowledge Graph**: AST/symbol relationship extraction across classes, methods, interfaces, services, controllers, repositories, and dependencies.
-2. **Investigation Replay Against New Commits**: Re-run saved investigations against newer repository SHAs and diff findings.
-3. **Additional Integrations**: Production APM/logs, Slack, Jira/Linear once core GitHub + Docs loop is proven.
+- [ ] Propose structured external write actions (`approval_requests`) from verified investigation findings without executing writes autonomously.
+- [ ] Enforce tenant/project/investigation composite foreign keys, payload immutability (`payload_sha256` / payload snapshot), strict RBAC + CSRF, and idempotent state locking.
+- [ ] Implement append-only `action_logs` auditing every approval decision, rejection, execution attempt, and external reference.
+- [ ] Add explicit human-approved GitHub write adapters (validating required installation write scopes vs existing read-only GitHub App installations).
+- [ ] Replace the static `ApprovalsPage` shell with a live Approval Centre queue, diff/payload preview, linked `[E#]` evidence inspection, and explicit approve/reject controls.
+
+---
+
+## Live Validation & Deferred Post-MVP Roadmap
+
+### Live Local Model Validation *(Operational Milestone)*
+- [ ] Install Ollama locally and pull `nomic-embed-text:v1.5` and `qwen3:4b-instruct`.
+- [ ] Benchmark live indexing, hybrid retrieval quality, and real-repo multi-agent investigations without deterministic/fake test doubles.
+
+### Genuinely Deferred Capabilities
+- **Cross-Commit Diffing & Automated Replay**: Automated side-by-side behavioral comparison across commits (`commit A vs commit B`), extending existing manual historical `snapshot_id` pinning.
+- **Observability & Evaluation Persistence**: Persisted `evaluation_results`, `tool_executions` telemetry table, `conversations` threading, `Recharts` evaluation dashboards, and optional `Langfuse` tracing.
+- **HTTP MCP Transport**: Authenticated streamable HTTP MCP transport with OAuth 2.1 (beyond current local STDIO server).
+- **Ingestion Extensions**: Optional OCR for scanned/image-only PDFs, GitHub webhook auto-sync, and cloud object storage backend (S3/R2).
+- **External Integrations**: Production APM/logs (Sentry, Datadog, OpenTelemetry), Slack, Jira/Linear, and PagerDuty connectors.

@@ -1,6 +1,7 @@
-# OpsPilot Conceptual Database Design
+# OpsPilot Database Design & Implementation Status
 
-> **Implementation Status (Task 03)**: The core tenant foundation tables (`users`, `organizations`, `memberships`, `projects`) and the `pgvector` extension are implemented in SQLAlchemy 2 and Alembic (`backend/app/models/`, `backend/migrations/versions/f19dc712beaa_initial_foundation.py`). Remaining entities below (`integrations` through `evaluation_results`) remain conceptual blueprints for upcoming tasks.
+> **Implementation Status (Alembic Head `9c8e1d4a7b55`)**: Core tenant tables (`users`, `organizations`, `memberships`, `projects`), session security (`refresh_tokens`), GitHub integrations & repositories (`integrations`, `repositories`), versioned ingestion (`documents`, `document_versions`, `ingestion_jobs`), pgvector hybrid RAG (`document_chunks`), Tree-sitter OSKE (`repository_snapshots`, `repository_snapshot_files`, `code_analysis_runs`, `code_entities`, `code_relationships`), multi-agent investigations & SSE logs (`investigations`, `investigation_evidence`, `investigation_findings`, `investigation_agent_steps`, `investigation_events`), and read-only MCP credentials (`mcp_tokens`) are **implemented** in `backend/app/models/` and `backend/migrations/versions/`.
+> **Pending Entities:** `approval_requests` and `action_logs` remain blueprints for **Task 10 (Human-in-the-Loop Action Governance)**, while `conversations`, `tool_executions`, and `evaluation_results` remain deferred conceptual tables.
 
 ---
 
@@ -106,7 +107,8 @@ erDiagram
 - **Ownership**: Owned by parent `project` / `organization` and initiated by `created_by_user_id`.
 - **Constraints**: `NOT NULL` on `project_id`, `organization_id`, and `created_by_user_id`.
 
-### 3.10 `investigations`
+### 3.10 `investigations` *(Implemented; Task 09)*
+- **Note**: Implemented alongside `investigation_evidence`, `investigation_findings`, `investigation_agent_steps`, and `investigation_events` with composite `(organization_id, project_id)` and snapshot/version FKs; conceptual `conversations`, `langfuse_trace_id`, `tool_executions`, `evaluation_results`, and Task 10 `approval_requests` / `action_logs` below reflect design blueprints rather than currently migrated tables.
 - **Purpose**: Represents a single end-to-end AI investigation execution, its plan, final report, and replayable state.
 - **Important Attributes**: `id` (UUID PK), `organization_id` (FK), `project_id` (FK -> `projects.id`), `conversation_id` (nullable FK -> `conversations.id`), `created_by_user_id` (FK -> `users.id`), `query_text`, `status` (`queued | running | completed | failed | cancelled`), `plan_json` (JSONB), `final_report_md`, `error_message` (nullable), `target_commit_sha` (nullable), `langfuse_trace_id` (nullable), `started_at`, `completed_at`, `created_at`.
 - **Relationships**: Belongs to `projects` (and optionally `conversations`); has many `agent_runs`, `findings`, `approval_requests`; has one optional `evaluation_results`.
