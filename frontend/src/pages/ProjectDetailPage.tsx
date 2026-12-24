@@ -47,6 +47,7 @@ import { formatDurationMs } from "@/features/investigations/formatters";
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { DeleteProjectDialog } from "@/features/projects/DeleteProjectDialog";
 import { EditProjectDialog } from "@/features/projects/EditProjectDialog";
+import { ProjectMcpTokensCard } from "@/features/projects/ProjectMcpTokensCard";
 import { ProjectStatusBadge } from "@/features/projects/ProjectStatusBadge";
 import { ConnectRepositoryDialog } from "@/features/repositories/ConnectRepositoryDialog";
 import { RemoveRepositoryDialog } from "@/features/repositories/RemoveRepositoryDialog";
@@ -663,6 +664,9 @@ export function ProjectDetailPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Personal Scoped MCP Credentials */}
+      <ProjectMcpTokensCard orgId={activeOrganization.id} projectId={project.id} />
 
       {canEdit && (
         <>
