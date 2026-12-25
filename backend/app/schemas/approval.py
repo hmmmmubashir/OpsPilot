@@ -93,7 +93,17 @@ class ProposedFileOperation(BaseModel):
 
 
 class PullRequestProposalSpec(BaseModel):
-    """Typed pull-request proposal metadata (never executed in Milestone 1)."""
+    """Typed pull-request proposal metadata (never executed in Milestone 1).
+
+    Future executor contract (Milestone 2+):
+    - ``base_branch`` MUST match the proposal's verified ``target_branch``.
+    - File mutations MUST derive solely from the approved ``file_operations`` and
+      re-verified canonical SHA-256 payload, never from ambient branch state.
+    - A newly created ``head_branch`` MUST branch strictly from ``base_commit_sha``.
+    - Reusing an existing ``head_branch`` MUST verify an explicitly approved head SHA
+      and abort on branch movement or content drift rather than opening a PR with
+      unreviewed commits.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -154,6 +164,19 @@ class ActionProposalUpdateRequest(BaseModel):
 
     source_investigation_id: uuid.UUID | None = None
     source_snapshot_id: uuid.UUID | None = None
+    source_snapshot_branch: str | None = None
+    source_snapshot_status: str | None = None
+    latest_branch_snapshot_id: uuid.UUID | None = None
+    latest_branch_snapshot_commit_sha: str | None = None
+    snapshot_freshness: Literal[
+        "CURRENT",
+        "OUTDATED",
+        "UNKNOWN_BRANCH",
+        "BRANCH_MISMATCH",
+        "MISSING",
+    ] = "CURRENT"
+    baseline_eligible: bool = True
+    baseline_eligibility_reason: str | None = None
     action_type: ProposalActionType | None = None
     title: str | None = Field(default=None, min_length=3, max_length=200)
     description: str | None = Field(default=None, min_length=1, max_length=8000)
@@ -231,6 +254,19 @@ class ActionProposalResponse(BaseModel):
     requester_full_name: str | None = None
     source_investigation_id: uuid.UUID | None = None
     source_snapshot_id: uuid.UUID | None = None
+    source_snapshot_branch: str | None = None
+    source_snapshot_status: str | None = None
+    latest_branch_snapshot_id: uuid.UUID | None = None
+    latest_branch_snapshot_commit_sha: str | None = None
+    snapshot_freshness: Literal[
+        "CURRENT",
+        "OUTDATED",
+        "UNKNOWN_BRANCH",
+        "BRANCH_MISMATCH",
+        "MISSING",
+    ] = "CURRENT"
+    baseline_eligible: bool = True
+    baseline_eligibility_reason: str | None = None
     action_type: ProposalActionType
     title: str
     description: str

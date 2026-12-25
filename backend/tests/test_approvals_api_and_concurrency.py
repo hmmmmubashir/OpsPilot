@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import base64
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import anyio
+import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from mcp.shared.memory import create_client_server_memory_streams
 from redis import Redis
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.config import get_settings as load_app_settings
 from app.db.session import get_db
+from app.integrations.github import GitHubAppClient
 from app.main import create_app
 from app.mcp.servers.stdio_server import create_opspilot_mcp_server
 from app.models.approval import (
@@ -25,6 +31,8 @@ from app.models.approval import (
     ProposalAuditEvent,
 )
 from app.models.document import Document, DocumentSourceType, DocumentStatus, DocumentVersion
+from app.models.ingestion_job import IngestionJobStatus
+from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
 from app.models.investigation import (
     Investigation,
     InvestigationEvidence,
@@ -33,10 +41,11 @@ from app.models.investigation import (
 )
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
-from app.models.oske import RepositorySnapshotStatus
+from app.models.oske import RepositorySnapshot, RepositorySnapshotStatus
 from app.models.project import Project
 from app.models.repository import Repository, RepositoryIndexStatus
 from app.models.user import User
+from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.oske_repository import OSKERepository, SnapshotManifestEntryInput
 from app.schemas.approval import (
     ActionProposalCancelRequest,
@@ -50,6 +59,8 @@ from app.services.approval_service import (
     ApprovalService,
     invalidate_superseded_proposals_best_effort,
 )
+from app.services.github_token_service import GitHubTokenService
+from app.services.repository_sync_service import RepositorySyncExecutor
 
 
 def _session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -216,6 +227,7 @@ def _seed_project_repo_snapshot_and_investigation(
             organization_id=org_id,
             project_id=proj.id,
             repository_id=repo.id,
+            branch_name="main",
             commit_sha=c_sha,
             tree_sha="9" * 40,
             status=RepositorySnapshotStatus.COMPLETE,
@@ -960,6 +972,7 @@ def test_snapshot_baseline_validation_expiration_and_staleness(
                 organization_id=org_id,
                 project_id=proj_id,
                 repository_id=repo_id,
+                branch_name="main",
                 commit_sha=new_commit,
                 tree_sha="7" * 40,
                 status=RepositorySnapshotStatus.COMPLETE,
@@ -1057,6 +1070,7 @@ def test_postgresql_concurrent_decisions_and_idempotency(db_engine: Engine) -> N
             organization_id=org.id,
             project_id=proj.id,
             repository_id=repo.id,
+            branch_name="main",
             commit_sha="a" * 40,
             tree_sha="9" * 40,
             status=RepositorySnapshotStatus.COMPLETE,
@@ -1325,12 +1339,13 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
         blob_sha = seeded["blob_sha"]
         base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
 
-        # Seed an incomplete snapshot on the same repo and a snapshot entry lacking git_blob_sha
+        # Seed an incomplete snapshot on repo_id and a missing-blob snapshot on other_seeded
         with _session_factory(db_engine)() as db:
             incomplete_snap = OSKERepository(db).record_snapshot_with_manifest(
                 organization_id=org_id,
                 project_id=proj_id,
                 repository_id=repo_id,
+                branch_name="main",
                 commit_sha="c" * 40,
                 tree_sha="8" * 40,
                 status=RepositorySnapshotStatus.INCOMPLETE,
@@ -1339,11 +1354,11 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
             )
             incomplete_snap_id = incomplete_snap.id
 
-            # Snapshot + doc version missing git_blob_sha
+            # Snapshot + doc version missing git_blob_sha (kept separate from repo_id)
             missing_blob_doc = Document(
                 organization_id=org_id,
-                project_id=proj_id,
-                repository_id=repo_id,
+                project_id=other_seeded["project_id"],
+                repository_id=other_seeded["repo_id"],
                 source_type=DocumentSourceType.REPO_FILE.value,
                 title="nobob.py",
                 file_path="src/noblob.py",
@@ -1356,7 +1371,7 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
             db.flush()
             missing_blob_ver = DocumentVersion(
                 organization_id=org_id,
-                project_id=proj_id,
+                project_id=other_seeded["project_id"],
                 document_id=missing_blob_doc.id,
                 version_number=1,
                 content_hash="4" * 64,
@@ -1371,8 +1386,9 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
             db.flush()
             noblob_snap = OSKERepository(db).record_snapshot_with_manifest(
                 organization_id=org_id,
-                project_id=proj_id,
-                repository_id=repo_id,
+                project_id=other_seeded["project_id"],
+                repository_id=other_seeded["repo_id"],
+                branch_name="main",
                 commit_sha="d" * 40,
                 tree_sha="5" * 40,
                 status=RepositorySnapshotStatus.COMPLETE,
@@ -1511,9 +1527,9 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
         )
         assert (
             owner_client.post(
-                base_url,
+                f"/api/v1/organizations/{org_id}/projects/{other_seeded['project_id']}/proposals",
                 json={
-                    "repository_id": str(repo_id),
+                    "repository_id": str(other_seeded["repo_id"]),
                     "source_snapshot_id": str(noblob_snap_id),
                     "action_type": "MODIFY_FILE",
                     "title": "Missing git_blob_sha",
@@ -1750,3 +1766,1050 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
         assert branch_stale_resp.status_code == 409
         assert "default branch" in branch_stale_resp.json()["detail"].lower()
         assert owner_client.get(f"{base_url}/{draft2['id']}").json()["status"] == "STALE"
+
+
+def test_snapshot_branch_provenance_and_sync_isolation(db_engine: Engine) -> None:
+    """Verify sync captures exact fetched branch under drift & rejects invalid branch."""
+    factory = _session_factory(db_engine)
+    suffix = uuid.uuid4().hex[:8]
+    pk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = pk.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    settings = _test_settings(
+        github_app_id="999222",
+        github_app_slug="opspilot-prov-test",
+        github_app_client_id="Iv1.provtest",
+        github_app_client_secret="prov-secret",
+        github_app_private_key=priv_pem,
+        integration_encryption_key="v1:"
+        + base64.urlsafe_b64encode(b"opspilot-prov-test-key-32-bytes!").decode("ascii"),
+    )
+    Redis(
+        host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True
+    ).flushdb()
+
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    with owner_client:
+        owner_reg = _register_user(owner_client, email=f"prov-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+
+        with factory() as db:
+            proj = Project(organization_id=org_id, name=f"Prov {suffix}", slug=f"prov-{suffix}")
+            db.add(proj)
+            db.flush()
+            integ = Integration(
+                organization_id=org_id,
+                provider=IntegrationProvider.GITHUB.value,
+                installation_id=880000 + abs(hash(suffix)) % 90000,
+                external_account_id=990000,
+                external_account_login="acme",
+                external_account_type="Organization",
+                repository_selection="all",
+                status=IntegrationStatus.ACTIVE.value,
+            )
+            db.add(integ)
+            db.flush()
+            repo = Repository(
+                organization_id=org_id,
+                project_id=proj.id,
+                integration_id=integ.id,
+                connected_by_user_id=owner_id,
+                github_repo_id=abs(hash(f"prov-{suffix}")) % 1_000_000_000 + 20_000,
+                owner_name="acme",
+                repo_name=f"prov-repo-{suffix}",
+                full_name=f"acme/prov-repo-{suffix}",
+                default_branch="main",
+                is_private=True,
+                html_url=f"https://github.com/acme/prov-repo-{suffix}",
+                index_status=RepositoryIndexStatus.PENDING.value,
+            )
+            db.add(repo)
+            db.flush()
+
+            # Legacy snapshot with unknown branch provenance (branch_name=None)
+            legacy_doc = Document(
+                organization_id=org_id,
+                project_id=proj.id,
+                repository_id=repo.id,
+                source_type=DocumentSourceType.REPO_FILE.value,
+                title="app.py",
+                file_path="src/app.py",
+                mime_type="text/x-python",
+                language="python",
+                raw_file_sha256=None,
+                status=DocumentStatus.INDEXED.value,
+            )
+            db.add(legacy_doc)
+            db.flush()
+            legacy_ver = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj.id,
+                document_id=legacy_doc.id,
+                version_number=1,
+                content_hash="1" * 64,
+                git_blob_sha="b1" + "0" * 38,
+                commit_sha="1" * 40,
+                content_text="def ok():\n    return 1\n",
+                size_bytes=22,
+                line_count=2,
+                is_current=True,
+            )
+            db.add(legacy_ver)
+            db.flush()
+            legacy_snap = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj.id,
+                repository_id=repo.id,
+                branch_name=None,
+                commit_sha="1" * 40,
+                tree_sha="2" * 40,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=legacy_doc.id,
+                        document_version_id=legacy_ver.id,
+                        file_path="src/app.py",
+                        git_blob_sha="b1" + "0" * 38,
+                        language="python",
+                    )
+                ],
+            )
+            # Also seed an unrelated 'develop' branch snapshot
+            dev_snap = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj.id,
+                repository_id=repo.id,
+                branch_name="develop",
+                commit_sha="3" * 40,
+                tree_sha="4" * 40,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=legacy_doc.id,
+                        document_version_id=legacy_ver.id,
+                        file_path="src/app.py",
+                        git_blob_sha="b1" + "0" * 38,
+                        language="python",
+                    )
+                ],
+            )
+            db.commit()
+            proj_id, repo_id = proj.id, repo.id
+            legacy_snap_id, dev_snap_id = legacy_snap.id, dev_snap.id
+
+        # 1. Unknown-branch legacy snapshot & wrong-branch snapshot rejected; retrieval works
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(legacy_snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Reject legacy unknown branch",
+                    "description": "Legacy snapshots cannot anchor proposals",
+                    "target_branch": "main",
+                    "base_commit_sha": "1" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/new.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "x = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(dev_snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Reject develop snapshot on main",
+                    "description": "Cross-branch baseline forbidden",
+                    "target_branch": "main",
+                    "base_commit_sha": "3" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/new.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "x = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+        with factory() as db:
+            # Existing historical retrieval without branch filter continues working
+            assert (
+                OSKERepository(db).get_latest_snapshot(
+                    org_id,
+                    proj_id,
+                    repo_id,
+                    branch_name=None,
+                    status=RepositorySnapshotStatus.COMPLETE,
+                )
+                is not None
+            )
+
+        # 2. Run RepositorySyncExecutor on main (same commit as legacy!) & verify branch
+        blob_text = "def ok():\n    return 1\n"
+        blob_sha = "b1" + "0" * 38
+        flip_default_branch_mid_sync = {"enabled": False}
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path.endswith("/access_tokens"):
+                return httpx.Response(
+                    201,
+                    json={"token": "ghs_prov_sync_tok", "expires_at": "2099-01-01T00:00:00Z"},
+                )
+            if path.endswith("/branches/main"):
+                return httpx.Response(
+                    200,
+                    json={"commit": {"sha": "1" * 40, "commit": {"tree": {"sha": "2" * 40}}}},
+                )
+            if path.endswith("/branches/develop"):
+                return httpx.Response(
+                    200,
+                    json={"commit": {"sha": "3" * 40, "commit": {"tree": {"sha": "4" * 40}}}},
+                )
+            if "/git/trees/" in path:
+                tree_sha = path.rsplit("/", 1)[-1]
+                if flip_default_branch_mid_sync["enabled"]:
+                    # Mutate repo.default_branch while sync is actively running!
+                    with factory() as db2:
+                        row = db2.get(Repository, repo_id)
+                        assert row is not None
+                        row.default_branch = "trunk"
+                        db2.commit()
+                return httpx.Response(
+                    200,
+                    json={
+                        "sha": tree_sha,
+                        "truncated": False,
+                        "tree": [
+                            {
+                                "path": "src/app.py",
+                                "type": "blob",
+                                "sha": blob_sha,
+                                "size": len(blob_text.encode("utf-8")),
+                            }
+                        ],
+                    },
+                )
+            if "/git/blobs/" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "sha": blob_sha,
+                        "encoding": "base64",
+                        "size": len(blob_text.encode("utf-8")),
+                        "content": base64.b64encode(blob_text.encode("utf-8")).decode("ascii"),
+                    },
+                )
+            return httpx.Response(404, json={"message": "Not Found"})
+
+        transport = httpx.MockTransport(_handler)
+        gh_client = GitHubAppClient(settings=settings, transport=transport)
+        token_svc = GitHubTokenService(
+            settings=settings,
+            github_client=gh_client,
+            redis_client=Redis(
+                host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True
+            ),
+        )
+
+        # Create job 1 on main (same commit/tree as legacy snapshot!)
+        with factory() as db:
+            job1 = IngestionJobRepository(db).create_repo_sync_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                idempotency_key=f"prov1-{suffix}",
+            )
+            db.commit()
+            job1_id = job1.id
+
+        res1 = RepositorySyncExecutor(
+            session_factory=factory,
+            settings=settings,
+            github_client=gh_client,
+            token_service=token_svc,
+        ).execute_sync_job(org_id, job1_id, queued_via_celery=False)
+        assert res1.outcome == IngestionJobStatus.COMPLETED.value
+        assert res1.snapshot_id is not None
+        assert res1.snapshot_id != legacy_snap_id
+
+        with factory() as db:
+            main_snap = OSKERepository(db).get_snapshot_by_id(
+                org_id, proj_id, repo_id, res1.snapshot_id
+            )
+            legacy_after = OSKERepository(db).get_snapshot_by_id(
+                org_id, proj_id, repo_id, legacy_snap_id
+            )
+            assert main_snap is not None and main_snap.branch_name == "main"
+            assert legacy_after is not None and legacy_after.branch_name is None
+
+        # Verify snapshots API exposes branch_name cleanly
+        snaps_resp = owner_client.get(
+            f"/api/v1/organizations/{org_id}/projects/{proj_id}/repositories/{repo_id}/code-structure/snapshots"
+        )
+        assert snaps_resp.status_code == 200
+        branch_values = {item["id"]: item["branch_name"] for item in snaps_resp.json()["items"]}
+        assert branch_values[str(res1.snapshot_id)] == "main"
+        assert branch_values[str(legacy_snap_id)] is None
+        assert branch_values[str(dev_snap_id)] == "develop"
+
+        # 3. Mid-sync default branch change: force sync preserves 'main' when repo flips to 'trunk'
+        flip_default_branch_mid_sync["enabled"] = True
+        with factory() as db:
+            job2 = IngestionJobRepository(db).create_repo_sync_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                idempotency_key=f"prov2-{suffix}",
+                force_sync=True,
+            )
+            db.commit()
+            job2_id = job2.id
+
+        res2 = RepositorySyncExecutor(
+            session_factory=factory,
+            settings=settings,
+            github_client=gh_client,
+            token_service=token_svc,
+        ).execute_sync_job(org_id, job2_id, queued_via_celery=False)
+        assert res2.outcome == IngestionJobStatus.COMPLETED.value
+        with factory() as db:
+            snap2 = OSKERepository(db).get_snapshot_by_id(
+                org_id, proj_id, repo_id, res2.snapshot_id
+            )
+            assert snap2 is not None and snap2.branch_name == "main"
+            # Attempting to create a proposal targeting 'trunk' using the 'main' snapshot fails 422
+            repo_after = db.get(Repository, repo_id)
+            assert repo_after is not None and repo_after.default_branch == "trunk"
+
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(res2.snapshot_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Post-drift mismatch",
+                    "description": "Default branch changed after snapshot",
+                    "target_branch": "trunk",
+                    "base_commit_sha": "1" * 40,
+                    "file_operations": [
+                        {
+                            "path": "src/new.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "x = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+
+def test_latest_snapshot_enforcement_and_concurrent_sync_serialization(db_engine: Engine) -> None:
+    """Enforce latest COMPLETE snapshot per branch at submission and serialize with repo sync."""
+    settings = _test_settings()
+    factory = _session_factory(db_engine)
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client:
+        owner_reg = _register_user(owner_client, email=f"latest-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap1_id = seeded["snapshot_id"]
+        doc_id = seeded["doc_id"]
+        ver1_id = seeded["version_id"]
+        blob1 = seeded["blob_sha"]
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        # 1. Draft created while S1 is latest succeeds
+        draft_s1 = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap1_id),
+                "action_type": "MODIFY_FILE",
+                "title": "Draft on S1",
+                "description": "Created before S2",
+                "target_branch": "main",
+                "base_commit_sha": seeded["commit_sha"],
+                "file_operations": [
+                    {
+                        "path": "src/existing.py",
+                        "operation_type": "MODIFY_FILE",
+                        "expected_blob_sha": blob1,
+                        "proposed_content": "def verify_token():\n    return False\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert draft_s1.status_code == 201
+        draft_s1_id = draft_s1.json()["id"]
+
+        # 2. Newer COMPLETE snapshot S_dev arrives on 'develop' -> MUST NOT affect 'main' latest!
+        with factory() as db:
+            snap_dev = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                branch_name="develop",
+                commit_sha="b1" + "1" * 38,
+                tree_sha="b2" + "1" * 38,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=doc_id,
+                        document_version_id=ver1_id,
+                        file_path="src/existing.py",
+                        git_blob_sha=blob1,
+                        language="python",
+                    )
+                ],
+            )
+            snap_dev_id = snap_dev.id
+            db.commit()
+
+        # Proposing using S_dev for 'main' rejected 422 (wrong branch not substituted)
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_dev_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "Wrong branch snap",
+                    "description": "Should fail 422",
+                    "target_branch": "main",
+                    "base_commit_sha": "b1" + "1" * 38,
+                    "file_operations": [
+                        {
+                            "path": "src/x.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "x=1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 422
+        )
+
+        # Meanwhile draft_s1 on 'main' is STILL CURRENT & eligible while S_dev is on another branch
+        detail_before_s2 = owner_client.get(f"{base_url}/{draft_s1_id}").json()
+        assert detail_before_s2["snapshot_freshness"] == "CURRENT"
+        assert detail_before_s2["baseline_eligible"] is True
+        assert detail_before_s2["source_snapshot_branch"] == "main"
+
+        # 3. Newer COMPLETE snapshot S2 on 'main' -> draft_s1 OUTDATED & submit returns 409!
+        c2 = "c2" + "0" * 38
+        b2 = "d2" + "0" * 38
+        with factory() as db:
+            db.execute(
+                update(DocumentVersion)
+                .where(
+                    DocumentVersion.document_id == doc_id,
+                    DocumentVersion.is_current.is_(True),
+                )
+                .values(is_current=False)
+            )
+            db.flush()
+            ver2 = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=doc_id,
+                version_number=2,
+                content_hash="9" * 64,
+                git_blob_sha=b2,
+                commit_sha=c2,
+                content_text="def verify_token():\n    return 'v2'\n",
+                size_bytes=37,
+                line_count=2,
+                is_current=True,
+            )
+            db.add(ver2)
+            db.flush()
+            snap2 = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                branch_name="main",
+                commit_sha=c2,
+                tree_sha="e2" + "0" * 38,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=doc_id,
+                        document_version_id=ver2.id,
+                        file_path="src/existing.py",
+                        git_blob_sha=b2,
+                        language="python",
+                    )
+                ],
+            )
+            snap2_id = snap2.id
+            db.commit()
+
+        # Draft detail exposes OUTDATED & ineligible baseline
+        detail_after_s2 = owner_client.get(f"{base_url}/{draft_s1_id}").json()
+        assert detail_after_s2["snapshot_freshness"] == "OUTDATED"
+        assert detail_after_s2["baseline_eligible"] is False
+        assert detail_after_s2["latest_branch_snapshot_id"] == str(snap2_id)
+
+        # Submitting older draft S1 fails 409; creating new draft against S1 fails 409
+        sub_old = owner_client.post(
+            f"{base_url}/{draft_s1_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub_old.status_code == 409
+        assert "outdated" in sub_old.json()["detail"].lower()
+
+        assert (
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap1_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "New draft on S1 when S2 exists",
+                    "description": "Must fail 409",
+                    "target_branch": "main",
+                    "base_commit_sha": seeded["commit_sha"],
+                    "file_operations": [
+                        {
+                            "path": "src/new2.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "y=1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 409
+        )
+
+        # Creating and submitting against S2 succeeds
+        draft_s2 = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap2_id),
+                "action_type": "MODIFY_FILE",
+                "title": "Draft on latest S2",
+                "description": "Valid against S2",
+                "target_branch": "main",
+                "base_commit_sha": c2,
+                "file_operations": [
+                    {
+                        "path": "src/existing.py",
+                        "operation_type": "MODIFY_FILE",
+                        "expected_blob_sha": b2,
+                        "proposed_content": "def verify_token():\n    return 'fixed'\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert draft_s2.status_code == 201
+        draft_s2_id = uuid.UUID(draft_s2.json()["id"])
+
+        # 4. Concurrency race: Repository sync finalizer FOR UPDATE vs submit_proposal
+        c3 = "c3" + "0" * 38
+        b3 = "d3" + "0" * 38
+        barrier = threading.Barrier(2)
+
+        def _sync_step5() -> None:
+            with factory() as db:
+                barrier.wait(timeout=10)
+                repo_row = db.scalar(
+                    select(Repository)
+                    .where(
+                        Repository.organization_id == org_id,
+                        Repository.project_id == proj_id,
+                        Repository.id == repo_id,
+                    )
+                    .with_for_update()
+                )
+                assert repo_row is not None
+                db.execute(
+                    update(DocumentVersion)
+                    .where(
+                        DocumentVersion.document_id == doc_id,
+                        DocumentVersion.is_current.is_(True),
+                    )
+                    .values(is_current=False)
+                )
+                db.flush()
+                ver3 = DocumentVersion(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    document_id=doc_id,
+                    version_number=3,
+                    content_hash="8" * 64,
+                    git_blob_sha=b3,
+                    commit_sha=c3,
+                    content_text="def verify_token():\n    return 'v3'\n",
+                    size_bytes=37,
+                    line_count=2,
+                    is_current=True,
+                )
+                db.add(ver3)
+                db.flush()
+                OSKERepository(db).record_snapshot_with_manifest(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    repository_id=repo_id,
+                    branch_name="main",
+                    commit_sha=c3,
+                    tree_sha="e3" + "0" * 38,
+                    status=RepositorySnapshotStatus.COMPLETE,
+                    expected_file_count=1,
+                    manifest_entries=[
+                        SnapshotManifestEntryInput(
+                            document_id=doc_id,
+                            document_version_id=ver3.id,
+                            file_path="src/existing.py",
+                            git_blob_sha=b3,
+                            language="python",
+                        )
+                    ],
+                )
+                db.commit()
+            invalidate_superseded_proposals_best_effort(
+                factory,
+                settings=settings,
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                default_branch="main",
+                commit_sha=c3,
+            )
+
+        def _race_submit() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                user_row = db.get(User, owner_id)
+                assert org_row and user_row
+                barrier.wait(timeout=10)
+                try:
+                    submitted = ApprovalService(db=db, settings=settings).submit_proposal(
+                        organization=org_row,
+                        project_id=proj_id,
+                        proposal_id=draft_s2_id,
+                        actor=user_row,
+                        payload=ActionProposalSubmitRequest(),
+                    )
+                    return f"submitted:{submitted.status}"
+                except ApprovalConflictError:
+                    return "rejected:outdated"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sync = pool.submit(_sync_step5)
+            f_sub = pool.submit(_race_submit)
+            f_sync.result()
+            race_outcome = f_sub.result()
+
+        # Either S3 won lock first (submit rejected 409) OR submit won -> sync marked STALE!
+        with factory() as db:
+            final_prop = db.get(ActionProposal, draft_s2_id)
+            assert final_prop is not None
+            if race_outcome == "rejected:outdated":
+                assert final_prop.status == "DRAFT"
+            else:
+                assert race_outcome == "submitted:PENDING_APPROVAL"
+                assert final_prop.status == "STALE"
+
+
+def test_staleness_detection_branch_provenance_and_matrix(db_engine: Engine) -> None:
+    """Exercise all staleness edge cases directly against PostgreSQL snapshots."""
+    settings = _test_settings()
+    factory = _session_factory(db_engine)
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"stale-own-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"stale-adm-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+
+        seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap1_id = seeded["snapshot_id"]
+        doc_id = seeded["doc_id"]
+        ver1_id = seeded["version_id"]
+        c1 = seeded["commit_sha"]
+        b1 = seeded["blob_sha"]
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        def _submit_prop(title: str, ops: list[dict[str, object]]) -> dict[str, object]:
+            cr = owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap1_id),
+                    "action_type": ops[0]["operation_type"],
+                    "title": title,
+                    "description": "Staleness test matrix",
+                    "target_branch": "main",
+                    "base_commit_sha": c1,
+                    "file_operations": ops,
+                },
+                headers=_csrf_headers(owner_client),
+            )
+            assert cr.status_code == 201, cr.text
+            sub = owner_client.post(
+                f"{base_url}/{cr.json()['id']}/submit",
+                json={},
+                headers=_csrf_headers(owner_client),
+            )
+            assert sub.status_code == 200, sub.text
+            return sub.json()
+
+        # Submit 4 proposals while S1 is latest:
+        # (A) MODIFY existing.py (to test created_at <= submitted_at bypass removal)
+        p_pre_submit = _submit_prop(
+            "Pre-submit timestamp drift",
+            [
+                {
+                    "path": "src/existing.py",
+                    "operation_type": "MODIFY_FILE",
+                    "expected_blob_sha": b1,
+                    "proposed_content": "def verify_token():\n    return False\n",
+                }
+            ],
+        )
+        # (B) DELETE existing.py
+        p_deleted = _submit_prop(
+            "Delete file later deleted",
+            [
+                {
+                    "path": "src/existing.py",
+                    "operation_type": "DELETE_FILE",
+                    "expected_blob_sha": b1,
+                }
+            ],
+        )
+        # (C) CREATE src/new_target.py
+        p_create_collides = _submit_prop(
+            "Create file created later",
+            [
+                {
+                    "path": "src/new_target.py",
+                    "operation_type": "CREATE_FILE",
+                    "proposed_content": "NEW = 1\n",
+                }
+            ],
+        )
+        # (D) CREATE src/untouched.py (unrelated files changing should NOT mark stale!)
+        p_unrelated_safe = _submit_prop(
+            "Create unrelated path",
+            [
+                {
+                    "path": "src/untouched.py",
+                    "operation_type": "CREATE_FILE",
+                    "proposed_content": "SAFE = True\n",
+                }
+            ],
+        )
+
+        # Case 1: Unrelated file changed in S2 (existing.py kept; new_target absent)
+        with factory() as db:
+            unrel_doc = Document(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                source_type=DocumentSourceType.REPO_FILE.value,
+                title="unrelated.py",
+                file_path="src/unrelated.py",
+                mime_type="text/x-python",
+                language="python",
+                raw_file_sha256=None,
+                status=DocumentStatus.INDEXED.value,
+            )
+            db.add(unrel_doc)
+            db.flush()
+            unrel_ver = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=unrel_doc.id,
+                version_number=1,
+                content_hash="7" * 64,
+                git_blob_sha="f1" + "0" * 38,
+                commit_sha="c2" + "1" * 38,
+                content_text="U = 1\n",
+                size_bytes=6,
+                line_count=1,
+                is_current=True,
+            )
+            db.add(unrel_ver)
+            db.flush()
+            snap_unrel = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                branch_name="main",
+                commit_sha="c2" + "1" * 38,
+                tree_sha="t2" + "1" * 38,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=2,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=doc_id,
+                        document_version_id=ver1_id,
+                        file_path="src/existing.py",
+                        git_blob_sha=b1,
+                        language="python",
+                    ),
+                    SnapshotManifestEntryInput(
+                        document_id=unrel_doc.id,
+                        document_version_id=unrel_ver.id,
+                        file_path="src/unrelated.py",
+                        git_blob_sha="f1" + "0" * 38,
+                        language="python",
+                    ),
+                ],
+            )
+            snap_unrel_id = snap_unrel.id
+            db.commit()
+
+        # p_unrelated_safe reports OUTDATED freshness yet baseline_eligible=True and approves!
+        unrel_detail = owner_client.get(f"{base_url}/{p_unrelated_safe['id']}").json()
+        assert unrel_detail["snapshot_freshness"] == "OUTDATED"
+        assert unrel_detail["baseline_eligible"] is True
+        assert (
+            admin_client.post(
+                f"{base_url}/{p_unrelated_safe['id']}/approve",
+                json={"expected_payload_sha256": p_unrelated_safe["payload_sha256"]},
+                headers=_csrf_headers(admin_client),
+            ).status_code
+            == 200
+        )
+
+        # Case 2: Relevant file changed in S3 with created_at <= submitted_at (still STALE!)
+        with factory() as db:
+            db.execute(
+                update(DocumentVersion)
+                .where(
+                    DocumentVersion.document_id == doc_id,
+                    DocumentVersion.is_current.is_(True),
+                )
+                .values(is_current=False)
+            )
+            db.flush()
+            ver_mod = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=doc_id,
+                version_number=2,
+                content_hash="6" * 64,
+                git_blob_sha="e9" + "0" * 38,
+                commit_sha="c3" + "1" * 38,
+                content_text="def verify_token():\n    return 'changed'\n",
+                size_bytes=40,
+                line_count=2,
+                is_current=True,
+            )
+            db.add(ver_mod)
+            db.flush()
+            snap_mod = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                branch_name="main",
+                commit_sha="c3" + "1" * 38,
+                tree_sha="t3" + "1" * 38,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=doc_id,
+                        document_version_id=ver_mod.id,
+                        file_path="src/existing.py",
+                        git_blob_sha="e9" + "0" * 38,
+                        language="python",
+                    )
+                ],
+            )
+            # Make S3 newer than S1/S2 while STILL earlier than p_pre_submit.submitted_at
+            # (proves legacy created_at <= submitted_at bypass is gone)
+            p_row = db.get(ActionProposal, uuid.UUID(p_pre_submit["id"]))
+            s1_ts = db.get(RepositorySnapshot, snap1_id)
+            s2_ts = db.get(RepositorySnapshot, snap_unrel_id)
+            assert p_row is not None and p_row.submitted_at is not None
+            assert s1_ts is not None and s2_ts is not None
+            s1_ts.created_at = p_row.submitted_at - timedelta(minutes=10)
+            s2_ts.created_at = p_row.submitted_at - timedelta(minutes=8)
+            snap_mod.created_at = p_row.submitted_at - timedelta(minutes=5)
+            db.commit()
+
+        assert (
+            admin_client.post(
+                f"{base_url}/{p_pre_submit['id']}/approve",
+                json={"expected_payload_sha256": p_pre_submit["payload_sha256"]},
+                headers=_csrf_headers(admin_client),
+            ).status_code
+            == 409
+        )
+        assert owner_client.get(f"{base_url}/{p_pre_submit['id']}").json()["status"] == "STALE"
+
+        # Case 3 & 4: Target file deleted AND CREATE_FILE path created in S4 -> both STALE
+        with factory() as db:
+            tgt_doc = Document(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                source_type=DocumentSourceType.REPO_FILE.value,
+                title="new_target.py",
+                file_path="src/new_target.py",
+                mime_type="text/x-python",
+                language="python",
+                raw_file_sha256=None,
+                status=DocumentStatus.INDEXED.value,
+            )
+            db.add(tgt_doc)
+            db.flush()
+            tgt_ver = DocumentVersion(
+                organization_id=org_id,
+                project_id=proj_id,
+                document_id=tgt_doc.id,
+                version_number=1,
+                content_hash="5" * 64,
+                git_blob_sha="aa" + "0" * 38,
+                commit_sha="c4" + "1" * 38,
+                content_text="NEW = 9\n",
+                size_bytes=8,
+                line_count=1,
+                is_current=True,
+            )
+            db.add(tgt_ver)
+            db.flush()
+            snap_del_and_create = OSKERepository(db).record_snapshot_with_manifest(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                branch_name="main",
+                commit_sha="c4" + "1" * 38,
+                tree_sha="t4" + "1" * 38,
+                status=RepositorySnapshotStatus.COMPLETE,
+                expected_file_count=1,
+                manifest_entries=[
+                    SnapshotManifestEntryInput(
+                        document_id=tgt_doc.id,
+                        document_version_id=tgt_ver.id,
+                        file_path="src/new_target.py",
+                        git_blob_sha="aa" + "0" * 38,
+                        language="python",
+                    )
+                ],
+            )
+            # Ensure snap_del_and_create is strictly newest
+            snap_del_and_create.created_at = datetime.now(UTC) + timedelta(seconds=5)
+            snap_mod_id = snap_mod.id
+            snap_del_create_id = snap_del_and_create.id
+            db.commit()
+
+        assert (
+            admin_client.post(
+                f"{base_url}/{p_deleted['id']}/approve",
+                json={"expected_payload_sha256": p_deleted["payload_sha256"]},
+                headers=_csrf_headers(admin_client),
+            ).status_code
+            == 409
+        )
+        assert owner_client.get(f"{base_url}/{p_deleted['id']}").json()["status"] == "STALE"
+
+        assert (
+            admin_client.post(
+                f"{base_url}/{p_create_collides['id']}/approve",
+                json={"expected_payload_sha256": p_create_collides["payload_sha256"]},
+                headers=_csrf_headers(admin_client),
+            ).status_code
+            == 409
+        )
+        assert owner_client.get(f"{base_url}/{p_create_collides['id']}").json()["status"] == "STALE"
+
+        # Case 5-7: Fail closed for missing latest, branch mismatch, & commit mismatch
+        with factory() as db:
+            svc = ApprovalService(db=db, settings=settings)
+            org_row = db.get(Organization, org_id)
+            assert org_row is not None
+
+            # Use a fresh pending proposal for direct _detect_staleness_reason matrix verification
+            p_check = db.get(ActionProposal, uuid.UUID(p_unrelated_safe["id"]))
+            assert p_check is not None
+
+            # (a) Missing latest complete snapshot on branch -> fails closed!
+            for sid in (snap1_id, snap_unrel_id, snap_mod_id, snap_del_create_id):
+                srow = db.get(RepositorySnapshot, sid)
+                assert srow is not None
+                srow.status = RepositorySnapshotStatus.INCOMPLETE.value
+            db.flush()
+            reason_missing = svc._detect_staleness_reason(p_check)
+            assert reason_missing is not None
+            assert (
+                "incomplete" in reason_missing.lower()
+                or "no verified complete" in reason_missing.lower()
+            )
+
+            # Restore S1 complete -> verify missing latest on other branch fails closed
+            s1_row = db.get(RepositorySnapshot, snap1_id)
+            assert s1_row is not None
+            s1_row.status = RepositorySnapshotStatus.COMPLETE.value
+            s1_row.branch_name = "develop"
+            db.flush()
+            reason_branch_mismatch = svc._detect_staleness_reason(p_check)
+            assert reason_branch_mismatch is not None and "branch" in reason_branch_mismatch.lower()
+
+            # Restore S1 branch='main', tamper base commit comparison -> fail closed
+            s1_row.branch_name = "main"
+            s1_row.commit_sha = "f" * 40
+            db.flush()
+            reason_commit_mismatch = svc._detect_staleness_reason(p_check)
+            assert (
+                reason_commit_mismatch is not None
+                and "commit sha" in reason_commit_mismatch.lower()
+            )
+            db.rollback()

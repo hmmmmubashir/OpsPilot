@@ -95,9 +95,9 @@ frontend/src/
 
 ---
 
-## 6. Approval Governance Workspace (Task 10 — Milestones 1 & 1.1)
+## 6. Approval Governance Workspace (Task 10 — Milestones 1, 1.1 & 1.2)
 
 - **Route & Query Layer (`src/pages/ApprovalsPage.tsx`, `src/services/approvalService.ts`, `src/hooks/useApprovals.ts`)**: Uses tenant-scoped query keys (`["organizations", orgId, "proposals", ...]`) synced with `useWorkspaceStore` and `useCurrentUser` (for client-side separation-of-duties visibility hints backed by authoritative backend RBAC).
 - **Interactive Modules (`src/features/approvals/`)**:
-  - `CreateProposalDialog`: Role-gated (`owner`/`admin`/`member`) creation & immediate optional submission across `CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, and `CREATE_PULL_REQUEST`, requiring a `COMPLETE` `RepositorySnapshot` baseline and locking `target_branch` to the repository default branch in Milestone 1.
-  - `ProposalDetailPanel`: Inspects typed diffs/content, `+added/~modified/-deleted` counts, `SHA-256 Verified` vs `Integrity Mismatch` status, explicit `"Approved — execution has not occurred."` state banner, confirmation dialogs binding `expected_payload_sha256`, and chronological `proposal_audit_events`.
+  - `CreateProposalDialog`: Role-gated (`owner`/`admin`/`member`) creation & immediate optional submission across `CREATE_FILE`, `MODIFY_FILE`, `DELETE_FILE`, and `CREATE_PULL_REQUEST`, displaying snapshot branch provenance, commit, freshness (`Latest eligible` vs `Superseded` / `Unknown branch` / `Wrong branch`), blocking submission on ineligible/stale baselines, and locking `target_branch` to the repository default branch in Milestone 1.
+  - `ProposalDetailPanel`: Inspects typed diffs/content, `+added/~modified/-deleted` counts, snapshot branch/commit provenance, freshness/eligibility badge (`CURRENT`, `OUTDATED`, `UNKNOWN_BRANCH`, `BRANCH_MISMATCH`, `MISSING`) with regeneration warnings, `SHA-256 Verified` vs `Integrity Mismatch` status, explicit `"Approved — execution has not occurred."` state banner, confirmation dialogs binding `expected_payload_sha256`, and chronological `proposal_audit_events`.

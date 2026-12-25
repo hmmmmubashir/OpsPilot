@@ -22,6 +22,13 @@ export type ProposalAuditEventType =
   | "EXPIRED"
   | "MARKED_STALE";
 
+export type SnapshotFreshness =
+  | "CURRENT"
+  | "OUTDATED"
+  | "UNKNOWN_BRANCH"
+  | "BRANCH_MISMATCH"
+  | "MISSING";
+
 export interface FileOperationSourceMetadata {
   summary: string | null;
   language: string | null;
@@ -79,6 +86,13 @@ export interface ActionProposalSummary {
   requester_full_name: string | null;
   source_investigation_id: string | null;
   source_snapshot_id: string | null;
+  source_snapshot_branch: string | null;
+  source_snapshot_status: string | null;
+  latest_branch_snapshot_id: string | null;
+  latest_branch_snapshot_commit_sha: string | null;
+  snapshot_freshness: SnapshotFreshness;
+  baseline_eligible: boolean;
+  baseline_eligibility_reason: string | null;
   action_type: ProposalActionType;
   title: string;
   description: string;

@@ -35,6 +35,7 @@ class RepositorySnapshotResponse(BaseModel):
     organization_id: uuid.UUID
     project_id: uuid.UUID
     repository_id: uuid.UUID
+    branch_name: str | None = None
     commit_sha: str
     tree_sha: str
     status: RepositorySnapshotStatus

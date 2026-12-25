@@ -112,6 +112,13 @@ function makeProposalDetail(overrides: Partial<ActionProposalDetail> = {}): Acti
     requester_full_name: "Member Requester",
     source_investigation_id: INV_ID,
     source_snapshot_id: "66666666-6666-6666-6666-666666666666",
+    source_snapshot_branch: "main",
+    source_snapshot_status: "complete",
+    latest_branch_snapshot_id: "66666666-6666-6666-6666-666666666666",
+    latest_branch_snapshot_commit_sha: "b".repeat(40),
+    snapshot_freshness: "CURRENT",
+    baseline_eligible: true,
+    baseline_eligibility_reason: null,
     action_type: "MODIFY_FILE",
     title: "Enforce audience check in verify_token",
     description: "Adds explicit audience check grounded in E1.",
@@ -256,6 +263,7 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
           organization_id: ORG_ID,
           project_id: PROJ_ID,
           repository_id: REPO_ID,
+          branch_name: "main",
           commit_sha: "b".repeat(40),
           tree_sha: "c".repeat(40),
           status: "complete",
@@ -467,5 +475,70 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
         expect.stringContaining("ui-reject-"),
       );
     });
+  });
+
+  it("displays snapshot provenance & freshness and blocks submission on outdated or unknown-branch snapshots", async () => {
+    vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(makeUser("member", REQUESTER_ID));
+    vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(makeOrgs("member"));
+
+    const outdatedDraft = makeProposalDetail({
+      status: "DRAFT",
+      submitted_at: null,
+      canonical_payload_snapshot: null,
+      source_snapshot_branch: "main",
+      latest_branch_snapshot_id: "66666666-6666-6666-6666-666666666699",
+      latest_branch_snapshot_commit_sha: "f".repeat(40),
+      snapshot_freshness: "OUTDATED",
+      baseline_eligible: false,
+      baseline_eligibility_reason:
+        "Newer complete snapshot 'ffffffff' exists on branch 'main'. Regenerate the proposal against the latest snapshot before submitting.",
+    });
+    vi.spyOn(approvalService, "listOrganizationProposals").mockResolvedValue({
+      items: [outdatedDraft],
+      total: 1,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(approvalService, "getProposalDetail").mockResolvedValue(outdatedDraft);
+    vi.spyOn(approvalService, "listProposalAuditEvents").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
+
+    // Legacy unknown-branch snapshot is ineligible and superseded snapshot cannot submit
+    vi.spyOn(investigationService, "listRepositorySnapshots").mockResolvedValue({
+      items: [
+        {
+          id: "66666666-6666-6666-6666-666666666601",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          repository_id: REPO_ID,
+          branch_name: null,
+          commit_sha: "d".repeat(40),
+          tree_sha: "e".repeat(40),
+          status: "complete",
+          file_count: 10,
+          expected_file_count: 10,
+          created_at: "2026-12-24T12:00:00Z",
+        },
+      ],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+
+    renderApprovals();
+
+    expect(await screen.findByText(/OUTDATED · Ineligible/i)).toBeInTheDocument();
+    expect(screen.getByText(/Regenerate the proposal against the latest snapshot/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Submit for Approval" })).toBeDisabled();
+
+    // Open New Proposal modal with only a legacy unknown-branch snapshot -> blocked
+    fireEvent.click(screen.getByRole("button", { name: "New Proposal" }));
+    expect(await screen.findByText(/Unknown branch \(Legacy\) · Ineligible/i)).toBeInTheDocument();
+    expect(screen.getByText(/Legacy snapshot lacks branch provenance/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
   });
 });

@@ -26,6 +26,20 @@ class ApprovalRepository:
     def __init__(self, db: Session) -> None:
         self._db = db
 
+    def get_repository_id_for_proposal(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        proposal_id: uuid.UUID,
+    ) -> uuid.UUID | None:
+        """Fetch only the parent repository_id without hydrating an ORM entity before locking."""
+        stmt = select(ActionProposal.repository_id).where(
+            ActionProposal.organization_id == organization_id,
+            ActionProposal.project_id == project_id,
+            ActionProposal.id == proposal_id,
+        )
+        return self._db.scalar(stmt)
+
     def get_by_id(
         self,
         organization_id: uuid.UUID,
@@ -41,7 +55,7 @@ class ApprovalRepository:
             ActionProposal.id == proposal_id,
         )
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self._db.scalar(stmt)
 
     def create_proposal(self, proposal: ActionProposal) -> ActionProposal:
@@ -107,7 +121,7 @@ class ApprovalRepository:
         if target_branch is not None:
             stmt = stmt.where(ActionProposal.target_branch == target_branch)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return list(self._db.scalars(stmt).all())
 
     def get_batch_context_maps(

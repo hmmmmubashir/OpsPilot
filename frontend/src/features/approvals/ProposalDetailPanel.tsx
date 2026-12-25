@@ -120,10 +120,12 @@ export function ProposalDetailPanel({
     proposal.status === "PENDING_APPROVAL" &&
     isOwnerOrAdmin &&
     !isCreator &&
-    proposal.integrity_verified;
+    proposal.integrity_verified &&
+    proposal.baseline_eligible;
   const canSubmitDraft =
     proposal.status === "DRAFT" &&
     (isOwnerOrAdmin || (userRole === "member" && isCreator));
+  const submitBlockedByBaseline = !proposal.baseline_eligible;
   const canCancel =
     (proposal.status === "DRAFT" || proposal.status === "PENDING_APPROVAL") &&
     (isOwnerOrAdmin || (userRole === "member" && isCreator));
@@ -249,6 +251,20 @@ export function ProposalDetailPanel({
               </span>
             </div>
           )}
+
+          {(proposal.status === "DRAFT" || proposal.status === "PENDING_APPROVAL") &&
+            !proposal.baseline_eligible && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {proposal.baseline_eligibility_reason ??
+                    "Selected baseline snapshot is ineligible; regenerate this proposal against the latest complete snapshot."}
+                </span>
+              </div>
+            )}
         </CardHeader>
 
         <CardContent className="space-y-5">
@@ -266,6 +282,26 @@ export function ProposalDetailPanel({
                 <GitBranch className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                 {proposal.target_branch} @ {proposal.base_commit_sha.slice(0, 10)}
               </p>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)]">Snapshot Provenance & Freshness</span>
+              <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[var(--text-primary)]">
+                <span className="font-mono">
+                  {proposal.source_snapshot_branch ?? "Unknown (Legacy)"} @{" "}
+                  {proposal.base_commit_sha.slice(0, 8)}
+                </span>
+                <Badge variant={proposal.baseline_eligible ? "success" : "warning"}>
+                  {proposal.snapshot_freshness} ·{" "}
+                  {proposal.baseline_eligible ? "Eligible" : "Ineligible"}
+                </Badge>
+              </p>
+              {proposal.latest_branch_snapshot_commit_sha &&
+                proposal.snapshot_freshness === "OUTDATED" && (
+                  <p className="mt-0.5 font-mono text-[11px] text-amber-200/90">
+                    Latest on {proposal.target_branch}:{" "}
+                    {proposal.latest_branch_snapshot_commit_sha.slice(0, 10)}
+                  </p>
+                )}
             </div>
             <div>
               <span className="text-[var(--text-muted)]">Requester</span>
@@ -433,7 +469,7 @@ export function ProposalDetailPanel({
               {canSubmitDraft && (
                 <Button
                   type="button"
-                  disabled={submitMutation.isPending}
+                  disabled={submitMutation.isPending || submitBlockedByBaseline}
                   onClick={() =>
                     void runAction(() =>
                       submitMutation.mutateAsync({

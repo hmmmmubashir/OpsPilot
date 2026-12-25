@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -102,6 +104,25 @@ def _sanitize_decision_comment(comment: str | None) -> str | None:
     return cleaned if cleaned else None
 
 
+@dataclass(frozen=True, slots=True)
+class ProposalBaselineContext:
+    """Server-computed baseline provenance and freshness summary for UI review."""
+
+    source_snapshot_branch: str | None = None
+    source_snapshot_status: str | None = None
+    latest_branch_snapshot_id: uuid.UUID | None = None
+    latest_branch_snapshot_commit_sha: str | None = None
+    snapshot_freshness: Literal[
+        "CURRENT",
+        "OUTDATED",
+        "UNKNOWN_BRANCH",
+        "BRANCH_MISMATCH",
+        "MISSING",
+    ] = "MISSING"
+    baseline_eligible: bool = False
+    baseline_eligibility_reason: str | None = None
+
+
 class ApprovalService:
     """Orchestrates ActionProposal drafts, verification, separation of duties, and audit history."""
 
@@ -120,6 +141,8 @@ class ApprovalService:
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         repository_id: uuid.UUID,
+        *,
+        for_update: bool = False,
     ) -> Repository:
         project = self._projects.get_by_id(
             organization_id=organization_id,
@@ -132,6 +155,7 @@ class ApprovalService:
             organization_id,
             project_id,
             repository_id,
+            for_update=for_update,
         )
         if repo is None:
             raise ApprovalNotFoundError("Repository not found in this project.")
@@ -219,6 +243,7 @@ class ApprovalService:
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         repository_id: uuid.UUID,
+        target_branch: str,
         source_snapshot_id: uuid.UUID | None,
         base_commit_sha: str,
         file_operations: list[ProposedFileOperation],
@@ -240,9 +265,37 @@ class ApprovalService:
             raise ApprovalConflictError(
                 "Referenced repository snapshot is incomplete and cannot anchor a proposal."
             )
+        if snapshot.branch_name is None:
+            raise ApprovalValidationError(
+                "Referenced repository snapshot has unknown branch provenance and cannot anchor "
+                "a proposal."
+            )
+        if snapshot.branch_name != target_branch:
+            raise ApprovalValidationError(
+                f"Referenced snapshot branch '{snapshot.branch_name}' does not match "
+                f"proposal target branch '{target_branch}'."
+            )
         if snapshot.commit_sha.lower() != base_commit_sha.lower():
             raise ApprovalValidationError(
                 "base_commit_sha must match the referenced repository snapshot commit SHA."
+            )
+
+        latest_complete = self._oske.get_latest_snapshot(
+            organization_id,
+            project_id,
+            repository_id,
+            branch_name=target_branch,
+            status=RepositorySnapshotStatus.COMPLETE,
+        )
+        if latest_complete is None:
+            raise ApprovalConflictError(
+                f"No verified complete snapshot exists for branch '{target_branch}'."
+            )
+        if latest_complete.id != snapshot.id:
+            raise ApprovalConflictError(
+                f"Selected snapshot '{snapshot.commit_sha}' is outdated for branch "
+                f"'{target_branch}'; regenerate the proposal against latest complete snapshot "
+                f"'{latest_complete.commit_sha}'."
             )
 
         target_paths = [op.path for op in file_operations]
@@ -391,102 +444,105 @@ class ApprovalService:
         payload: ActionProposalCreateRequest,
     ) -> ActionProposal:
         """Create a validated DRAFT ActionProposal and append CREATED audit event."""
-        repo = self._require_project_and_repo(
-            organization.id,
-            project_id,
-            payload.repository_id,
-        )
-
-        membership = self._memberships.get_membership(organization.id, actor.id)
-        if membership is None or membership.role not in {
-            MembershipRole.OWNER.value,
-            MembershipRole.ADMIN.value,
-            MembershipRole.MEMBER.value,
-        }:
-            raise ApprovalForbiddenError("Insufficient permissions to create proposals.")
-
         try:
-            (
-                norm_title,
-                norm_desc,
-                norm_branch,
-                norm_commit,
-                norm_ops,
-                norm_pr,
-            ) = validate_and_normalize_proposal_payload(
-                action_type=payload.action_type,
-                title=payload.title,
-                description=payload.description,
-                target_branch=payload.target_branch,
-                base_commit_sha=payload.base_commit_sha,
-                file_operations=payload.file_operations,
-                pull_request=payload.pull_request,
-                settings=self._settings,
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            repo = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                payload.repository_id,
+                for_update=True,
             )
-        except ProposalValidationError as exc:
-            raise ApprovalValidationError(str(exc)) from exc
 
-        norm_branch = self._validate_branch_scope(
-            repo=repo,
-            action_type=payload.action_type,
-            target_branch=norm_branch,
-            pull_request=norm_pr,
-        )
-        self._validate_snapshot_and_file_baselines(
-            organization_id=organization.id,
-            project_id=project_id,
-            repository_id=repo.id,
-            source_snapshot_id=payload.source_snapshot_id,
-            base_commit_sha=norm_commit,
-            file_operations=norm_ops,
-        )
-        resolved_findings, resolved_evidence = self._validate_and_resolve_investigation_links(
-            organization_id=organization.id,
-            project_id=project_id,
-            repository_id=repo.id,
-            source_snapshot_id=payload.source_snapshot_id,
-            source_investigation_id=payload.source_investigation_id,
-            finding_ids=payload.finding_ids,
-            evidence_ids=payload.evidence_ids,
-            file_operations=norm_ops,
-        )
+            membership = self._memberships.get_membership(organization.id, actor.id)
+            if membership is None or membership.role not in {
+                MembershipRole.OWNER.value,
+                MembershipRole.ADMIN.value,
+                MembershipRole.MEMBER.value,
+            }:
+                raise ApprovalForbiddenError("Insufficient permissions to create proposals.")
 
-        stored_payload, _, digest = compute_canonical_payload_and_hash(
-            payload_schema_version=PAYLOAD_SCHEMA_VERSION,
-            organization_id=organization.id,
-            project_id=project_id,
-            repository_id=repo.id,
-            action_type=payload.action_type,
-            target_branch=norm_branch,
-            base_commit_sha=norm_commit,
-            source_snapshot_id=payload.source_snapshot_id,
-            source_investigation_id=payload.source_investigation_id,
-            finding_ids=resolved_findings,
-            evidence_references=resolved_evidence,
-            file_operations=norm_ops,
-            pull_request=norm_pr,
-        )
+            try:
+                (
+                    norm_title,
+                    norm_desc,
+                    norm_branch,
+                    norm_commit,
+                    norm_ops,
+                    norm_pr,
+                ) = validate_and_normalize_proposal_payload(
+                    action_type=payload.action_type,
+                    title=payload.title,
+                    description=payload.description,
+                    target_branch=payload.target_branch,
+                    base_commit_sha=payload.base_commit_sha,
+                    file_operations=payload.file_operations,
+                    pull_request=payload.pull_request,
+                    settings=self._settings,
+                )
+            except ProposalValidationError as exc:
+                raise ApprovalValidationError(str(exc)) from exc
 
-        proposal = ActionProposal(
-            organization_id=organization.id,
-            project_id=project_id,
-            repository_id=repo.id,
-            requested_by_user_id=actor.id,
-            source_investigation_id=payload.source_investigation_id,
-            source_snapshot_id=payload.source_snapshot_id,
-            action_type=payload.action_type.value,
-            title=norm_title,
-            description=norm_desc,
-            target_branch=norm_branch,
-            base_commit_sha=norm_commit,
-            payload_schema_version=PAYLOAD_SCHEMA_VERSION,
-            payload_json=stored_payload,
-            canonical_payload_snapshot=None,
-            payload_sha256=digest,
-            status=ProposalStatus.DRAFT.value,
-        )
+            norm_branch = self._validate_branch_scope(
+                repo=repo,
+                action_type=payload.action_type,
+                target_branch=norm_branch,
+                pull_request=norm_pr,
+            )
+            self._validate_snapshot_and_file_baselines(
+                organization_id=organization.id,
+                project_id=project_id,
+                repository_id=repo.id,
+                target_branch=norm_branch,
+                source_snapshot_id=payload.source_snapshot_id,
+                base_commit_sha=norm_commit,
+                file_operations=norm_ops,
+            )
+            resolved_findings, resolved_evidence = self._validate_and_resolve_investigation_links(
+                organization_id=organization.id,
+                project_id=project_id,
+                repository_id=repo.id,
+                source_snapshot_id=payload.source_snapshot_id,
+                source_investigation_id=payload.source_investigation_id,
+                finding_ids=payload.finding_ids,
+                evidence_ids=payload.evidence_ids,
+                file_operations=norm_ops,
+            )
 
-        try:
+            stored_payload, _, digest = compute_canonical_payload_and_hash(
+                payload_schema_version=PAYLOAD_SCHEMA_VERSION,
+                organization_id=organization.id,
+                project_id=project_id,
+                repository_id=repo.id,
+                action_type=payload.action_type,
+                target_branch=norm_branch,
+                base_commit_sha=norm_commit,
+                source_snapshot_id=payload.source_snapshot_id,
+                source_investigation_id=payload.source_investigation_id,
+                finding_ids=resolved_findings,
+                evidence_references=resolved_evidence,
+                file_operations=norm_ops,
+                pull_request=norm_pr,
+            )
+
+            proposal = ActionProposal(
+                organization_id=organization.id,
+                project_id=project_id,
+                repository_id=repo.id,
+                requested_by_user_id=actor.id,
+                source_investigation_id=payload.source_investigation_id,
+                source_snapshot_id=payload.source_snapshot_id,
+                action_type=payload.action_type.value,
+                title=norm_title,
+                description=norm_desc,
+                target_branch=norm_branch,
+                base_commit_sha=norm_commit,
+                payload_schema_version=PAYLOAD_SCHEMA_VERSION,
+                payload_json=stored_payload,
+                canonical_payload_snapshot=None,
+                payload_sha256=digest,
+                status=ProposalStatus.DRAFT.value,
+            )
+
             self._approvals.create_proposal(proposal)
             self._approvals.append_audit_event(
                 proposal=proposal,
@@ -517,6 +573,21 @@ class ApprovalService:
     ) -> ActionProposal:
         """Edit an existing DRAFT proposal (prohibited once submitted)."""
         try:
+            repo_id = self._approvals.get_repository_id_for_proposal(
+                organization.id,
+                project_id,
+                proposal_id,
+            )
+            if repo_id is None:
+                raise ApprovalNotFoundError("Action proposal not found.")
+
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            repo = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
             proposal = self._approvals.get_by_id(
                 organization.id,
                 project_id,
@@ -631,11 +702,6 @@ class ApprovalService:
             except ProposalValidationError as exc:
                 raise ApprovalValidationError(str(exc)) from exc
 
-            repo = self._require_project_and_repo(
-                organization.id,
-                project_id,
-                proposal.repository_id,
-            )
             norm_branch = self._validate_branch_scope(
                 repo=repo,
                 action_type=next_action_type,
@@ -646,6 +712,7 @@ class ApprovalService:
                 organization_id=organization.id,
                 project_id=project_id,
                 repository_id=proposal.repository_id,
+                target_branch=norm_branch,
                 source_snapshot_id=next_snapshot_id,
                 base_commit_sha=norm_commit,
                 file_operations=norm_ops,
@@ -715,6 +782,21 @@ class ApprovalService:
         req_digest = _compute_request_digest("submit", str(ttl_hours))
 
         try:
+            repo_id = self._approvals.get_repository_id_for_proposal(
+                organization.id,
+                project_id,
+                proposal_id,
+            )
+            if repo_id is None:
+                raise ApprovalNotFoundError("Action proposal not found.")
+
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            repo = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
             proposal = self._approvals.get_by_id(
                 organization.id,
                 project_id,
@@ -782,11 +864,6 @@ class ApprovalService:
                 uuid.UUID(str(ev["evidence_id"])) for ev in raw.get("evidence_references", [])
             ]
 
-            repo = self._require_project_and_repo(
-                organization.id,
-                project_id,
-                proposal.repository_id,
-            )
             self._validate_branch_scope(
                 repo=repo,
                 action_type=ProposalActionType(proposal.action_type),
@@ -797,6 +874,7 @@ class ApprovalService:
                 organization_id=organization.id,
                 project_id=project_id,
                 repository_id=proposal.repository_id,
+                target_branch=proposal.target_branch,
                 source_snapshot_id=proposal.source_snapshot_id,
                 base_commit_sha=proposal.base_commit_sha,
                 file_operations=ops,
@@ -866,8 +944,52 @@ class ApprovalService:
             self._db.rollback()
             raise
 
+    def _check_operations_against_snapshot_manifest(
+        self,
+        proposal: ActionProposal,
+        snapshot: RepositorySnapshot,
+    ) -> str | None:
+        """Compare proposal target file expectations against an authoritative snapshot manifest."""
+        ops = [
+            ProposedFileOperation.model_validate(item)
+            for item in (proposal.payload_json or {}).get("file_operations", [])
+        ]
+        manifest = self._load_snapshot_manifest_versions(
+            organization_id=proposal.organization_id,
+            project_id=proposal.project_id,
+            repository_id=proposal.repository_id,
+            snapshot_id=snapshot.id,
+            paths=[op.path for op in ops],
+        )
+        for op in ops:
+            entry = manifest.get(op.path)
+            if op.operation_type == "CREATE_FILE" and entry is not None:
+                return (
+                    f"Target path '{op.path}' now exists in latest complete snapshot "
+                    f"'{snapshot.commit_sha}'."
+                )
+            if op.operation_type in ("MODIFY_FILE", "DELETE_FILE"):
+                if entry is None:
+                    return (
+                        f"Target path '{op.path}' is absent in latest complete snapshot "
+                        f"'{snapshot.commit_sha}'."
+                    )
+                _, doc_ver = entry
+                actual_blob_sha = (doc_ver.git_blob_sha or "").lower()
+                if not actual_blob_sha:
+                    return (
+                        f"Target path '{op.path}' in latest complete snapshot "
+                        f"'{snapshot.commit_sha}' lacks a recorded Git blob SHA."
+                    )
+                if actual_blob_sha != (op.expected_blob_sha or "").lower():
+                    return (
+                        f"Target blob SHA for '{op.path}' changed in latest complete snapshot "
+                        f"'{snapshot.commit_sha}'."
+                    )
+        return None
+
     def _detect_staleness_reason(self, proposal: ActionProposal) -> str | None:
-        """Check read-only snapshot state to detect if base repository files changed."""
+        """Fail-closed staleness check comparing source snapshot against branch latest complete."""
         repo = self._repositories.get_by_project_and_id(
             proposal.organization_id,
             proposal.project_id,
@@ -880,55 +1002,47 @@ class ApprovalService:
                 f"Proposal target branch '{proposal.target_branch}' does not match "
                 f"repository default branch '{repo.default_branch}'."
             )
+        if proposal.source_snapshot_id is None:
+            return "Proposal lacks a verified source snapshot baseline."
+
+        source_snapshot = self._oske.get_snapshot_by_id(
+            proposal.organization_id,
+            proposal.project_id,
+            repo.id,
+            proposal.source_snapshot_id,
+        )
+        if source_snapshot is None:
+            return "Referenced source repository snapshot no longer exists."
+        if source_snapshot.status != RepositorySnapshotStatus.COMPLETE.value:
+            return "Referenced source repository snapshot is incomplete."
+        if source_snapshot.branch_name is None:
+            return "Referenced source repository snapshot has unknown branch provenance."
+        if source_snapshot.branch_name != proposal.target_branch:
+            return (
+                f"Source snapshot branch '{source_snapshot.branch_name}' does not match "
+                f"proposal target branch '{proposal.target_branch}'."
+            )
+        if source_snapshot.commit_sha.lower() != proposal.base_commit_sha.lower():
+            return "Source snapshot commit SHA does not match proposal base_commit_sha."
 
         latest_complete = self._oske.get_latest_snapshot(
             proposal.organization_id,
             proposal.project_id,
             repo.id,
+            branch_name=proposal.target_branch,
             status=RepositorySnapshotStatus.COMPLETE,
         )
-        if (
-            latest_complete is None
-            or latest_complete.commit_sha.lower() == proposal.base_commit_sha.lower()
-        ):
-            return None
-        if (
-            proposal.submitted_at is not None
-            and latest_complete.created_at <= proposal.submitted_at
-        ):
+        if latest_complete is None:
+            return f"No verified complete snapshot exists for branch '{proposal.target_branch}'."
+        if latest_complete.branch_name != proposal.target_branch:
+            return (
+                f"Latest complete snapshot branch '{latest_complete.branch_name}' does not match "
+                f"proposal target branch '{proposal.target_branch}'."
+            )
+        if latest_complete.id == source_snapshot.id:
             return None
 
-        ops = [
-            ProposedFileOperation.model_validate(item)
-            for item in (proposal.payload_json or {}).get("file_operations", [])
-        ]
-        manifest = self._load_snapshot_manifest_versions(
-            organization_id=proposal.organization_id,
-            project_id=proposal.project_id,
-            repository_id=repo.id,
-            snapshot_id=latest_complete.id,
-            paths=[op.path for op in ops],
-        )
-        for op in ops:
-            entry = manifest.get(op.path)
-            if op.operation_type == "CREATE_FILE" and entry is not None:
-                return (
-                    f"Target path '{op.path}' now exists in newer complete snapshot "
-                    f"'{latest_complete.commit_sha}'."
-                )
-            if op.operation_type in ("MODIFY_FILE", "DELETE_FILE"):
-                if entry is None:
-                    return (
-                        f"Target path '{op.path}' is absent in newer complete snapshot "
-                        f"'{latest_complete.commit_sha}'."
-                    )
-                _, doc_ver = entry
-                if (doc_ver.git_blob_sha or "").lower() != (op.expected_blob_sha or "").lower():
-                    return (
-                        f"Target blob SHA for '{op.path}' changed in newer complete snapshot "
-                        f"'{latest_complete.commit_sha}'."
-                    )
-        return None
+        return self._check_operations_against_snapshot_manifest(proposal, latest_complete)
 
     def _record_expired_transition(
         self,
@@ -969,6 +1083,20 @@ class ApprovalService:
         reason: str,
     ) -> None:
         """Persist STALE transition in an atomic transaction before rejecting callers."""
+        repo_id = self._approvals.get_repository_id_for_proposal(
+            organization_id,
+            project_id,
+            proposal_id,
+        )
+        if repo_id is None:
+            self._db.rollback()
+            return
+        self._repositories.get_by_project_and_id(
+            organization_id,
+            project_id,
+            repo_id,
+            for_update=True,
+        )
         proposal = self._approvals.get_by_id(
             organization_id,
             project_id,
@@ -1055,7 +1183,21 @@ class ApprovalService:
         req_digest = _compute_request_digest(operation, expected_sha, clean_comment or "")
 
         try:
-            # 1. Lock proposal row exclusively.
+            # 1. Resolve repository ID without lock, then enforce canonical lock order:
+            #    Repository -> ActionProposal -> RepositorySnapshot.
+            repo_id = self._approvals.get_repository_id_for_proposal(
+                organization.id,
+                project_id,
+                proposal_id,
+            )
+            if repo_id is None:
+                raise ApprovalNotFoundError("Action proposal not found.")
+            self._repositories.get_by_project_and_id(
+                organization.id,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
             proposal = self._approvals.get_by_id(
                 organization.id,
                 project_id,
@@ -1238,6 +1380,21 @@ class ApprovalService:
         req_digest = _compute_request_digest("cancel", reason or "")
 
         try:
+            repo_id = self._approvals.get_repository_id_for_proposal(
+                organization.id,
+                project_id,
+                proposal_id,
+            )
+            if repo_id is None:
+                raise ApprovalNotFoundError("Action proposal not found.")
+
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            _ = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
             proposal = self._approvals.get_by_id(
                 organization.id,
                 project_id,
@@ -1339,6 +1496,21 @@ class ApprovalService:
         """Explicitly mark a pending or unexecuted approved proposal as STALE."""
         reason = payload.reason.strip()
         try:
+            repo_id = self._approvals.get_repository_id_for_proposal(
+                organization.id,
+                project_id,
+                proposal_id,
+            )
+            if repo_id is None:
+                raise ApprovalNotFoundError("Action proposal not found.")
+
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            _ = self._require_project_and_repo(
+                organization.id,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
             proposal = self._approvals.get_by_id(
                 organization.id,
                 project_id,
@@ -1387,6 +1559,209 @@ class ApprovalService:
             self._db.rollback()
             raise
 
+    def _compute_baseline_contexts(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        proposals: list[ActionProposal],
+    ) -> dict[uuid.UUID, ProposalBaselineContext]:
+        """Batch-compute snapshot provenance, freshness, and baseline eligibility."""
+        if not proposals:
+            return {}
+
+        repo_ids = {p.repository_id for p in proposals}
+        snap_ids = {p.source_snapshot_id for p in proposals if p.source_snapshot_id is not None}
+        target_branches = {p.target_branch for p in proposals}
+
+        repos_by_id: dict[uuid.UUID, Repository] = {}
+        if repo_ids:
+            for repo_row in self._db.scalars(
+                select(Repository).where(
+                    Repository.organization_id == organization_id,
+                    Repository.id.in_(repo_ids),
+                )
+            ).all():
+                repos_by_id[repo_row.id] = repo_row
+
+        snaps_by_id: dict[uuid.UUID, RepositorySnapshot] = {}
+        if snap_ids:
+            for snap_row in self._db.scalars(
+                select(RepositorySnapshot).where(
+                    RepositorySnapshot.organization_id == organization_id,
+                    RepositorySnapshot.id.in_(snap_ids),
+                )
+            ).all():
+                snaps_by_id[snap_row.id] = snap_row
+
+        latest_by_repo_branch: dict[tuple[uuid.UUID, str], RepositorySnapshot] = {}
+        if repo_ids and target_branches:
+            for snap_row in self._db.scalars(
+                select(RepositorySnapshot)
+                .where(
+                    RepositorySnapshot.organization_id == organization_id,
+                    RepositorySnapshot.repository_id.in_(repo_ids),
+                    RepositorySnapshot.branch_name.in_(target_branches),
+                    RepositorySnapshot.status == RepositorySnapshotStatus.COMPLETE.value,
+                )
+                .order_by(RepositorySnapshot.created_at.desc(), RepositorySnapshot.id.desc())
+            ).all():
+                if snap_row.branch_name is None:
+                    continue
+                key = (snap_row.repository_id, snap_row.branch_name)
+                if key not in latest_by_repo_branch:
+                    latest_by_repo_branch[key] = snap_row
+
+        contexts: dict[uuid.UUID, ProposalBaselineContext] = {}
+        for p in proposals:
+            repo_row = repos_by_id.get(p.repository_id)
+            src_snap = (
+                snaps_by_id.get(p.source_snapshot_id) if p.source_snapshot_id is not None else None
+            )
+            latest_snap = latest_by_repo_branch.get((p.repository_id, p.target_branch))
+
+            src_branch = src_snap.branch_name if src_snap is not None else None
+            src_status = src_snap.status if src_snap is not None else None
+            latest_id = latest_snap.id if latest_snap is not None else None
+            latest_sha = latest_snap.commit_sha if latest_snap is not None else None
+
+            if repo_row is None:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="MISSING",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason="Connected repository no longer exists.",
+                )
+                continue
+
+            if src_snap is None:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=None,
+                    source_snapshot_status=None,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="MISSING",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason="Referenced repository snapshot is missing.",
+                )
+                continue
+
+            if src_snap.status != RepositorySnapshotStatus.COMPLETE.value:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="MISSING",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason="Referenced repository snapshot is incomplete.",
+                )
+                continue
+
+            if src_snap.branch_name is None:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=None,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="UNKNOWN_BRANCH",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        "Snapshot has unknown branch provenance (legacy) and cannot be used "
+                        "as a proposal baseline."
+                    ),
+                )
+                continue
+
+            if (
+                src_snap.branch_name != p.target_branch
+                or repo_row.default_branch != p.target_branch
+            ):
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="BRANCH_MISMATCH",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        f"Snapshot branch '{src_snap.branch_name}' and target branch "
+                        f"'{p.target_branch}' do not match repository default branch "
+                        f"'{repo_row.default_branch}'."
+                    ),
+                )
+                continue
+
+            if latest_snap is None:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=None,
+                    latest_branch_snapshot_commit_sha=None,
+                    snapshot_freshness="MISSING",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        f"No complete verified snapshot exists for branch '{p.target_branch}'."
+                    ),
+                )
+                continue
+
+            if latest_snap.id != src_snap.id:
+                if p.status == ProposalStatus.DRAFT.value:
+                    contexts[p.id] = ProposalBaselineContext(
+                        source_snapshot_branch=src_branch,
+                        source_snapshot_status=src_status,
+                        latest_branch_snapshot_id=latest_id,
+                        latest_branch_snapshot_commit_sha=latest_sha,
+                        snapshot_freshness="OUTDATED",
+                        baseline_eligible=False,
+                        baseline_eligibility_reason=(
+                            f"Newer complete snapshot '{latest_snap.commit_sha[:8]}' exists on "
+                            f"branch '{p.target_branch}'. Regenerate the proposal against the "
+                            "latest snapshot before submitting."
+                        ),
+                    )
+                else:
+                    drift_reason = self._check_operations_against_snapshot_manifest(p, latest_snap)
+                    if drift_reason is not None:
+                        contexts[p.id] = ProposalBaselineContext(
+                            source_snapshot_branch=src_branch,
+                            source_snapshot_status=src_status,
+                            latest_branch_snapshot_id=latest_id,
+                            latest_branch_snapshot_commit_sha=latest_sha,
+                            snapshot_freshness="OUTDATED",
+                            baseline_eligible=False,
+                            baseline_eligibility_reason=drift_reason,
+                        )
+                    else:
+                        contexts[p.id] = ProposalBaselineContext(
+                            source_snapshot_branch=src_branch,
+                            source_snapshot_status=src_status,
+                            latest_branch_snapshot_id=latest_id,
+                            latest_branch_snapshot_commit_sha=latest_sha,
+                            snapshot_freshness="OUTDATED",
+                            baseline_eligible=True,
+                            baseline_eligibility_reason=(
+                                f"Newer complete snapshot '{latest_snap.commit_sha[:8]}' exists "
+                                f"on '{p.target_branch}', but target files remain unchanged."
+                            ),
+                        )
+                continue
+
+            contexts[p.id] = ProposalBaselineContext(
+                source_snapshot_branch=src_branch,
+                source_snapshot_status=src_status,
+                latest_branch_snapshot_id=latest_id,
+                latest_branch_snapshot_commit_sha=latest_sha,
+                snapshot_freshness="CURRENT",
+                baseline_eligible=True,
+                baseline_eligibility_reason=None,
+            )
+
+        return contexts
+
     def list_proposals(
         self,
         *,
@@ -1402,6 +1777,7 @@ class ApprovalService:
         int,
         dict[uuid.UUID, str],
         dict[uuid.UUID, tuple[str, str | None]],
+        dict[uuid.UUID, ProposalBaselineContext],
     ]:
         """List proposals scoped by organization (and optionally project) without N+1 queries."""
         if project_id is not None:
@@ -1425,7 +1801,11 @@ class ApprovalService:
             organization_id=organization.id,
             proposals=items,
         )
-        return items, total, repo_map, user_map
+        baseline_map = self._compute_baseline_contexts(
+            organization_id=organization.id,
+            proposals=items,
+        )
+        return items, total, repo_map, user_map, baseline_map
 
     def get_proposal_detail(
         self,
@@ -1437,6 +1817,7 @@ class ApprovalService:
         ActionProposal,
         dict[uuid.UUID, str],
         dict[uuid.UUID, tuple[str, str | None]],
+        dict[uuid.UUID, ProposalBaselineContext],
     ]:
         """Retrieve a single proposal and verify tenant/project boundaries."""
         proposal = self._approvals.get_by_id(organization.id, project_id, proposal_id)
@@ -1446,7 +1827,11 @@ class ApprovalService:
             organization_id=organization.id,
             proposals=[proposal],
         )
-        return proposal, repo_map, user_map
+        baseline_map = self._compute_baseline_contexts(
+            organization_id=organization.id,
+            proposals=[proposal],
+        )
+        return proposal, repo_map, user_map, baseline_map
 
     def list_audit_events(
         self,
@@ -1491,17 +1876,22 @@ def invalidate_superseded_proposals_best_effort(
         with session_factory() as db:
             service = ApprovalService(db=db, settings=settings)
             repo = ApprovalRepository(db)
+            # Canonical lock order: Repository -> ActionProposal -> RepositorySnapshot.
+            RepositoryRepository(db).get_by_project_and_id(
+                organization_id,
+                project_id,
+                repository_id,
+                for_update=True,
+            )
             candidates = repo.find_active_proposals_for_repo(
                 organization_id,
                 project_id,
                 repository_id,
-                target_branch=default_branch,
+                target_branch=None,
                 for_update=True,
             )
             marked = 0
             for proposal in candidates:
-                if proposal.base_commit_sha.lower() == commit_sha.lower():
-                    continue
                 reason = service._detect_staleness_reason(proposal)
                 if reason is None:
                     continue
@@ -1517,6 +1907,7 @@ def invalidate_superseded_proposals_best_effort(
                     new_status=ProposalStatus.STALE,
                     decision_metadata={
                         "reason": reason,
+                        "superseded_by_branch": default_branch,
                         "superseded_by_commit_sha": commit_sha,
                     },
                 )

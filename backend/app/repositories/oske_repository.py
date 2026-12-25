@@ -70,9 +70,10 @@ class OSKERepository:
         commit_sha: str,
         *,
         tree_sha: str | None = None,
+        branch_name: str | None = None,
         status: RepositorySnapshotStatus | None = None,
     ) -> RepositorySnapshot | None:
-        """Find a snapshot matching repository and commit/tree SHA."""
+        """Find a snapshot matching repository, commit/tree SHA, and optional branch."""
         stmt = select(RepositorySnapshot).where(
             RepositorySnapshot.organization_id == organization_id,
             RepositorySnapshot.repository_id == repository_id,
@@ -80,9 +81,13 @@ class OSKERepository:
         )
         if tree_sha is not None:
             stmt = stmt.where(RepositorySnapshot.tree_sha == tree_sha)
+        if branch_name is not None:
+            stmt = stmt.where(RepositorySnapshot.branch_name == branch_name.strip())
         if status is not None:
             stmt = stmt.where(RepositorySnapshot.status == status.value)
-        stmt = stmt.order_by(RepositorySnapshot.created_at.desc()).limit(1)
+        stmt = stmt.order_by(
+            RepositorySnapshot.created_at.desc(), RepositorySnapshot.id.desc()
+        ).limit(1)
         return self._db.scalar(stmt)
 
     def get_latest_snapshot(
@@ -91,17 +96,23 @@ class OSKERepository:
         project_id: uuid.UUID,
         repository_id: uuid.UUID,
         *,
+        branch_name: str | None = None,
         status: RepositorySnapshotStatus | None = None,
+        for_update: bool = False,
     ) -> RepositorySnapshot | None:
-        """Return newest snapshot for a repository (optionally filtered to COMPLETE)."""
+        """Return newest snapshot for a repository, optionally scoped by branch and status."""
         stmt = select(RepositorySnapshot).where(
             RepositorySnapshot.organization_id == organization_id,
             RepositorySnapshot.project_id == project_id,
             RepositorySnapshot.repository_id == repository_id,
         )
+        if branch_name is not None:
+            stmt = stmt.where(RepositorySnapshot.branch_name == branch_name.strip())
         if status is not None:
             stmt = stmt.where(RepositorySnapshot.status == status.value)
         stmt = stmt.order_by(RepositorySnapshot.created_at.desc(), RepositorySnapshot.id.desc())
+        if for_update:
+            stmt = stmt.with_for_update()
         return self._db.scalar(stmt.limit(1))
 
     def list_snapshots(
@@ -144,9 +155,21 @@ class OSKERepository:
         status: RepositorySnapshotStatus,
         expected_file_count: int,
         manifest_entries: list[SnapshotManifestEntryInput],
+        branch_name: str | None = None,
         metadata_json: dict[str, Any] | None = None,
     ) -> RepositorySnapshot:
-        """Persist or finalize an immutable commit/tree snapshot and its manifest files."""
+        """Persist or finalize an immutable commit/tree/branch snapshot and its manifest files."""
+        norm_branch: str | None = None
+        if branch_name is not None:
+            norm_branch = branch_name.strip()
+            if not norm_branch:
+                raise ValueError("branch_name cannot be empty when explicitly provided.")
+
+        branch_filter = (
+            RepositorySnapshot.branch_name == norm_branch
+            if norm_branch is not None
+            else RepositorySnapshot.branch_name.is_(None)
+        )
         existing = self._db.scalar(
             select(RepositorySnapshot)
             .where(
@@ -154,6 +177,7 @@ class OSKERepository:
                 RepositorySnapshot.repository_id == repository_id,
                 RepositorySnapshot.commit_sha == commit_sha,
                 RepositorySnapshot.tree_sha == tree_sha,
+                branch_filter,
             )
             .with_for_update()
         )
@@ -192,6 +216,7 @@ class OSKERepository:
                 organization_id=organization_id,
                 project_id=project_id,
                 repository_id=repository_id,
+                branch_name=norm_branch,
                 commit_sha=commit_sha,
                 tree_sha=tree_sha,
                 status=status.value,

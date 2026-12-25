@@ -737,6 +737,7 @@ class RepositorySyncExecutor:
                     branch=default_branch,
                 )
 
+            fetched_branch = branch_head.branch.strip()
             if not force_sync and last_indexed_commit_sha == branch_head.commit_sha:
                 existing_snap_id: uuid.UUID | None = None
                 existing_snap_status: str | None = None
@@ -746,6 +747,7 @@ class RepositorySyncExecutor:
                         repository_id,
                         branch_head.commit_sha,
                         tree_sha=branch_head.tree_sha,
+                        branch_name=fetched_branch,
                         status=RepositorySnapshotStatus.COMPLETE,
                     )
                     if existing_snap is not None:
@@ -1269,16 +1271,16 @@ class RepositorySyncExecutor:
                 organization_id=organization_id,
                 project_id=project_id,
                 repository_id=repository_id,
+                branch_name=branch_head.branch,
                 commit_sha=branch_head.commit_sha,
                 tree_sha=branch_head.tree_sha,
                 status=snapshot_status_enum,
                 expected_file_count=len(verified_manifest) + failed_items,
                 manifest_entries=list(verified_manifest.values()),
-                metadata_json={"sync_job_id": str(job_id)},
+                metadata_json={"sync_job_id": str(job_id), "branch_name": branch_head.branch},
             )
             recorded_snapshot_id = snapshot.id
             recorded_snapshot_status = snapshot.status
-            repo_default_branch = repo.default_branch
             repo.index_status = final_repo_status.value
             if final_job_status in {IngestionJobStatus.COMPLETED, IngestionJobStatus.PARTIAL}:
                 repo.last_indexed_commit_sha = branch_head.commit_sha
@@ -1295,7 +1297,7 @@ class RepositorySyncExecutor:
                 organization_id=organization_id,
                 project_id=project_id,
                 repository_id=repository_id,
-                default_branch=repo_default_branch,
+                default_branch=branch_head.branch,
                 commit_sha=branch_head.commit_sha,
             )
 

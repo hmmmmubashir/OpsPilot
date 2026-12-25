@@ -136,23 +136,48 @@ class RepositorySnapshot(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             "id",
             name="uq_repository_snapshots_org_proj_repo_id",
         ),
-        UniqueConstraint(
-            "repository_id",
-            "commit_sha",
-            "tree_sha",
-            name="uq_repository_snapshots_repo_commit_tree",
-        ),
         CheckConstraint(
             "status IN ('complete', 'incomplete')",
             name="valid_snapshot_status",
         ),
+        CheckConstraint(
+            "branch_name IS NULL OR length(btrim(branch_name)) > 0",
+            name="branch_name_non_empty",
+        ),
         CheckConstraint("file_count >= 0", name="non_negative_file_count"),
         CheckConstraint("expected_file_count >= 0", name="non_negative_expected_file_count"),
+        Index(
+            "uq_repository_snapshots_repo_branch_commit_tree",
+            "repository_id",
+            "branch_name",
+            "commit_sha",
+            "tree_sha",
+            unique=True,
+            postgresql_where=text("branch_name IS NOT NULL"),
+        ),
+        Index(
+            "uq_repository_snapshots_repo_legacy_commit_tree",
+            "repository_id",
+            "commit_sha",
+            "tree_sha",
+            unique=True,
+            postgresql_where=text("branch_name IS NULL"),
+        ),
         Index(
             "ix_repo_snapshots_org_repo_created",
             "organization_id",
             "repository_id",
             "created_at",
+        ),
+        Index(
+            "ix_repo_snapshots_org_proj_repo_branch_status_created",
+            "organization_id",
+            "project_id",
+            "repository_id",
+            "branch_name",
+            "status",
+            "created_at",
+            "id",
         ),
     )
 
@@ -163,6 +188,7 @@ class RepositorySnapshot(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     )
     project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     repository_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    branch_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     tree_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(

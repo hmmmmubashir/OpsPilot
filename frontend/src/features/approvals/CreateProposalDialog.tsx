@@ -68,9 +68,57 @@ export function CreateProposalDialog({
     projectId || undefined,
     repositoryId || undefined,
   );
-  const completeSnapshots = (snapshotsQuery.data?.items ?? []).filter(
-    (s) => s.status === "complete",
-  );
+  const allSnapshots = snapshotsQuery.data?.items ?? [];
+  const defaultBranch = selectedRepo?.default_branch || targetBranch || "main";
+  const latestEligibleSnapshot =
+    allSnapshots.find((s) => s.status === "complete" && s.branch_name === defaultBranch) ?? null;
+
+  const evaluateSnapshot = (snap: (typeof allSnapshots)[number] | null) => {
+    if (!snap) {
+      return {
+        eligible: false,
+        freshnessLabel: "Missing",
+        reason: `No complete verified snapshot exists on default branch '${defaultBranch}'. Sync and analyze the repository first.`,
+      };
+    }
+    if (snap.status !== "complete") {
+      return {
+        eligible: false,
+        freshnessLabel: "Incomplete",
+        reason: "Selected snapshot is incomplete and cannot anchor a proposal.",
+      };
+    }
+    if (snap.branch_name === null) {
+      return {
+        eligible: false,
+        freshnessLabel: "Unknown branch (Legacy)",
+        reason:
+          "Legacy snapshot lacks branch provenance and cannot be used as a proposal baseline. Run a fresh repository sync.",
+      };
+    }
+    if (snap.branch_name !== defaultBranch) {
+      return {
+        eligible: false,
+        freshnessLabel: `Wrong branch (${snap.branch_name})`,
+        reason: `Snapshot branch '${snap.branch_name}' does not match repository default branch '${defaultBranch}'.`,
+      };
+    }
+    if (latestEligibleSnapshot && snap.id !== latestEligibleSnapshot.id) {
+      return {
+        eligible: false,
+        freshnessLabel: "Superseded (Stale)",
+        reason: `Newer complete snapshot ${latestEligibleSnapshot.commit_sha.slice(0, 8)} exists for '${defaultBranch}'. Regenerate or select the latest snapshot.`,
+      };
+    }
+    return {
+      eligible: true,
+      freshnessLabel: "Latest eligible",
+      reason: null,
+    };
+  };
+
+  const selectedSnapshot = allSnapshots.find((s) => s.id === snapshotId) ?? null;
+  const selectedSnapshotEval = evaluateSnapshot(selectedSnapshot);
 
   const createMutation = useCreateAndMaybeSubmitProposal(orgId);
 
@@ -97,22 +145,22 @@ export function CreateProposalDialog({
   }, [selectedRepo]);
 
   useEffect(() => {
-    if (completeSnapshots.length === 0) {
+    if (allSnapshots.length === 0) {
       if (snapshotId) {
         setSnapshotId("");
       }
       return;
     }
-    if (!completeSnapshots.some((s) => s.id === snapshotId)) {
-      const latest = completeSnapshots[0];
-      setSnapshotId(latest.id);
-      setBaseCommitSha(latest.commit_sha);
+    if (!allSnapshots.some((s) => s.id === snapshotId)) {
+      const preferred = latestEligibleSnapshot ?? allSnapshots[0];
+      setSnapshotId(preferred.id);
+      setBaseCommitSha(preferred.commit_sha);
     }
-  }, [completeSnapshots, snapshotId]);
+  }, [allSnapshots, latestEligibleSnapshot, snapshotId]);
 
   const handleSnapshotChange = (nextSnapId: string) => {
     setSnapshotId(nextSnapId);
-    const snap = completeSnapshots.find((s) => s.id === nextSnapId);
+    const snap = allSnapshots.find((s) => s.id === nextSnapId);
     if (snap) {
       setBaseCommitSha(snap.commit_sha);
     }
@@ -138,9 +186,16 @@ export function CreateProposalDialog({
       setFormError("Select a project and connected repository.");
       return;
     }
-    if (!snapshotId) {
+    if (!snapshotId || !selectedSnapshot) {
       setFormError(
         "A verified complete repository snapshot is required to anchor a proposal.",
+      );
+      return;
+    }
+    if (!selectedSnapshotEval.eligible) {
+      setFormError(
+        selectedSnapshotEval.reason ??
+          "Selected snapshot is not eligible as a baseline for this branch.",
       );
       return;
     }
@@ -279,7 +334,7 @@ export function CreateProposalDialog({
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Baseline Complete Snapshot
+                Baseline Snapshot
               </label>
               <select
                 aria-label="Baseline snapshot"
@@ -288,17 +343,51 @@ export function CreateProposalDialog({
                 required
                 className="h-9 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
               >
-                {completeSnapshots.length === 0 ? (
-                  <option value="">No complete snapshots available</option>
+                {allSnapshots.length === 0 ? (
+                  <option value="">No snapshots available</option>
                 ) : (
-                  completeSnapshots.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.commit_sha.slice(0, 8)} ({s.file_count} files)
-                    </option>
-                  ))
+                  allSnapshots.map((s) => {
+                    const evalInfo = evaluateSnapshot(s);
+                    const branchLabel = s.branch_name ?? "unknown";
+                    return (
+                      <option key={s.id} value={s.id}>
+                        {branchLabel} @ {s.commit_sha.slice(0, 8)} · {evalInfo.freshnessLabel} (
+                        {s.file_count} files)
+                      </option>
+                    );
+                  })
                 )}
               </select>
             </div>
+          </div>
+
+          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[var(--text-secondary)]">
+                Snapshot Branch:{" "}
+                <strong className="font-mono text-[var(--text-primary)]">
+                  {selectedSnapshot ? (selectedSnapshot.branch_name ?? "Unknown (Legacy)") : "None"}
+                </strong>
+                {" · "}
+                Commit:{" "}
+                <strong className="font-mono text-[var(--text-primary)]">
+                  {selectedSnapshot ? selectedSnapshot.commit_sha.slice(0, 10) : "—"}
+                </strong>
+              </span>
+              <span
+                className={
+                  selectedSnapshotEval.eligible
+                    ? "font-medium text-emerald-300"
+                    : "font-medium text-amber-300"
+                }
+              >
+                {selectedSnapshotEval.freshnessLabel} ·{" "}
+                {selectedSnapshotEval.eligible ? "Eligible baseline" : "Ineligible"}
+              </span>
+            </div>
+            {!selectedSnapshotEval.eligible && selectedSnapshotEval.reason && (
+              <p className="mt-1 text-amber-200">{selectedSnapshotEval.reason}</p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -477,7 +566,12 @@ export function CreateProposalDialog({
             </Button>
             <Button
               type="submit"
-              disabled={createMutation.isPending || !repositoryId || !snapshotId}
+              disabled={
+                createMutation.isPending ||
+                !repositoryId ||
+                !snapshotId ||
+                !selectedSnapshotEval.eligible
+              }
             >
               {createMutation.isPending ? (
                 <>

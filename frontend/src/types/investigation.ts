@@ -52,6 +52,7 @@ export interface RepositorySnapshotSummary {
   organization_id: string;
   project_id: string;
   repository_id: string;
+  branch_name: string | null;
   commit_sha: string;
   tree_sha: string;
   status: "complete" | "incomplete";

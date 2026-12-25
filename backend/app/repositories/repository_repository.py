@@ -24,6 +24,8 @@ class RepositoryRepository:
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         repository_id: uuid.UUID,
+        *,
+        for_update: bool = False,
     ) -> Repository | None:
         """Fetch a repository strictly scoped by (organization_id, project_id, id)."""
         stmt = select(Repository).where(
@@ -31,6 +33,8 @@ class RepositoryRepository:
             Repository.project_id == project_id,
             Repository.id == repository_id,
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self._session.scalar(stmt)
 
     def exists_in_project(
