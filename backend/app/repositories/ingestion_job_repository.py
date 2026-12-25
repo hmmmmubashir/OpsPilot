@@ -53,8 +53,11 @@ class IngestionJobRepository:
         self,
         organization_id: uuid.UUID,
         repository_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID | None = None,
+        for_update: bool = False,
     ) -> IngestionJob | None:
-        """Return currently queued or running repo_sync job for a repository, if any."""
+        """Return newest queued or running repo_sync job for a repository, if any."""
         stmt = select(IngestionJob).where(
             IngestionJob.organization_id == organization_id,
             IngestionJob.repository_id == repository_id,
@@ -63,6 +66,11 @@ class IngestionJobRepository:
                 [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
             ),
         )
+        if project_id is not None:
+            stmt = stmt.where(IngestionJob.project_id == project_id)
+        stmt = stmt.order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc()).limit(1)
+        if for_update:
+            stmt = stmt.with_for_update()
         return self._db.scalar(stmt)
 
     def get_active_doc_extract_job(

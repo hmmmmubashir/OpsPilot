@@ -8,6 +8,7 @@ import { routes } from "@/router";
 import * as approvalService from "@/services/approvalService";
 import * as authService from "@/services/authService";
 import * as healthService from "@/services/healthService";
+import * as ingestionService from "@/services/ingestionService";
 import * as investigationService from "@/services/investigationService";
 import * as organizationService from "@/services/organizationService";
 import * as projectService from "@/services/projectService";
@@ -276,6 +277,12 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
       limit: 20,
       offset: 0,
     });
+    vi.spyOn(ingestionService, "listRepositorySyncJobs").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 5,
+      offset: 0,
+    });
   });
 
   it("displays proposal detail, payload SHA-256 verification, evidence refs, and executes hash-bound approval showing Approved — execution has not occurred.", async () => {
@@ -539,6 +546,165 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "New Proposal" }));
     expect(await screen.findByText(/Unknown branch \(Legacy\) · Ineligible/i)).toBeInTheDocument();
     expect(screen.getByText(/Legacy snapshot lacks branch provenance/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
+  });
+
+  it("blocks proposal creation and submission when a newer INCOMPLETE snapshot exists on the branch", async () => {
+    vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(makeUser("member", REQUESTER_ID));
+    vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(makeOrgs("member"));
+
+    const incompleteNewerDraft = makeProposalDetail({
+      status: "DRAFT",
+      submitted_at: null,
+      canonical_payload_snapshot: null,
+      source_snapshot_branch: "main",
+      latest_branch_snapshot_id: "66666666-6666-6666-6666-666666666688",
+      latest_branch_snapshot_commit_sha: "e".repeat(40),
+      snapshot_freshness: "INCOMPLETE_NEWER",
+      baseline_eligible: false,
+      baseline_eligibility_reason:
+        "Latest snapshot 'eeeeeeee' on branch 'main' is incomplete; older complete snapshots cannot be used. Retry synchronization and regenerate the proposal against a complete snapshot.",
+    });
+    vi.spyOn(approvalService, "listOrganizationProposals").mockResolvedValue({
+      items: [incompleteNewerDraft],
+      total: 1,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(approvalService, "getProposalDetail").mockResolvedValue(incompleteNewerDraft);
+    vi.spyOn(approvalService, "listProposalAuditEvents").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
+    vi.spyOn(investigationService, "listRepositorySnapshots").mockResolvedValue({
+      items: [
+        {
+          id: "66666666-6666-6666-6666-666666666688",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          repository_id: REPO_ID,
+          branch_name: "main",
+          commit_sha: "e".repeat(40),
+          tree_sha: "f".repeat(40),
+          status: "incomplete",
+          file_count: 10,
+          expected_file_count: 12,
+          created_at: "2026-12-25T12:00:00Z",
+        },
+        {
+          id: "66666666-6666-6666-6666-666666666666",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          repository_id: REPO_ID,
+          branch_name: "main",
+          commit_sha: "b".repeat(40),
+          tree_sha: "c".repeat(40),
+          status: "complete",
+          file_count: 12,
+          expected_file_count: 12,
+          created_at: "2026-12-24T12:00:00Z",
+        },
+      ],
+      total: 2,
+      limit: 20,
+      offset: 0,
+    });
+
+    renderApprovals();
+
+    expect(
+      await screen.findByText(/INCOMPLETE_NEWER · Newer sync incomplete · Ineligible/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Submit for Approval" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "New Proposal" }));
+    expect(await screen.findByText(/^Incomplete · Ineligible$/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Selected snapshot is incomplete and cannot anchor a proposal/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
+
+    // Even switching manually to the older complete snapshot must remain blocked
+    const select = screen.getByLabelText("Baseline snapshot");
+    fireEvent.change(select, {
+      target: { value: "66666666-6666-6666-6666-666666666666" },
+    });
+    expect(await screen.findByText(/Incomplete newer · Ineligible/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Older complete snapshots cannot be used; retry synchronization/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
+  });
+
+  it("blocks proposal creation and approval when repository synchronization is active", async () => {
+    vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(makeUser("owner", REVIEWER_ID));
+    vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(makeOrgs("owner"));
+
+    const syncingPending = makeProposalDetail({
+      status: "PENDING_APPROVAL",
+      snapshot_freshness: "SYNC_INPROGRESS",
+      baseline_eligible: false,
+      baseline_eligibility_reason:
+        "Repository synchronization is currently in progress. Wait for synchronization to complete before submitting or approving.",
+    });
+    vi.spyOn(approvalService, "listOrganizationProposals").mockResolvedValue({
+      items: [syncingPending],
+      total: 1,
+      limit: 12,
+      offset: 0,
+    });
+    vi.spyOn(approvalService, "getProposalDetail").mockResolvedValue(syncingPending);
+    vi.spyOn(approvalService, "listProposalAuditEvents").mockResolvedValue({
+      items: AUDIT_EVENTS,
+      total: 2,
+      limit: 100,
+      offset: 0,
+    });
+    vi.spyOn(ingestionService, "listRepositorySyncJobs").mockResolvedValue({
+      items: [
+        {
+          id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          repository_id: REPO_ID,
+          document_id: null,
+          job_type: "repo_sync",
+          status: "running",
+          target_commit_sha: null,
+          force_sync: false,
+          total_items: 12,
+          processed_items: 4,
+          skipped_items: 0,
+          failed_items: 0,
+          attempt_count: 1,
+          max_attempts: 3,
+          error_code: null,
+          error_message: null,
+          created_at: "2026-12-25T12:05:00Z",
+          started_at: "2026-12-25T12:05:01Z",
+          completed_at: null,
+          updated_at: "2026-12-25T12:05:01Z",
+        },
+      ],
+      total: 1,
+      limit: 5,
+      offset: 0,
+    });
+
+    renderApprovals();
+
+    expect(
+      await screen.findByText(/SYNC_INPROGRESS · Sync running · Ineligible/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve Proposal" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "New Proposal" }));
+    expect(await screen.findByText(/Sync in progress · Ineligible/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Wait for sync to finish before creating or submitting a proposal/i),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
   });
 });

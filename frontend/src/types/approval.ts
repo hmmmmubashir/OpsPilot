@@ -25,6 +25,8 @@ export type ProposalAuditEventType =
 export type SnapshotFreshness =
   | "CURRENT"
   | "OUTDATED"
+  | "INCOMPLETE_NEWER"
+  | "SYNC_INPROGRESS"
   | "UNKNOWN_BRANCH"
   | "BRANCH_MISMATCH"
   | "MISSING";

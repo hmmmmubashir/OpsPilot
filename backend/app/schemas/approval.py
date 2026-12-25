@@ -14,6 +14,16 @@ from app.models.approval import (
     ProposalStatus,
 )
 
+SnapshotFreshness = Literal[
+    "CURRENT",
+    "OUTDATED",
+    "INCOMPLETE_NEWER",
+    "SYNC_INPROGRESS",
+    "UNKNOWN_BRANCH",
+    "BRANCH_MISMATCH",
+    "MISSING",
+]
+
 
 def _check_no_floats(value: object, *, field_name: str = "payload") -> None:
     if isinstance(value, float):
@@ -168,13 +178,7 @@ class ActionProposalUpdateRequest(BaseModel):
     source_snapshot_status: str | None = None
     latest_branch_snapshot_id: uuid.UUID | None = None
     latest_branch_snapshot_commit_sha: str | None = None
-    snapshot_freshness: Literal[
-        "CURRENT",
-        "OUTDATED",
-        "UNKNOWN_BRANCH",
-        "BRANCH_MISMATCH",
-        "MISSING",
-    ] = "CURRENT"
+    snapshot_freshness: SnapshotFreshness = "CURRENT"
     baseline_eligible: bool = True
     baseline_eligibility_reason: str | None = None
     action_type: ProposalActionType | None = None
@@ -258,13 +262,7 @@ class ActionProposalResponse(BaseModel):
     source_snapshot_status: str | None = None
     latest_branch_snapshot_id: uuid.UUID | None = None
     latest_branch_snapshot_commit_sha: str | None = None
-    snapshot_freshness: Literal[
-        "CURRENT",
-        "OUTDATED",
-        "UNKNOWN_BRANCH",
-        "BRANCH_MISMATCH",
-        "MISSING",
-    ] = "CURRENT"
+    snapshot_freshness: SnapshotFreshness = "CURRENT"
     baseline_eligible: bool = True
     baseline_eligibility_reason: str | None = None
     action_type: ProposalActionType

@@ -120,8 +120,8 @@ export function ProposalDetailPanel({
     proposal.status === "PENDING_APPROVAL" &&
     isOwnerOrAdmin &&
     !isCreator &&
-    proposal.integrity_verified &&
-    proposal.baseline_eligible;
+    proposal.integrity_verified;
+  const approveBlockedByBaseline = !proposal.baseline_eligible;
   const canSubmitDraft =
     proposal.status === "DRAFT" &&
     (isOwnerOrAdmin || (userRole === "member" && isCreator));
@@ -291,15 +291,21 @@ export function ProposalDetailPanel({
                   {proposal.base_commit_sha.slice(0, 8)}
                 </span>
                 <Badge variant={proposal.baseline_eligible ? "success" : "warning"}>
-                  {proposal.snapshot_freshness} ·{" "}
-                  {proposal.baseline_eligible ? "Eligible" : "Ineligible"}
+                  {proposal.snapshot_freshness === "INCOMPLETE_NEWER"
+                    ? "INCOMPLETE_NEWER · Newer sync incomplete"
+                    : proposal.snapshot_freshness === "SYNC_INPROGRESS"
+                      ? "SYNC_INPROGRESS · Sync running"
+                      : proposal.snapshot_freshness}{" "}
+                  · {proposal.baseline_eligible ? "Eligible" : "Ineligible"}
                 </Badge>
               </p>
               {proposal.latest_branch_snapshot_commit_sha &&
-                proposal.snapshot_freshness === "OUTDATED" && (
+                (proposal.snapshot_freshness === "OUTDATED" ||
+                  proposal.snapshot_freshness === "INCOMPLETE_NEWER") && (
                   <p className="mt-0.5 font-mono text-[11px] text-amber-200/90">
                     Latest on {proposal.target_branch}:{" "}
                     {proposal.latest_branch_snapshot_commit_sha.slice(0, 10)}
+                    {proposal.snapshot_freshness === "INCOMPLETE_NEWER" ? " (incomplete)" : ""}
                   </p>
                 )}
             </div>
@@ -492,6 +498,7 @@ export function ProposalDetailPanel({
                 <>
                   <Button
                     type="button"
+                    disabled={approveBlockedByBaseline}
                     onClick={() => {
                       setActionError(null);
                       setDecisionMode("approve");

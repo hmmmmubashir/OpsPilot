@@ -13,8 +13,10 @@ import { Input } from "@/components/ui/input";
 import { useCreateAndMaybeSubmitProposal } from "@/hooks/useApprovals";
 import { useRepositorySnapshots } from "@/hooks/useInvestigations";
 import { useProjectRepositories } from "@/hooks/useRepositories";
+import { useRepositorySyncJobs } from "@/hooks/useRepositorySync";
 import { ApiClientError } from "@/types/api";
 import type { ActionProposalDetail, ProposalActionType } from "@/types/approval";
+import { isActiveIngestionStatus } from "@/types/ingestion";
 import type { Project } from "@/types/project";
 
 interface CreateProposalDialogProps {
@@ -68,10 +70,23 @@ export function CreateProposalDialog({
     projectId || undefined,
     repositoryId || undefined,
   );
+  const syncJobsQuery = useRepositorySyncJobs(
+    orgId,
+    projectId || undefined,
+    repositoryId || null,
+    { limit: 5 },
+    open && Boolean(projectId) && Boolean(repositoryId),
+  );
   const allSnapshots = snapshotsQuery.data?.items ?? [];
+  const activeSyncJob =
+    (syncJobsQuery.data?.items ?? []).find((job) => isActiveIngestionStatus(job.status)) ?? null;
+  const syncInProgress =
+    Boolean(activeSyncJob) || selectedRepo?.index_status === "indexing";
   const defaultBranch = selectedRepo?.default_branch || targetBranch || "main";
+  const latestBranchSnapshot =
+    allSnapshots.find((s) => s.branch_name === defaultBranch) ?? null;
   const latestEligibleSnapshot =
-    allSnapshots.find((s) => s.status === "complete" && s.branch_name === defaultBranch) ?? null;
+    latestBranchSnapshot?.status === "complete" ? latestBranchSnapshot : null;
 
   const evaluateSnapshot = (snap: (typeof allSnapshots)[number] | null) => {
     if (!snap) {
@@ -81,11 +96,20 @@ export function CreateProposalDialog({
         reason: `No complete verified snapshot exists on default branch '${defaultBranch}'. Sync and analyze the repository first.`,
       };
     }
+    if (syncInProgress) {
+      return {
+        eligible: false,
+        freshnessLabel: "Sync in progress",
+        reason:
+          "Repository synchronization is currently in progress. Wait for sync to finish before creating or submitting a proposal.",
+      };
+    }
     if (snap.status !== "complete") {
       return {
         eligible: false,
         freshnessLabel: "Incomplete",
-        reason: "Selected snapshot is incomplete and cannot anchor a proposal.",
+        reason:
+          "Selected snapshot is incomplete and cannot anchor a proposal. Retry repository synchronization first.",
       };
     }
     if (snap.branch_name === null) {
@@ -101,6 +125,13 @@ export function CreateProposalDialog({
         eligible: false,
         freshnessLabel: `Wrong branch (${snap.branch_name})`,
         reason: `Snapshot branch '${snap.branch_name}' does not match repository default branch '${defaultBranch}'.`,
+      };
+    }
+    if (latestBranchSnapshot && latestBranchSnapshot.status !== "complete") {
+      return {
+        eligible: false,
+        freshnessLabel: "Incomplete newer",
+        reason: `Latest snapshot ${latestBranchSnapshot.commit_sha.slice(0, 8)} on '${defaultBranch}' is ${latestBranchSnapshot.status}. Older complete snapshots cannot be used; retry synchronization and regenerate against a complete snapshot.`,
       };
     }
     if (latestEligibleSnapshot && snap.id !== latestEligibleSnapshot.id) {
@@ -570,6 +601,7 @@ export function CreateProposalDialog({
                 createMutation.isPending ||
                 !repositoryId ||
                 !snapshotId ||
+                syncInProgress ||
                 !selectedSnapshotEval.eligible
               }
             >

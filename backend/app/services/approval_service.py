@@ -7,7 +7,6 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -23,12 +22,14 @@ from app.models.approval import (
     ProposalStatus,
 )
 from app.models.document import Document, DocumentVersion
+from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.membership import MembershipRole
 from app.models.organization import Organization
 from app.models.oske import RepositorySnapshot, RepositorySnapshotFile, RepositorySnapshotStatus
 from app.models.repository import Repository
 from app.models.user import User
 from app.repositories.approval_repository import ApprovalRepository
+from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.investigation_repository import InvestigationRepository
 from app.repositories.membership_repository import MembershipRepository
 from app.repositories.oske_repository import OSKERepository
@@ -44,6 +45,7 @@ from app.schemas.approval import (
     EvidenceReferenceSnapshot,
     ProposedFileOperation,
     PullRequestProposalSpec,
+    SnapshotFreshness,
 )
 from app.services.proposal_integrity import (
     PAYLOAD_SCHEMA_VERSION,
@@ -75,6 +77,10 @@ class ApprovalValidationError(ApprovalError):
 
 class ApprovalConflictError(ApprovalError):
     """Raised on invalid state transitions, expiration, staleness, or conflicting races."""
+
+
+class ApprovalSyncInProgressError(ApprovalConflictError):
+    """Raised when an active repository sync blocks proposal submission or approval."""
 
 
 def _utcnow() -> datetime:
@@ -112,13 +118,7 @@ class ProposalBaselineContext:
     source_snapshot_status: str | None = None
     latest_branch_snapshot_id: uuid.UUID | None = None
     latest_branch_snapshot_commit_sha: str | None = None
-    snapshot_freshness: Literal[
-        "CURRENT",
-        "OUTDATED",
-        "UNKNOWN_BRANCH",
-        "BRANCH_MISMATCH",
-        "MISSING",
-    ] = "MISSING"
+    snapshot_freshness: SnapshotFreshness = "MISSING"
     baseline_eligible: bool = False
     baseline_eligibility_reason: str | None = None
 
@@ -133,8 +133,27 @@ class ApprovalService:
         self._projects = ProjectRepository(db)
         self._repositories = RepositoryRepository(db)
         self._oske = OSKERepository(db)
+        self._jobs = IngestionJobRepository(db)
         self._investigations = InvestigationRepository(db)
         self._memberships = MembershipRepository(db)
+
+    def _check_active_repo_sync(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+    ) -> None:
+        active_sync = self._jobs.get_active_repo_sync_job(
+            organization_id,
+            repository_id,
+            project_id=project_id,
+        )
+        if active_sync is not None:
+            raise ApprovalSyncInProgressError(
+                f"Repository synchronization is currently {active_sync.status}; "
+                "wait for synchronization to complete before submitting or approving proposals."
+            )
 
     def _require_project_and_repo(
         self,
@@ -280,22 +299,29 @@ class ApprovalService:
                 "base_commit_sha must match the referenced repository snapshot commit SHA."
             )
 
-        latest_complete = self._oske.get_latest_snapshot(
+        latest_branch = self._oske.get_latest_snapshot_for_branch(
             organization_id,
             project_id,
             repository_id,
-            branch_name=target_branch,
-            status=RepositorySnapshotStatus.COMPLETE,
+            target_branch,
         )
-        if latest_complete is None:
+        if latest_branch is None:
             raise ApprovalConflictError(
-                f"No verified complete snapshot exists for branch '{target_branch}'."
+                f"No repository snapshot exists for branch '{target_branch}'. "
+                "Run repository synchronization first."
             )
-        if latest_complete.id != snapshot.id:
+        if latest_branch.status != RepositorySnapshotStatus.COMPLETE.value:
+            raise ApprovalConflictError(
+                f"Latest snapshot '{latest_branch.commit_sha}' for branch '{target_branch}' "
+                f"is {latest_branch.status.lower()}; older complete snapshots cannot be used. "
+                "Retry repository synchronization and regenerate the proposal against a complete "
+                "snapshot."
+            )
+        if latest_branch.snapshot_id != snapshot.id:
             raise ApprovalConflictError(
                 f"Selected snapshot '{snapshot.commit_sha}' is outdated for branch "
                 f"'{target_branch}'; regenerate the proposal against latest complete snapshot "
-                f"'{latest_complete.commit_sha}'."
+                f"'{latest_branch.commit_sha}'."
             )
 
         target_paths = [op.path for op in file_operations]
@@ -864,6 +890,11 @@ class ApprovalService:
                 uuid.UUID(str(ev["evidence_id"])) for ev in raw.get("evidence_references", [])
             ]
 
+            self._check_active_repo_sync(
+                organization_id=organization.id,
+                project_id=project_id,
+                repository_id=proposal.repository_id,
+            )
             self._validate_branch_scope(
                 repo=repo,
                 action_type=ProposalActionType(proposal.action_type),
@@ -1025,24 +1056,36 @@ class ApprovalService:
         if source_snapshot.commit_sha.lower() != proposal.base_commit_sha.lower():
             return "Source snapshot commit SHA does not match proposal base_commit_sha."
 
-        latest_complete = self._oske.get_latest_snapshot(
+        self._check_active_repo_sync(
+            organization_id=proposal.organization_id,
+            project_id=proposal.project_id,
+            repository_id=repo.id,
+        )
+
+        latest_branch = self._oske.get_latest_snapshot_for_branch(
             proposal.organization_id,
             proposal.project_id,
             repo.id,
-            branch_name=proposal.target_branch,
-            status=RepositorySnapshotStatus.COMPLETE,
+            proposal.target_branch,
         )
-        if latest_complete is None:
+        if latest_branch is None:
             return f"No verified complete snapshot exists for branch '{proposal.target_branch}'."
-        if latest_complete.branch_name != proposal.target_branch:
+        if latest_branch.status != RepositorySnapshotStatus.COMPLETE.value:
             return (
-                f"Latest complete snapshot branch '{latest_complete.branch_name}' does not match "
+                f"Latest snapshot '{latest_branch.commit_sha}' for branch "
+                f"'{proposal.target_branch}' is {latest_branch.status.lower()}; "
+                "retry repository synchronization and regenerate the proposal against a complete "
+                "snapshot."
+            )
+        if latest_branch.branch_name != proposal.target_branch:
+            return (
+                f"Latest snapshot branch '{latest_branch.branch_name}' does not match "
                 f"proposal target branch '{proposal.target_branch}'."
             )
-        if latest_complete.id == source_snapshot.id:
+        if latest_branch.snapshot_id == source_snapshot.id:
             return None
 
-        return self._check_operations_against_snapshot_manifest(proposal, latest_complete)
+        return self._check_operations_against_snapshot_manifest(proposal, latest_branch.snapshot)
 
     def _record_expired_transition(
         self,
@@ -1290,8 +1333,13 @@ class ApprovalService:
                 )
                 raise ApprovalConflictError("Proposal has expired and cannot be reviewed.")
 
-            # 7. Check repository snapshot staleness before approval.
+            # 7. Reject approval during active repository sync, then check snapshot staleness.
             if decision == ProposalStatus.APPROVED:
+                self._check_active_repo_sync(
+                    organization_id=organization.id,
+                    project_id=project_id,
+                    repository_id=proposal.repository_id,
+                )
                 stale_reason = self._detect_staleness_reason(proposal)
                 if stale_reason is not None:
                     self._db.rollback()
@@ -1593,6 +1641,21 @@ class ApprovalService:
             ).all():
                 snaps_by_id[snap_row.id] = snap_row
 
+        active_sync_repo_ids: set[uuid.UUID] = set()
+        if repo_ids:
+            active_sync_repo_ids = set(
+                self._db.scalars(
+                    select(IngestionJob.repository_id).where(
+                        IngestionJob.organization_id == organization_id,
+                        IngestionJob.repository_id.in_(repo_ids),
+                        IngestionJob.job_type == IngestionJobType.REPO_SYNC.value,
+                        IngestionJob.status.in_(
+                            [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+                        ),
+                    )
+                ).all()
+            )
+
         latest_by_repo_branch: dict[tuple[uuid.UUID, str], RepositorySnapshot] = {}
         if repo_ids and target_branches:
             for snap_row in self._db.scalars(
@@ -1601,7 +1664,6 @@ class ApprovalService:
                     RepositorySnapshot.organization_id == organization_id,
                     RepositorySnapshot.repository_id.in_(repo_ids),
                     RepositorySnapshot.branch_name.in_(target_branches),
-                    RepositorySnapshot.status == RepositorySnapshotStatus.COMPLETE.value,
                 )
                 .order_by(RepositorySnapshot.created_at.desc(), RepositorySnapshot.id.desc())
             ).all():
@@ -1648,18 +1710,6 @@ class ApprovalService:
                 )
                 continue
 
-            if src_snap.status != RepositorySnapshotStatus.COMPLETE.value:
-                contexts[p.id] = ProposalBaselineContext(
-                    source_snapshot_branch=src_branch,
-                    source_snapshot_status=src_status,
-                    latest_branch_snapshot_id=latest_id,
-                    latest_branch_snapshot_commit_sha=latest_sha,
-                    snapshot_freshness="MISSING",
-                    baseline_eligible=False,
-                    baseline_eligibility_reason="Referenced repository snapshot is incomplete.",
-                )
-                continue
-
             if src_snap.branch_name is None:
                 contexts[p.id] = ProposalBaselineContext(
                     source_snapshot_branch=None,
@@ -1694,6 +1744,36 @@ class ApprovalService:
                 )
                 continue
 
+            if p.repository_id in active_sync_repo_ids:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="SYNC_INPROGRESS",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        "Repository synchronization is currently in progress. Wait for "
+                        "synchronization to complete before submitting or approving."
+                    ),
+                )
+                continue
+
+            if src_snap.status != RepositorySnapshotStatus.COMPLETE.value:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="INCOMPLETE_NEWER",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        "Referenced repository snapshot is incomplete. Retry synchronization "
+                        "and regenerate the proposal against a complete snapshot."
+                    ),
+                )
+                continue
+
             if latest_snap is None:
                 contexts[p.id] = ProposalBaselineContext(
                     source_snapshot_branch=src_branch,
@@ -1703,7 +1783,24 @@ class ApprovalService:
                     snapshot_freshness="MISSING",
                     baseline_eligible=False,
                     baseline_eligibility_reason=(
-                        f"No complete verified snapshot exists for branch '{p.target_branch}'."
+                        f"No verified snapshot exists for branch '{p.target_branch}'."
+                    ),
+                )
+                continue
+
+            if latest_snap.status != RepositorySnapshotStatus.COMPLETE.value:
+                contexts[p.id] = ProposalBaselineContext(
+                    source_snapshot_branch=src_branch,
+                    source_snapshot_status=src_status,
+                    latest_branch_snapshot_id=latest_id,
+                    latest_branch_snapshot_commit_sha=latest_sha,
+                    snapshot_freshness="INCOMPLETE_NEWER",
+                    baseline_eligible=False,
+                    baseline_eligibility_reason=(
+                        f"Latest snapshot '{latest_snap.commit_sha[:8]}' on branch "
+                        f"'{p.target_branch}' is {latest_snap.status.lower()}; older complete "
+                        "snapshots cannot be used. Retry synchronization and regenerate the "
+                        "proposal against a complete snapshot."
                     ),
                 )
                 continue
@@ -1883,6 +1980,16 @@ def invalidate_superseded_proposals_best_effort(
                 repository_id,
                 for_update=True,
             )
+            if (
+                IngestionJobRepository(db).get_active_repo_sync_job(
+                    organization_id,
+                    repository_id,
+                    project_id=project_id,
+                )
+                is not None
+            ):
+                db.rollback()
+                return 0
             candidates = repo.find_active_proposals_for_repo(
                 organization_id,
                 project_id,

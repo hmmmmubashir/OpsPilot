@@ -31,7 +31,7 @@ from app.models.approval import (
     ProposalAuditEvent,
 )
 from app.models.document import Document, DocumentSourceType, DocumentStatus, DocumentVersion
-from app.models.ingestion_job import IngestionJobStatus
+from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
 from app.models.investigation import (
     Investigation,
@@ -57,6 +57,7 @@ from app.schemas.approval import (
 from app.services.approval_service import (
     ApprovalConflictError,
     ApprovalService,
+    ApprovalSyncInProgressError,
     invalidate_superseded_proposals_best_effort,
 )
 from app.services.github_token_service import GitHubTokenService
@@ -1339,8 +1340,10 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
         blob_sha = seeded["blob_sha"]
         base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
 
-        # Seed an incomplete snapshot on repo_id and a missing-blob snapshot on other_seeded
+        # Seed an older incomplete snapshot on repo_id and a missing-blob snapshot on other_seeded
         with _session_factory(db_engine)() as db:
+            base_snap_row = db.get(RepositorySnapshot, snap_id)
+            assert base_snap_row is not None
             incomplete_snap = OSKERepository(db).record_snapshot_with_manifest(
                 organization_id=org_id,
                 project_id=proj_id,
@@ -1352,6 +1355,7 @@ def test_required_snapshot_branch_scope_and_replay_hardening(db_engine: Engine) 
                 expected_file_count=1,
                 manifest_entries=[],
             )
+            incomplete_snap.created_at = base_snap_row.created_at - timedelta(minutes=5)
             incomplete_snap_id = incomplete_snap.id
 
             # Snapshot + doc version missing git_blob_sha (kept separate from repo_id)
@@ -2813,3 +2817,711 @@ def test_staleness_detection_branch_provenance_and_matrix(db_engine: Engine) -> 
                 and "commit sha" in reason_commit_mismatch.lower()
             )
             db.rollback()
+
+
+def test_incomplete_newer_snapshot_rejection_and_sync_recovery(db_engine: Engine) -> None:
+    """Verify newer INCOMPLETE snapshots fail closed across APIs and sync finalization."""
+    factory = _session_factory(db_engine)
+    suffix = uuid.uuid4().hex[:8]
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    settings = _test_settings(
+        github_app_id="999333",
+        github_app_slug="opspilot-m13-sync",
+        github_app_client_id="Iv1.m13sync",
+        github_app_client_secret="m13-secret",
+        github_app_private_key=priv_pem,
+        integration_encryption_key="v1:"
+        + base64.urlsafe_b64encode(b"opspilot-m13-sync-key-32-bytes!!").decode("ascii"),
+    )
+    Redis(
+        host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True
+    ).flushdb()
+
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"m13-own-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"m13-adm-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+
+        # Sync 1 COMPLETE, sync 2 INCOMPLETE, sync 3 COMPLETE via RepositorySyncExecutor
+        with factory() as db:
+            proj = Project(organization_id=org_id, name=f"M13 {suffix}", slug=f"m13-{suffix}")
+            db.add(proj)
+            db.flush()
+            integ = Integration(
+                organization_id=org_id,
+                provider=IntegrationProvider.GITHUB.value,
+                installation_id=770000 + abs(hash(suffix)) % 90000,
+                external_account_id=880000,
+                external_account_login="acme",
+                external_account_type="Organization",
+                repository_selection="all",
+                status=IntegrationStatus.ACTIVE.value,
+            )
+            db.add(integ)
+            db.flush()
+            repo = Repository(
+                organization_id=org_id,
+                project_id=proj.id,
+                integration_id=integ.id,
+                connected_by_user_id=owner_id,
+                github_repo_id=abs(hash(f"m13-{suffix}")) % 1_000_000_000 + 30_000,
+                owner_name="acme",
+                repo_name=f"m13-repo-{suffix}",
+                full_name=f"acme/m13-repo-{suffix}",
+                default_branch="main",
+                is_private=True,
+                html_url=f"https://github.com/acme/m13-repo-{suffix}",
+                index_status=RepositoryIndexStatus.PENDING.value,
+            )
+            db.add(repo)
+            db.commit()
+            proj_id, repo_id = proj.id, repo.id
+
+        sync_phase = {"mode": "complete_a"}
+        blob_a = "def v1():\n    return 1\n"
+        blob_a_sha = "a1" + "0" * 38
+        blob_b_sha = "b2" + "0" * 38
+        blob_c = "def v3():\n    return 3\n"
+        blob_c_sha = "c3" + "0" * 38
+
+        def _gh_handler(req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path.endswith("/access_tokens"):
+                return httpx.Response(
+                    201,
+                    json={"token": "ghs_m13_sync", "expires_at": "2099-01-01T00:00:00Z"},
+                )
+            if path.endswith("/branches/main"):
+                mode = sync_phase["mode"]
+                if mode == "complete_a":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "commit": {
+                                "sha": "a1" + "1" * 38,
+                                "commit": {"tree": {"sha": "t1" + "1" * 38}},
+                            }
+                        },
+                    )
+                if mode == "incomplete_b":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "commit": {
+                                "sha": "b2" + "2" * 38,
+                                "commit": {"tree": {"sha": "t2" + "2" * 38}},
+                            }
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "commit": {
+                            "sha": "c3" + "3" * 38,
+                            "commit": {"tree": {"sha": "t3" + "3" * 38}},
+                        }
+                    },
+                )
+            if "/git/trees/" in path:
+                tree_sha = path.rsplit("/", 1)[-1]
+                mode = sync_phase["mode"]
+                if mode == "complete_a":
+                    entries = [
+                        {
+                            "path": "src/service.py",
+                            "type": "blob",
+                            "sha": blob_a_sha,
+                            "size": len(blob_a),
+                        },
+                    ]
+                elif mode == "incomplete_b":
+                    # Second blob fails download (404), recording INCOMPLETE snapshot on commit b2
+                    entries = [
+                        {
+                            "path": "src/service.py",
+                            "type": "blob",
+                            "sha": blob_a_sha,
+                            "size": len(blob_a),
+                        },
+                        {"path": "src/broken.py", "type": "blob", "sha": blob_b_sha, "size": 30},
+                    ]
+                else:
+                    entries = [
+                        {
+                            "path": "src/service.py",
+                            "type": "blob",
+                            "sha": blob_c_sha,
+                            "size": len(blob_c),
+                        },
+                    ]
+                return httpx.Response(
+                    200, json={"sha": tree_sha, "truncated": False, "tree": entries}
+                )
+            if "/git/blobs/" in path:
+                if path.endswith(blob_a_sha):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "sha": blob_a_sha,
+                            "encoding": "base64",
+                            "size": len(blob_a),
+                            "content": base64.b64encode(blob_a.encode("utf-8")).decode("ascii"),
+                        },
+                    )
+                if path.endswith(blob_c_sha):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "sha": blob_c_sha,
+                            "encoding": "base64",
+                            "size": len(blob_c),
+                            "content": base64.b64encode(blob_c.encode("utf-8")).decode("ascii"),
+                        },
+                    )
+                return httpx.Response(404, json={"message": "Blob download failure"})
+            return httpx.Response(404, json={"message": "Not Found"})
+
+        gh_client = GitHubAppClient(settings=settings, transport=httpx.MockTransport(_gh_handler))
+        token_svc = GitHubTokenService(
+            settings=settings,
+            github_client=gh_client,
+            redis_client=Redis(
+                host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True
+            ),
+        )
+        executor = RepositorySyncExecutor(
+            session_factory=factory,
+            settings=settings,
+            github_client=gh_client,
+            token_service=token_svc,
+        )
+
+        # 1. Initial sync -> Snapshot A COMPLETE
+        with factory() as db:
+            j1 = IngestionJobRepository(db).create_repo_sync_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                idempotency_key=f"m13-s1-{suffix}",
+            )
+            db.commit()
+            j1_id = j1.id
+        res1 = executor.execute_sync_job(org_id, j1_id, queued_via_celery=False)
+        assert res1.outcome == IngestionJobStatus.COMPLETED.value
+        snap_a_id = res1.snapshot_id
+        assert snap_a_id is not None
+
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        def _create_prop(snap: uuid.UUID, commit: str, path: str = "src/new_helper.py"):
+            return owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap),
+                    "action_type": "CREATE_FILE",
+                    "title": f"Proposal {path}",
+                    "description": "Milestone 1.3 freshness test",
+                    "target_branch": "main",
+                    "base_commit_sha": commit,
+                    "file_operations": [
+                        {
+                            "path": path,
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "def helper():\n    return True\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            )
+
+        # Create draft D1, submitted P1 (pending), and approved A1 anchored to Snapshot A
+        d1_resp = _create_prop(snap_a_id, "a1" + "1" * 38, "src/d1.py")
+        assert d1_resp.status_code == 201
+        d1_id = uuid.UUID(d1_resp.json()["id"])
+
+        p1_resp = _create_prop(snap_a_id, "a1" + "1" * 38, "src/p1.py")
+        assert p1_resp.status_code == 201
+        p1_id = uuid.UUID(p1_resp.json()["id"])
+        assert (
+            owner_client.post(
+                f"{base_url}/{p1_id}/submit",
+                json={},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 200
+        )
+
+        a1_resp = _create_prop(snap_a_id, "a1" + "1" * 38, "src/a1.py")
+        assert a1_resp.status_code == 201
+        a1_id = uuid.UUID(a1_resp.json()["id"])
+        a1_sub = owner_client.post(
+            f"{base_url}/{a1_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert a1_sub.status_code == 200
+        a1_sha = a1_sub.json()["payload_sha256"]
+        assert (
+            admin_client.post(
+                f"{base_url}/{a1_id}/approve",
+                json={"expected_payload_sha256": a1_sha, "comment": "Approved on A"},
+                headers=_csrf_headers(admin_client),
+            ).status_code
+            == 200
+        )
+
+        # 2. Second sync -> Snapshot B INCOMPLETE (newer!) via real RepositorySyncExecutor
+        sync_phase["mode"] = "incomplete_b"
+        with factory() as db:
+            j2 = IngestionJobRepository(db).create_repo_sync_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                idempotency_key=f"m13-s2-{suffix}",
+                force_sync=True,
+            )
+            db.commit()
+            j2_id = j2.id
+        res2 = executor.execute_sync_job(org_id, j2_id, queued_via_celery=False)
+        assert res2.outcome == IngestionJobStatus.PARTIAL.value
+        assert res2.snapshot_status == RepositorySnapshotStatus.INCOMPLETE.value
+        snap_b_id = res2.snapshot_id
+        assert snap_b_id is not None and snap_b_id != snap_a_id
+
+        # Latest branch snapshot query returns B (INCOMPLETE), retrieval still finds A
+        with factory() as db:
+            oske = OSKERepository(db)
+            latest_info = oske.get_latest_snapshot_for_branch(org_id, proj_id, repo_id, "main")
+            assert latest_info is not None
+            assert latest_info.snapshot_id == snap_b_id
+            assert latest_info.status == RepositorySnapshotStatus.INCOMPLETE.value
+            assert latest_info.commit_sha == "b2" + "2" * 38
+            assert (
+                oske.get_latest_snapshot(
+                    org_id,
+                    proj_id,
+                    repo_id,
+                    branch_name="main",
+                    status=RepositorySnapshotStatus.COMPLETE,
+                ).id
+                == snap_a_id
+            )
+
+        # Incomplete sync invalidates both P1 (PENDING_APPROVAL) and A1 (APPROVED) to STALE
+        p1_after_b = owner_client.get(f"{base_url}/{p1_id}").json()
+        assert p1_after_b["status"] == "STALE"
+        assert p1_after_b["snapshot_freshness"] == "INCOMPLETE_NEWER"
+        assert p1_after_b["baseline_eligible"] is False
+        assert "incomplete" in (p1_after_b["stale_reason"] or "").lower()
+
+        a1_after_b = owner_client.get(f"{base_url}/{a1_id}").json()
+        assert a1_after_b["status"] == "STALE"
+        assert a1_after_b["approved_payload_sha256"] == a1_sha
+        a1_events = owner_client.get(f"{base_url}/{a1_id}/audit-events").json()["items"]
+        assert [ev["event_type"] for ev in a1_events] == [
+            "CREATED",
+            "SUBMITTED",
+            "APPROVED",
+            "MARKED_STALE",
+        ]
+
+        # Draft D1 shows INCOMPLETE_NEWER and cannot be submitted (409); A & B both rejected
+        d1_detail = owner_client.get(f"{base_url}/{d1_id}").json()
+        assert d1_detail["snapshot_freshness"] == "INCOMPLETE_NEWER"
+        assert d1_detail["baseline_eligible"] is False
+        assert d1_detail["latest_branch_snapshot_commit_sha"] == "b2" + "2" * 38
+
+        sub_d1 = owner_client.post(
+            f"{base_url}/{d1_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub_d1.status_code == 409
+        assert "incomplete" in sub_d1.json()["detail"].lower()
+
+        new_on_a = _create_prop(snap_a_id, "a1" + "1" * 38, "src/fallback_a.py")
+        assert new_on_a.status_code == 409
+        assert "older complete snapshots cannot be used" in new_on_a.json()["detail"].lower()
+        assert _create_prop(snap_b_id, "b2" + "2" * 38, "src/use_b.py").status_code == 409
+
+        # Re-verify _detect_staleness_reason rejects older Snapshot A while B is INCOMPLETE
+        with factory() as db:
+            p1_row = db.get(ActionProposal, p1_id)
+            assert p1_row is not None
+            reason = ApprovalService(db=db, settings=settings)._detect_staleness_reason(p1_row)
+            assert reason is not None and "incomplete" in reason.lower()
+
+        # 3. Retry sync succeeds -> Snapshot C COMPLETE -> new proposal against C succeeds
+        sync_phase["mode"] = "complete_c"
+        with factory() as db:
+            j3 = IngestionJobRepository(db).create_repo_sync_job(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                idempotency_key=f"m13-s3-{suffix}",
+                force_sync=True,
+            )
+            db.commit()
+            j3_id = j3.id
+        res3 = executor.execute_sync_job(org_id, j3_id, queued_via_celery=False)
+        assert res3.outcome == IngestionJobStatus.COMPLETED.value
+        snap_c_id = res3.snapshot_id
+        assert snap_c_id is not None
+
+        prop_c = _create_prop(snap_c_id, "c3" + "3" * 38, "src/on_c.py")
+        assert prop_c.status_code == 201
+        prop_c_id = prop_c.json()["id"]
+        sub_c = owner_client.post(
+            f"{base_url}/{prop_c_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub_c.status_code == 200
+        app_c = admin_client.post(
+            f"{base_url}/{prop_c_id}/approve",
+            json={"expected_payload_sha256": sub_c.json()["payload_sha256"]},
+            headers=_csrf_headers(admin_client),
+        )
+        assert app_c.status_code == 200
+        assert app_c.json()["status"] == "APPROVED"
+
+
+def test_active_repo_sync_blocking_and_unrelated_job_isolation(db_engine: Engine) -> None:
+    """Active REPO_SYNC blocks submit & approve (409 without STALE); unrelated jobs do not."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"syncblk-own-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"syncblk-adm-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+
+        seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine,
+            org_id=org_id,
+            owner_id=owner_id,
+            suffix=f"syncblk-{suffix}",
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = seeded["commit_sha"]
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        d_resp = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_FILE",
+                "title": "Draft blocked during sync",
+                "description": "Draft",
+                "target_branch": "main",
+                "base_commit_sha": commit_sha,
+                "file_operations": [
+                    {
+                        "path": "src/sync_d.py",
+                        "operation_type": "CREATE_FILE",
+                        "proposed_content": "x = 1\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert d_resp.status_code == 201
+        d_id = d_resp.json()["id"]
+
+        p_resp = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_FILE",
+                "title": "Pending blocked during sync",
+                "description": "Pending",
+                "target_branch": "main",
+                "base_commit_sha": commit_sha,
+                "file_operations": [
+                    {
+                        "path": "src/sync_p.py",
+                        "operation_type": "CREATE_FILE",
+                        "proposed_content": "y = 2\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert p_resp.status_code == 201
+        p_id = p_resp.json()["id"]
+        p_sub = owner_client.post(
+            f"{base_url}/{p_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert p_sub.status_code == 200
+        p_sha = p_sub.json()["payload_sha256"]
+
+        # 1. Insert unrelated active KNOWLEDGE_INDEX job -> must NOT block submit or approve
+        with factory() as db:
+            ki_job = IngestionJob(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                job_type=IngestionJobType.KNOWLEDGE_INDEX.value,
+                status=IngestionJobStatus.RUNNING.value,
+                idempotency_key=f"ki-{suffix}",
+            )
+            db.add(ki_job)
+            db.commit()
+
+        d_check = owner_client.get(f"{base_url}/{d_id}").json()
+        assert d_check["snapshot_freshness"] == "CURRENT"
+        assert d_check["baseline_eligible"] is True
+
+        # 2. Insert QUEUED REPO_SYNC job -> submit and approve return 409; proposal stays non-STALE
+        with factory() as db:
+            sync_job = IngestionJob(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                job_type=IngestionJobType.REPO_SYNC.value,
+                status=IngestionJobStatus.QUEUED.value,
+                idempotency_key=f"rs-{suffix}",
+            )
+            db.add(sync_job)
+            db.commit()
+            sync_job_id = sync_job.id
+
+        for job_status in (IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value):
+            with factory() as db:
+                row = db.get(IngestionJob, sync_job_id)
+                assert row is not None
+                row.status = job_status
+                db.commit()
+
+            p_detail = owner_client.get(f"{base_url}/{p_id}").json()
+            assert p_detail["snapshot_freshness"] == "SYNC_INPROGRESS"
+            assert p_detail["baseline_eligible"] is False
+
+            sub_blocked = owner_client.post(
+                f"{base_url}/{d_id}/submit",
+                json={},
+                headers=_csrf_headers(owner_client),
+            )
+            assert sub_blocked.status_code == 409
+            assert "synchronization" in sub_blocked.json()["detail"].lower()
+            assert owner_client.get(f"{base_url}/{d_id}").json()["status"] == "DRAFT"
+
+            app_blocked = admin_client.post(
+                f"{base_url}/{p_id}/approve",
+                json={"expected_payload_sha256": p_sha},
+                headers=_csrf_headers(admin_client),
+            )
+            assert app_blocked.status_code == 409
+            assert "synchronization" in app_blocked.json()["detail"].lower()
+            # Must NOT mark a valid proposal STALE just because sync was running!
+            assert owner_client.get(f"{base_url}/{p_id}").json()["status"] == "PENDING_APPROVAL"
+
+            with factory() as db:
+                p_row = db.get(ActionProposal, uuid.UUID(p_id))
+                assert p_row is not None
+                with pytest.raises(ApprovalSyncInProgressError):
+                    ApprovalService(db=db, settings=settings)._detect_staleness_reason(p_row)
+
+            assert (
+                invalidate_superseded_proposals_best_effort(
+                    factory,
+                    settings=settings,
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    repository_id=repo_id,
+                    default_branch="main",
+                    commit_sha=str(commit_sha),
+                )
+                == 0
+            )
+            assert owner_client.get(f"{base_url}/{p_id}").json()["status"] == "PENDING_APPROVAL"
+
+        # 3. Complete REPO_SYNC -> freshness returns CURRENT and submit + approve succeed
+        with factory() as db:
+            row = db.get(IngestionJob, sync_job_id)
+            assert row is not None
+            row.status = IngestionJobStatus.COMPLETED.value
+            row.completed_at = datetime.now(UTC)
+            db.commit()
+
+        d_sub = owner_client.post(
+            f"{base_url}/{d_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert d_sub.status_code == 200
+        app_ok = admin_client.post(
+            f"{base_url}/{p_id}/approve",
+            json={"expected_payload_sha256": p_sha, "comment": "Approved after sync"},
+            headers=_csrf_headers(admin_client),
+        )
+        assert app_ok.status_code == 200
+        assert app_ok.json()["status"] == "APPROVED"
+
+
+def test_concurrent_sync_finalization_incomplete_vs_approval(db_engine: Engine) -> None:
+    """Serialize REPO_SYNC recording INCOMPLETE snapshot against concurrent proposal approval."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"conc13-own-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"conc13-adm-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        admin_id = uuid.UUID(admin_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+
+        seeded = _seed_project_repo_snapshot_and_investigation(
+            db_engine,
+            org_id=org_id,
+            owner_id=owner_id,
+            suffix=f"conc13-{suffix}",
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = seeded["commit_sha"]
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        created = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_FILE",
+                "title": "Race INCOMPLETE vs approve",
+                "description": "Concurrent lock serialization",
+                "target_branch": "main",
+                "base_commit_sha": commit_sha,
+                "file_operations": [
+                    {
+                        "path": "src/race_inc.py",
+                        "operation_type": "CREATE_FILE",
+                        "proposed_content": "z = 9\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert created.status_code == 201
+        prop_id = uuid.UUID(created.json()["id"])
+        sub_resp = owner_client.post(
+            f"{base_url}/{prop_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub_resp.status_code == 200
+        payload_sha = sub_resp.json()["payload_sha256"]
+
+        barrier = threading.Barrier(2)
+
+        def _sync_incomplete_finalizer() -> None:
+            with factory() as db:
+                barrier.wait(timeout=10)
+                repo_row = db.scalar(
+                    select(Repository)
+                    .where(
+                        Repository.organization_id == org_id,
+                        Repository.project_id == proj_id,
+                        Repository.id == repo_id,
+                    )
+                    .with_for_update()
+                )
+                assert repo_row is not None
+                OSKERepository(db).record_snapshot_with_manifest(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    repository_id=repo_id,
+                    branch_name="main",
+                    commit_sha="d4" + "4" * 38,
+                    tree_sha="e4" + "4" * 38,
+                    status=RepositorySnapshotStatus.INCOMPLETE,
+                    expected_file_count=2,
+                    manifest_entries=[],
+                )
+                db.commit()
+            invalidate_superseded_proposals_best_effort(
+                factory,
+                settings=settings,
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                default_branch="main",
+                commit_sha="d4" + "4" * 38,
+            )
+
+        def _concurrent_approve() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                adm_row = db.get(User, admin_id)
+                assert org_row and adm_row
+                barrier.wait(timeout=10)
+                try:
+                    approved = ApprovalService(db=db, settings=settings).approve_proposal(
+                        organization=org_row,
+                        project_id=proj_id,
+                        proposal_id=prop_id,
+                        actor=adm_row,
+                        payload=ActionProposalDecisionRequest(expected_payload_sha256=payload_sha),
+                    )
+                    return f"approved:{approved.status}"
+                except ApprovalConflictError:
+                    return "rejected:conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_sync_incomplete_finalizer)
+            f2 = pool.submit(_concurrent_approve)
+            f1.result()
+            approve_outcome = f2.result()
+
+        assert approve_outcome in {"approved:APPROVED", "rejected:conflict"}
+        final_detail = owner_client.get(f"{base_url}/{prop_id}").json()
+        assert final_detail["status"] == "STALE"
+        assert "incomplete" in (final_detail["stale_reason"] or "").lower()

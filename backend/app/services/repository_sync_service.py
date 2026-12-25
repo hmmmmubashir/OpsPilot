@@ -1290,7 +1290,10 @@ class RepositorySyncExecutor:
                 repo.last_error_message = final_error_message
             db.commit()
 
-        if snapshot_status_enum == RepositorySnapshotStatus.COMPLETE:
+        if snapshot_status_enum in {
+            RepositorySnapshotStatus.COMPLETE,
+            RepositorySnapshotStatus.INCOMPLETE,
+        }:
             invalidate_superseded_proposals_best_effort(
                 self._session_factory,
                 settings=self._settings,

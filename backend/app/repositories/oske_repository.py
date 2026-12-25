@@ -37,6 +37,19 @@ class SnapshotManifestEntryInput:
     language: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class LatestBranchSnapshotInfo:
+    """Deterministic newest snapshot record for a repository branch regardless of status."""
+
+    snapshot_id: uuid.UUID
+    branch_name: str | None
+    commit_sha: str
+    tree_sha: str
+    status: str
+    created_at: datetime
+    snapshot: RepositorySnapshot
+
+
 class OSKERepository:
     """Strict tenant-scoped persistence and graph query repository for OSKE records."""
 
@@ -114,6 +127,36 @@ class OSKERepository:
         if for_update:
             stmt = stmt.with_for_update()
         return self._db.scalar(stmt.limit(1))
+
+    def get_latest_snapshot_for_branch(
+        self,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        branch_name: str,
+        *,
+        for_update: bool = False,
+    ) -> LatestBranchSnapshotInfo | None:
+        """Return newest snapshot for exact branch regardless of COMPLETE/INCOMPLETE status."""
+        snapshot = self.get_latest_snapshot(
+            organization_id,
+            project_id,
+            repository_id,
+            branch_name=branch_name,
+            status=None,
+            for_update=for_update,
+        )
+        if snapshot is None:
+            return None
+        return LatestBranchSnapshotInfo(
+            snapshot_id=snapshot.id,
+            branch_name=snapshot.branch_name,
+            commit_sha=snapshot.commit_sha,
+            tree_sha=snapshot.tree_sha,
+            status=snapshot.status,
+            created_at=snapshot.created_at,
+            snapshot=snapshot,
+        )
 
     def list_snapshots(
         self,
