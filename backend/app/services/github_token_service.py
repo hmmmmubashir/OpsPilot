@@ -90,7 +90,12 @@ class GitHubTokenService:
 
         aad = build_token_aad(organization_id, integration_id)
         try:
-            decrypted_json = cipher.decrypt(str(raw_cached), aad=aad)
+            raw_text = (
+                raw_cached.decode("utf-8")
+                if isinstance(raw_cached, bytes | bytearray)
+                else str(raw_cached)
+            )
+            decrypted_json = cipher.decrypt(raw_text, aad=aad)
             data = json.loads(decrypted_json)
             expires_at = datetime.fromisoformat(data["expires_at"])
             if expires_at <= datetime.now(UTC) + timedelta(seconds=60):
@@ -179,15 +184,18 @@ class GitHubTokenService:
         integration_id: uuid.UUID,
         installation_id: int,
         repository_ids: list[int] | None = None,
+        permissions: dict[str, str] | None = None,
         force_refresh: bool = False,
     ) -> GitHubInstallationToken:
         """Obtain a short-lived least-privilege installation token cleanly."""
-        # Narrowed single/subset repository tokens bypass the org-wide cache to avoid
-        # returning an overly broad or mismatched repository-scoped token.
-        if repository_ids:
+        # Narrowed repository-scoped or custom-permission tokens bypass the shared
+        # read-only org cache so elevated execution tokens are never cached/reused
+        # outside the exact execution that requested them.
+        if repository_ids or permissions is not None:
             return self._github.mint_installation_token(
                 installation_id,
                 repository_ids=repository_ids,
+                permissions=permissions,
             )
 
         cipher = self._get_cipher()

@@ -1,4 +1,4 @@
-"""Read-only GitHub App HTTP adapter, RS256 App JWT builder, PKCE helpers, and error taxonomy."""
+"""GitHub App HTTP adapter, RS256 App JWT builder, PKCE helpers, and error taxonomy."""
 
 import base64
 import hashlib
@@ -126,6 +126,32 @@ class GitHubBlobTooLargeError(GitHubAPIError):
     http_status = 422
 
 
+class GitHubRefAlreadyExistsError(GitHubAPIError):
+    """Raised when attempting to create a Git reference that already exists remotely."""
+
+    code = "github_ref_already_exists"
+    http_status = 409
+
+
+class GitHubUnprocessableEntityError(GitHubAPIError):
+    """Raised when GitHub rejects a Git Data or Pull Request payload with HTTP 422."""
+
+    code = "github_unprocessable_entity"
+    http_status = 422
+
+
+GITHUB_READ_ONLY_PERMISSIONS: dict[str, str] = {
+    "contents": "read",
+    "metadata": "read",
+}
+
+GITHUB_EXECUTION_WRITE_PERMISSIONS: dict[str, str] = {
+    "contents": "write",
+    "pull_requests": "write",
+    "metadata": "read",
+}
+
+
 @dataclass(frozen=True)
 class GitHubBranchHead:
     """Authoritative branch HEAD commit and root tree SHA."""
@@ -200,6 +226,50 @@ class GitHubInstallationToken:
     token: str
     expires_at: datetime
     permissions: dict[str, str]
+
+
+@dataclass(frozen=True)
+class GitHubPathContent:
+    """Single-path metadata from GitHub Repository Contents API."""
+
+    path: str
+    entry_type: str
+    sha: str
+    size: int
+
+
+@dataclass(frozen=True)
+class GitHubGitCommit:
+    """Git commit metadata returned by GitHub Git Data API."""
+
+    sha: str
+    tree_sha: str
+    parents: list[str]
+    message: str
+
+
+@dataclass(frozen=True)
+class GitHubRef:
+    """Git reference object returned by GitHub Git Refs API."""
+
+    ref: str
+    sha: str
+    node_id: str | None = None
+
+
+@dataclass(frozen=True)
+class GitHubPullRequest:
+    """GitHub Pull Request metadata returned by Pull Requests API."""
+
+    number: int
+    url: str
+    html_url: str
+    state: str
+    title: str
+    head_ref: str
+    head_sha: str
+    base_ref: str
+    draft: bool
 
 
 def generate_pkce_verifier() -> str:
@@ -360,9 +430,7 @@ class GitHubAppClient:
         lowered = message.lower()
 
         if status >= 500:
-            raise GitHubUpstreamServerError(
-                f"GitHub API returned upstream error status {status}."
-            )
+            raise GitHubUpstreamServerError(f"GitHub API returned upstream error status {status}.")
 
         if status == 401:
             if auth_mode == "app_jwt":
@@ -418,6 +486,13 @@ class GitHubAppClient:
             # True permission / access failure (preserve 403, never turn into 429)
             raise GitHubInsufficientPermissionsError(
                 "GitHub denied access due to insufficient installation or repository permissions."
+            )
+
+        if status == 422:
+            if "reference already exists" in lowered:
+                raise GitHubRefAlreadyExistsError("Target Git reference already exists on GitHub.")
+            raise GitHubUnprocessableEntityError(
+                f"GitHub rejected request payload: {message or 'unprocessable entity'}."
             )
 
         raise GitHubAPIError(f"Unexpected GitHub API response status {status}.")
@@ -540,9 +615,7 @@ class GitHubAppClient:
             raise GitHubUpstreamServerError("Unexpected installation payload from GitHub.")
         parsed = self._parse_installation(payload)
         if parsed.suspended_at is not None:
-            raise GitHubInstallationSuspendedError(
-                "GitHub App installation is suspended."
-            )
+            raise GitHubInstallationSuspendedError("GitHub App installation is suspended.")
         return parsed
 
     def mint_installation_token(
@@ -550,15 +623,18 @@ class GitHubAppClient:
         installation_id: int,
         *,
         repository_ids: list[int] | None = None,
+        permissions: dict[str, str] | None = None,
     ) -> GitHubInstallationToken:
         """Mint a short-lived least-privilege installation access token."""
         app_jwt = self.build_app_jwt()
         base_api = self._settings.github_api_base_url.rstrip("/")
+        requested_permissions = (
+            {str(k): str(v) for k, v in permissions.items()}
+            if permissions is not None
+            else dict(GITHUB_READ_ONLY_PERMISSIONS)
+        )
         body: dict[str, Any] = {
-            "permissions": {
-                "contents": "read",
-                "metadata": "read",
-            }
+            "permissions": requested_permissions,
         }
         if repository_ids:
             body["repository_ids"] = repository_ids
@@ -584,9 +660,7 @@ class GitHubAppClient:
 
         perms_raw = payload.get("permissions")
         permissions = (
-            {str(k): str(v) for k, v in perms_raw.items()}
-            if isinstance(perms_raw, dict)
-            else {}
+            {str(k): str(v) for k, v in perms_raw.items()} if isinstance(perms_raw, dict) else {}
         )
         return GitHubInstallationToken(
             token=payload["token"],
@@ -614,19 +688,13 @@ class GitHubAppClient:
             auth_mode="installation_token",
         )
         if not isinstance(payload, dict):
-            raise GitHubUpstreamServerError(
-                "Unexpected repository listing payload from GitHub."
-            )
+            raise GitHubUpstreamServerError("Unexpected repository listing payload from GitHub.")
 
         raw_repos = payload.get("repositories")
         if not isinstance(raw_repos, list):
             raise GitHubUpstreamServerError("GitHub response omitted repositories list.")
 
-        items = [
-            self._parse_repository(repo)
-            for repo in raw_repos
-            if isinstance(repo, dict)
-        ]
+        items = [self._parse_repository(repo) for repo in raw_repos if isinstance(repo, dict)]
         raw_total = payload.get("total_count")
         total_count = int(raw_total) if isinstance(raw_total, int) else len(items)
         return GitHubRepositoryPage(
@@ -825,6 +893,282 @@ class GitHubAppClient:
             )
         return raw_bytes
 
+    def _auth_headers(self, installation_token: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {installation_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def get_repository(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+    ) -> GitHubRepositoryMetadata:
+        """Fetch live repository metadata by owner/name and verify installation access."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected repository payload from GitHub.")
+        return self._parse_repository(payload)
+
+    def get_git_commit(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+    ) -> GitHubGitCommit:
+        """Fetch commit object metadata (commit SHA, tree SHA, parent SHAs)."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        safe_sha = quote(commit_sha, safe="")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/commits/{safe_sha}",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected Git commit payload from GitHub.")
+        sha = payload.get("sha")
+        tree_obj = payload.get("tree")
+        tree_sha = tree_obj.get("sha") if isinstance(tree_obj, dict) else None
+        raw_parents = payload.get("parents") or []
+        parents = [
+            str(p["sha"])
+            for p in raw_parents
+            if isinstance(p, dict) and isinstance(p.get("sha"), str)
+        ]
+        if not isinstance(sha, str) or not isinstance(tree_sha, str):
+            raise GitHubUpstreamServerError("GitHub commit payload omitted sha or tree.sha.")
+        return GitHubGitCommit(
+            sha=sha,
+            tree_sha=tree_sha,
+            parents=parents,
+            message=str(payload.get("message") or ""),
+        )
+
+    def get_path_content_at_ref(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        path: str,
+        ref: str,
+    ) -> GitHubPathContent | None:
+        """Look up a single path at a specific commit/ref, returning None on HTTP 404."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        safe_path = "/".join(quote(seg, safe="") for seg in path.strip("/").split("/"))
+        safe_ref = quote(ref, safe="")
+        url = f"{base_api}/repos/{safe_owner}/{safe_repo}/contents/{safe_path}?ref={safe_ref}"
+        try:
+            with self._new_client() as client:
+                response = client.request(
+                    "GET", url, headers=self._auth_headers(installation_token)
+                )
+        except httpx.RequestError as exc:
+            raise GitHubNetworkError("Failed to communicate with GitHub API.") from exc
+
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            self._raise_for_upstream_error(response, auth_mode="installation_repo_resource")
+
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise GitHubUpstreamServerError("GitHub API returned non-JSON payload.") from exc
+
+        if isinstance(payload, list):
+            return GitHubPathContent(path=path, entry_type="dir", sha="", size=0)
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected contents payload from GitHub.")
+        entry_type = str(payload.get("type") or "")
+        sha = str(payload.get("sha") or "")
+        raw_size = payload.get("size", 0)
+        size_val = int(raw_size) if isinstance(raw_size, int) and raw_size >= 0 else 0
+        return GitHubPathContent(path=path, entry_type=entry_type, sha=sha, size=size_val)
+
+    def create_blob(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        content_utf8: str,
+    ) -> str:
+        """Create a base64-encoded Git blob object and return its immutable SHA."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        encoded = base64.b64encode(content_utf8.encode("utf-8")).decode("ascii")
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/blobs",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+            json_body={"content": encoded, "encoding": "base64"},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("sha"), str):
+            raise GitHubUpstreamServerError("GitHub create_blob response omitted blob sha.")
+        return payload["sha"]
+
+    def create_tree(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        base_tree_sha: str,
+        entries: list[dict[str, Any]],
+    ) -> str:
+        """Create a Git tree atop base_tree_sha supporting add/modify/delete entries."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/trees",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+            json_body={"base_tree": base_tree_sha, "tree": entries},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("sha"), str):
+            raise GitHubUpstreamServerError("GitHub create_tree response omitted tree sha.")
+        return payload["sha"]
+
+    def create_commit(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        message: str,
+        tree_sha: str,
+        parents: list[str],
+    ) -> GitHubGitCommit:
+        """Create a Git commit pointing to tree_sha with explicit parent commit SHAs."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/commits",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+            json_body={"message": message, "tree": tree_sha, "parents": parents},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("sha"), str):
+            raise GitHubUpstreamServerError("GitHub create_commit response omitted commit sha.")
+        tree_obj = payload.get("tree")
+        returned_tree_sha = tree_obj.get("sha") if isinstance(tree_obj, dict) else tree_sha
+        raw_parents = payload.get("parents") or []
+        returned_parents = [
+            str(p["sha"])
+            for p in raw_parents
+            if isinstance(p, dict) and isinstance(p.get("sha"), str)
+        ] or list(parents)
+        return GitHubGitCommit(
+            sha=payload["sha"],
+            tree_sha=str(returned_tree_sha),
+            parents=returned_parents,
+            message=str(payload.get("message") or message),
+        )
+
+    def get_ref(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        ref_path: str,
+    ) -> GitHubRef | None:
+        """Fetch an exact Git reference (e.g. 'heads/opspilot/...') returning None if absent."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        clean_ref = ref_path.removeprefix("refs/").lstrip("/")
+        safe_ref = "/".join(quote(seg, safe="") for seg in clean_ref.split("/"))
+        url = f"{base_api}/repos/{safe_owner}/{safe_repo}/git/ref/{safe_ref}"
+        try:
+            with self._new_client() as client:
+                response = client.request(
+                    "GET", url, headers=self._auth_headers(installation_token)
+                )
+        except httpx.RequestError as exc:
+            raise GitHubNetworkError("Failed to communicate with GitHub API.") from exc
+
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            self._raise_for_upstream_error(response, auth_mode="installation_repo_resource")
+
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise GitHubUpstreamServerError("GitHub API returned non-JSON payload.") from exc
+
+        if isinstance(payload, list) or not isinstance(payload, dict):
+            return None
+        ref_name = payload.get("ref")
+        obj = payload.get("object")
+        obj_sha = obj.get("sha") if isinstance(obj, dict) else None
+        if not isinstance(ref_name, str) or not isinstance(obj_sha, str):
+            raise GitHubUpstreamServerError("Unexpected Git ref payload from GitHub.")
+        return GitHubRef(
+            ref=ref_name,
+            sha=obj_sha,
+            node_id=str(payload["node_id"]) if isinstance(payload.get("node_id"), str) else None,
+        )
+
+    def create_ref(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        full_ref: str,
+        sha: str,
+    ) -> GitHubRef:
+        """Create a brand-new branch reference via POST /git/refs (never force-pushes)."""
+        if not full_ref.startswith("refs/heads/"):
+            raise ValueError("Controlled execution only permits creating refs under 'refs/heads/'.")
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/git/refs",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+            json_body={"ref": full_ref, "sha": sha},
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected create_ref payload from GitHub.")
+        ref_name = payload.get("ref") or full_ref
+        obj = payload.get("object")
+        obj_sha = obj.get("sha") if isinstance(obj, dict) else sha
+        return GitHubRef(
+            ref=str(ref_name),
+            sha=str(obj_sha),
+            node_id=str(payload["node_id"]) if isinstance(payload.get("node_id"), str) else None,
+        )
+
     @staticmethod
     def _parse_repository(data: dict[str, Any]) -> GitHubRepositoryMetadata:
         """Parse GitHub repository JSON into an authoritative read-only metadata DTO."""
@@ -855,9 +1199,7 @@ class GitHubAppClient:
             account = {}
         raw_perms = data.get("permissions")
         permissions = (
-            {str(k): str(v) for k, v in raw_perms.items()}
-            if isinstance(raw_perms, dict)
-            else {}
+            {str(k): str(v) for k, v in raw_perms.items()} if isinstance(raw_perms, dict) else {}
         )
         raw_app_id = data.get("app_id")
         return GitHubInstallationMetadata(
