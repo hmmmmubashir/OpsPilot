@@ -26,6 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, CreatedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.execution import ActionExecution
     from app.models.investigation import Investigation
     from app.models.oske import RepositorySnapshot
     from app.models.project import Project
@@ -281,6 +282,12 @@ class ActionProposal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         overlaps="project,repository,source_investigation,source_snapshot,audit_events",
+    )
+    execution: Mapped[ActionExecution | None] = relationship(
+        back_populates="proposal",
+        uselist=False,
+        passive_deletes=True,
+        overlaps="project,repository,source_investigation,source_snapshot,audit_events,idempotency_records",
     )
 
 

@@ -29,6 +29,7 @@ from app.services.approval_service import ApprovalService
 from app.services.auth_service import AuthService
 from app.services.code_analysis_service import CodeAnalysisService
 from app.services.document_service import DocumentService
+from app.services.execution_service import ActionExecutionService
 from app.services.github_token_service import GitHubTokenService
 from app.services.integration_service import IntegrationService
 from app.services.investigation_service import InvestigationService
@@ -281,6 +282,19 @@ def get_approval_service(
     return ApprovalService(db=db, settings=settings)
 
 
+def get_execution_service(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    celery_client: Annotated[Celery, Depends(get_celery_client)],
+) -> ActionExecutionService:
+    """Provide an ActionExecutionService wired to PostgreSQL and Celery."""
+    return ActionExecutionService(
+        db=db,
+        settings=settings,
+        celery_client=celery_client,
+    )
+
+
 def raise_for_github_api_error(exc: GitHubAPIError) -> None:
     """Convert an upstream GitHubAPIError into a sanitized FastAPI HTTPException."""
     headers = (
@@ -423,6 +437,20 @@ def rate_limit_approvals(
         scope="approval_manage",
         limit=settings.approval_rate_limit,
         window_seconds=settings.approval_rate_limit_window_seconds,
+    )
+
+
+def rate_limit_action_executions(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Apply dedicated Redis-backed rate limiting to controlled action executions."""
+    _enforce_rate_limit(
+        request,
+        settings,
+        scope="action_execution_manage",
+        limit=settings.execution_rate_limit,
+        window_seconds=settings.execution_rate_limit_window_seconds,
     )
 
 

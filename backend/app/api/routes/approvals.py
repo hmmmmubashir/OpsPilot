@@ -15,6 +15,7 @@ from app.api.deps import (
     require_org_role,
     verify_csrf,
 )
+from app.api.routes.executions import to_execution_response
 from app.models.approval import (
     ActionProposal,
     ProposalActionType,
@@ -22,6 +23,7 @@ from app.models.approval import (
     ProposalAuditEventType,
     ProposalStatus,
 )
+from app.models.execution import ActionExecution
 from app.models.membership import MembershipRole
 from app.schemas.approval import (
     ActionProposalCancelRequest,
@@ -92,9 +94,11 @@ def _to_proposal_response(
     repo_map: dict[uuid.UUID, str],
     user_map: dict[uuid.UUID, tuple[str, str | None]],
     baseline_map: dict[uuid.UUID, ProposalBaselineContext] | None = None,
+    execution_map: dict[uuid.UUID, ActionExecution] | None = None,
 ) -> ActionProposalResponse:
     integrity = verify_proposal_payload_integrity(proposal)
     baseline = (baseline_map or {}).get(proposal.id, ProposalBaselineContext())
+    execution = (execution_map or {}).get(proposal.id)
     req_user = (
         user_map.get(proposal.requested_by_user_id)
         if proposal.requested_by_user_id is not None
@@ -143,7 +147,7 @@ def _to_proposal_response(
         cancellation_reason=proposal.cancellation_reason,
         stale_at=proposal.stale_at,
         stale_reason=proposal.stale_reason,
-        execution_status="NOT_EXECUTED",
+        execution_status=execution.status if execution is not None else "NOT_EXECUTED",
         integrity_verified=integrity.valid,
         file_counts=_compute_file_counts(proposal.payload_json or {}),
         created_at=proposal.created_at,
@@ -157,9 +161,15 @@ def _to_proposal_detail_response(
     repo_map: dict[uuid.UUID, str],
     user_map: dict[uuid.UUID, tuple[str, str | None]],
     baseline_map: dict[uuid.UUID, ProposalBaselineContext] | None = None,
+    execution_map: dict[uuid.UUID, ActionExecution] | None = None,
+    execution_user_map: dict[uuid.UUID, str] | None = None,
 ) -> ActionProposalDetailResponse:
     base = _to_proposal_response(
-        proposal, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
+        proposal,
+        repo_map=repo_map,
+        user_map=user_map,
+        baseline_map=baseline_map,
+        execution_map=execution_map,
     )
     integrity = verify_proposal_payload_integrity(proposal)
     raw = proposal.payload_json or {}
@@ -174,6 +184,12 @@ def _to_proposal_detail_response(
         EvidenceReferenceSnapshot.model_validate(item)
         for item in raw.get("evidence_references", [])
     ]
+    execution = (execution_map or {}).get(proposal.id)
+    execution_resp = (
+        to_execution_response(execution, user_map=execution_user_map or {})
+        if execution is not None
+        else None
+    )
     return ActionProposalDetailResponse(
         **base.model_dump(),
         file_operations=ops,
@@ -182,6 +198,33 @@ def _to_proposal_detail_response(
         evidence_references=evidence,
         canonical_payload_snapshot=proposal.canonical_payload_snapshot,
         integrity_error=integrity.reason,
+        execution=execution_resp,
+    )
+
+
+def _load_proposal_detail_response(
+    *,
+    service: ApprovalService,
+    ctx: OrgAccessContext,
+    project_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+) -> ActionProposalDetailResponse:
+    loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
+        organization=ctx.organization,
+        project_id=project_id,
+        proposal_id=proposal_id,
+    )
+    execution_map, execution_user_map = service.get_execution_map(
+        organization_id=ctx.organization.id,
+        proposals=[loaded],
+    )
+    return _to_proposal_detail_response(
+        loaded,
+        repo_map=repo_map,
+        user_map=user_map,
+        baseline_map=baseline_map,
+        execution_map=execution_map,
+        execution_user_map=execution_user_map,
     )
 
 
@@ -257,10 +300,18 @@ def list_organization_proposals(
     except ApprovalNotFoundError as exc:
         raise _handle_approval_error(exc) from exc
 
+    execution_map, _ = service.get_execution_map(
+        organization_id=ctx.organization.id,
+        proposals=items,
+    )
     return ActionProposalListResponse(
         items=[
             _to_proposal_response(
-                item, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
+                item,
+                repo_map=repo_map,
+                user_map=user_map,
+                baseline_map=baseline_map,
+                execution_map=execution_map,
             )
             for item in items
         ],
@@ -299,10 +350,18 @@ def list_project_proposals(
     except ApprovalNotFoundError as exc:
         raise _handle_approval_error(exc) from exc
 
+    execution_map, _ = service.get_execution_map(
+        organization_id=ctx.organization.id,
+        proposals=items,
+    )
     return ActionProposalListResponse(
         items=[
             _to_proposal_response(
-                item, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
+                item,
+                repo_map=repo_map,
+                user_map=user_map,
+                baseline_map=baseline_map,
+                execution_map=execution_map,
             )
             for item in items
         ],
@@ -342,8 +401,9 @@ def create_proposal(
             actor=ctx.user,
             payload=payload,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -354,10 +414,6 @@ def create_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.get(
@@ -373,17 +429,14 @@ def get_proposal_detail(
 ) -> ActionProposalDetailResponse:
     """Return full proposal metadata, file diffs/operations, evidence refs, and SHA-256 check."""
     try:
-        proposal, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal_id,
         )
     except ApprovalNotFoundError as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        proposal, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.patch(
@@ -417,8 +470,9 @@ def update_draft_proposal(
             actor=ctx.user,
             payload=payload,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -429,10 +483,6 @@ def update_draft_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.post(
@@ -469,8 +519,9 @@ def submit_proposal(
             payload=resolved_payload,
             idempotency_key=idempotency_key,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -481,10 +532,6 @@ def submit_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.post(
@@ -514,8 +561,9 @@ def approve_proposal(
             payload=payload,
             idempotency_key=idempotency_key,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -526,10 +574,6 @@ def approve_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.post(
@@ -559,8 +603,9 @@ def reject_proposal(
             payload=payload,
             idempotency_key=idempotency_key,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -571,10 +616,6 @@ def reject_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.post(
@@ -611,8 +652,9 @@ def cancel_proposal(
             payload=resolved_payload,
             idempotency_key=idempotency_key,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -623,10 +665,6 @@ def cancel_proposal(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.post(
@@ -654,8 +692,9 @@ def mark_proposal_stale(
             actor=ctx.user,
             payload=payload,
         )
-        loaded, repo_map, user_map, baseline_map = service.get_proposal_detail(
-            organization=ctx.organization,
+        return _load_proposal_detail_response(
+            service=service,
+            ctx=ctx,
             project_id=project_id,
             proposal_id=proposal.id,
         )
@@ -666,10 +705,6 @@ def mark_proposal_stale(
         ApprovalConflictError,
     ) as exc:
         raise _handle_approval_error(exc) from exc
-
-    return _to_proposal_detail_response(
-        loaded, repo_map=repo_map, user_map=user_map, baseline_map=baseline_map
-    )
 
 
 @project_approvals_router.get(

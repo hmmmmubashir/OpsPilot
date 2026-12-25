@@ -13,6 +13,11 @@ from app.models.approval import (
     ProposalAuditEventType,
     ProposalStatus,
 )
+from app.models.execution import (
+    ExecutionAuditEventType,
+    ExecutionStage,
+    ExecutionStatus,
+)
 
 SnapshotFreshness = Literal[
     "CURRENT",
@@ -285,11 +290,113 @@ class ActionProposalResponse(BaseModel):
     cancellation_reason: str | None = None
     stale_at: datetime | None = None
     stale_reason: str | None = None
-    execution_status: str = "NOT_EXECUTED"
+    execution_status: Literal[
+        "NOT_EXECUTED",
+        "QUEUED",
+        "RUNNING",
+        "SUCCEEDED",
+        "FAILED",
+        "NEEDS_RECONCILIATION",
+        "CANCELLED",
+    ] = "NOT_EXECUTED"
     integrity_verified: bool
     file_counts: ActionProposalCountsResponse
     created_at: datetime
     updated_at: datetime
+
+
+class ActionProposalExecuteRequest(BaseModel):
+    """Explicit authenticated request to execute an APPROVED ActionProposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class ActionExecutionCancelRequest(BaseModel):
+    """Cancel a QUEUED execution before external GitHub writes begin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ActionExecutionRetryRequest(BaseModel):
+    """Retry or reconcile an existing FAILED or NEEDS_RECONCILIATION execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class ActionExecutionResponse(BaseModel):
+    """Authoritative status, stage, and remote GitHub artifact summary for an execution."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    proposal_id: uuid.UUID
+    repository_id: uuid.UUID
+    requested_by_user_id: uuid.UUID | None = None
+    requester_email: str | None = None
+    approved_payload_sha256: str
+    idempotency_key: str
+    status: ExecutionStatus
+    current_stage: ExecutionStage
+    attempt_count: int
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    failure_code: str | None = None
+    failure_message: str | None = None
+    github_repository_id: int
+    github_branch_name: str
+    target_branch: str
+    base_commit_sha: str
+    resulting_tree_sha: str | None = None
+    resulting_commit_sha: str | None = None
+    created_pull_request_number: int | None = None
+    pull_request_url: str | None = None
+    remote_verification_json: dict[str, object] = Field(default_factory=dict)
+    last_reconciled_at: datetime | None = None
+    cancelled_by_user_id: uuid.UUID | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ActionExecutionAuditEventResponse(BaseModel):
+    """Append-only execution transition audit record."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    project_id: uuid.UUID
+    execution_id: uuid.UUID
+    proposal_id: uuid.UUID
+    sequence_no: int
+    event_type: ExecutionAuditEventType
+    actor_user_id: uuid.UUID | None = None
+    actor_email: str | None = None
+    previous_status: ExecutionStatus | None = None
+    new_status: ExecutionStatus
+    previous_stage: ExecutionStage | None = None
+    new_stage: ExecutionStage
+    approved_payload_sha256: str
+    metadata_json: dict[str, object] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ActionExecutionAuditEventListResponse(BaseModel):
+    """Paginated chronological audit history for an ActionExecution."""
+
+    items: list[ActionExecutionAuditEventResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 class ActionProposalDetailResponse(ActionProposalResponse):
@@ -301,9 +408,10 @@ class ActionProposalDetailResponse(ActionProposalResponse):
     evidence_references: list[EvidenceReferenceSnapshot] = Field(default_factory=list)
     canonical_payload_snapshot: str | None = None
     integrity_error: str | None = None
+    execution: ActionExecutionResponse | None = None
     execution_notice: str = (
-        "Proposal governance only: approving authorizes the exact payload SHA-256 "
-        "and does not execute external GitHub writes."
+        "Controlled execution requires explicit approval, live GitHub verification, and delivers "
+        "changes strictly through a dedicated branch and pull request."
     )
 
 

@@ -12,6 +12,7 @@ from app.api.routes.documents import (
     project_documents_router,
     project_ingestion_jobs_router,
 )
+from app.api.routes.executions import project_executions_router
 from app.api.routes.health import router as health_router
 from app.api.routes.integrations import (
     github_callbacks_router,
@@ -46,3 +47,4 @@ api_router.include_router(investigations_router)
 api_router.include_router(mcp_tokens_router)
 api_router.include_router(org_approvals_router)
 api_router.include_router(project_approvals_router)
+api_router.include_router(project_executions_router)

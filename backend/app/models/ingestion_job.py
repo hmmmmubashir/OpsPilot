@@ -24,18 +24,20 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.document import Document
+    from app.models.execution import ActionExecution
     from app.models.investigation import Investigation
     from app.models.repository import Repository
 
 
 class IngestionJobType(StrEnum):
-    """Supported asynchronous ingestion and investigation job types."""
+    """Supported asynchronous ingestion and execution job types."""
 
     REPO_SYNC = "repo_sync"
     DOC_EXTRACT = "doc_extract"
     KNOWLEDGE_INDEX = "knowledge_index"
     CODE_ANALYSIS = "code_analysis"
     INVESTIGATION = "investigation"
+    ACTION_EXECUTE = "action_execute"
 
 
 class IngestionJobStatus(StrEnum):
@@ -110,6 +112,16 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_ingestion_jobs_org_proj_investigation",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["organization_id", "project_id", "action_execution_id"],
+            [
+                "action_executions.organization_id",
+                "action_executions.project_id",
+                "action_executions.id",
+            ],
+            name="fk_ingestion_jobs_org_proj_action_execution",
+            ondelete="CASCADE",
+        ),
         CheckConstraint(
             "rescan_repository_id IS NULL OR job_type = 'knowledge_index'",
             name="rescan_repository_only_for_knowledge_index",
@@ -123,8 +135,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="investigation_target_only_for_investigation",
         ),
         CheckConstraint(
+            "action_execution_id IS NULL OR job_type = 'action_execute'",
+            name="action_execution_target_only_for_action_execute",
+        ),
+        CheckConstraint(
             "job_type IN ('repo_sync', 'doc_extract', 'knowledge_index', "
-            "'code_analysis', 'investigation')",
+            "'code_analysis', 'investigation', 'action_execute')",
             name="valid_job_type",
         ),
         CheckConstraint(
@@ -137,6 +153,8 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "(job_type = 'code_analysis' AND repository_id IS NOT NULL AND document_id IS NULL) OR "
             "(job_type = 'investigation' AND investigation_id IS NOT NULL "
             "AND document_id IS NULL) OR "
+            "(job_type = 'action_execute' AND action_execution_id IS NOT NULL "
+            "AND repository_id IS NOT NULL AND document_id IS NULL) OR "
             "(job_type = 'knowledge_index' AND "
             "NOT (repository_id IS NOT NULL AND document_id IS NOT NULL))",
             name="valid_job_target",
@@ -171,6 +189,14 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "investigation_id",
             unique=True,
             postgresql_where=text("job_type = 'investigation' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_ingestion_jobs_active_action_execute",
+            "action_execution_id",
+            unique=True,
+            postgresql_where=text(
+                "job_type = 'action_execute' AND status IN ('queued', 'running')"
+            ),
         ),
         Index(
             "ix_ingestion_jobs_org_project_created",
@@ -248,6 +274,10 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid(as_uuid=True),
         nullable=True,
     )
+    action_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
     total_items: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -317,7 +347,12 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     investigation: Mapped["Investigation | None"] = relationship(
         back_populates="ingestion_jobs",
         foreign_keys=[organization_id, project_id, investigation_id],
-        overlaps="repository,document,ingestion_jobs",
+        overlaps="repository,document,ingestion_jobs,action_execution",
+    )
+    action_execution: Mapped["ActionExecution | None"] = relationship(
+        back_populates="ingestion_jobs",
+        foreign_keys=[organization_id, project_id, action_execution_id],
+        overlaps="repository,document,investigation,ingestion_jobs",
     )
 
     def __repr__(self) -> str:

@@ -16,6 +16,13 @@ from app.models.document import (
     DocumentVersion,
 )
 from app.models.document_chunk import DocumentChunk, DocumentChunkKind
+from app.models.execution import (
+    ActionExecution,
+    ActionExecutionAuditEvent,
+    ExecutionAuditEventType,
+    ExecutionStage,
+    ExecutionStatus,
+)
 from app.models.ingestion_job import (
     IngestionJob,
     IngestionJobStatus,
@@ -54,8 +61,13 @@ from app.models.user import User
 
 __all__ = [
     "ALLOWED_MCP_READ_SCOPES",
+    "ActionExecution",
+    "ActionExecutionAuditEvent",
     "ActionProposal",
     "Base",
+    "ExecutionAuditEventType",
+    "ExecutionStage",
+    "ExecutionStatus",
     "ProposalActionType",
     "ProposalAuditEvent",
     "ProposalAuditEventType",

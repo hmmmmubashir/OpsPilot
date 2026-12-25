@@ -217,6 +217,10 @@ class Settings(BaseSettings):
     approval_max_description_chars: int = Field(default=8_000, ge=100, le=32_000)
     approval_rate_limit: int = Field(default=30, ge=1, le=300)
     approval_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    execution_rate_limit: int = Field(default=15, ge=1, le=200)
+    execution_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    execution_max_attempts: int = Field(default=3, ge=1, le=5)
+    execution_branch_prefix: str = "opspilot/proposal"
 
     @model_validator(mode="after")
     def validate_embedding_compatibility(self) -> "Settings":

@@ -22,6 +22,7 @@ from app.models.approval import (
     ProposalStatus,
 )
 from app.models.document import Document, DocumentVersion
+from app.models.execution import ActionExecution, ExecutionStatus
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.membership import MembershipRole
 from app.models.organization import Organization
@@ -29,6 +30,7 @@ from app.models.oske import RepositorySnapshot, RepositorySnapshotFile, Reposito
 from app.models.repository import Repository
 from app.models.user import User
 from app.repositories.approval_repository import ApprovalRepository
+from app.repositories.execution_repository import ExecutionRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.investigation_repository import InvestigationRepository
 from app.repositories.membership_repository import MembershipRepository
@@ -1603,6 +1605,22 @@ class ApprovalService:
                     f"Proposal in state '{proposal.status}' cannot be marked stale."
                 )
 
+            execution = ExecutionRepository(self._db).get_by_proposal_id(
+                organization.id,
+                project_id,
+                proposal.id,
+                for_update=True,
+            )
+            if execution is not None and execution.status in {
+                ExecutionStatus.QUEUED.value,
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.SUCCEEDED.value,
+                ExecutionStatus.NEEDS_RECONCILIATION.value,
+            }:
+                raise ApprovalConflictError(
+                    f"Proposal cannot be marked stale while execution is '{execution.status}'."
+                )
+
             prev = ProposalStatus(proposal.status)
             proposal.status = ProposalStatus.STALE.value
             proposal.stale_at = _utcnow()
@@ -1972,6 +1990,27 @@ class ApprovalService:
         )
         return events, total, user_map
 
+    def get_execution_map(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        proposals: list[ActionProposal],
+    ) -> tuple[dict[uuid.UUID, ActionExecution], dict[uuid.UUID, str]]:
+        """Batch-load ActionExecution rows and execution actor emails without N+1 queries."""
+        exec_repo = ExecutionRepository(self._db)
+        exec_map = exec_repo.get_for_proposal_ids(
+            organization_id=organization_id,
+            proposal_ids=[p.id for p in proposals],
+        )
+        user_ids: set[uuid.UUID] = set()
+        for ex in exec_map.values():
+            if ex.requested_by_user_id is not None:
+                user_ids.add(ex.requested_by_user_id)
+            if ex.cancelled_by_user_id is not None:
+                user_ids.add(ex.cancelled_by_user_id)
+        user_map = exec_repo.get_user_email_map(user_ids)
+        return exec_map, user_map
+
 
 def invalidate_superseded_proposals_best_effort(
     session_factory: sessionmaker[Session],
@@ -2013,7 +2052,20 @@ def invalidate_superseded_proposals_best_effort(
                 for_update=True,
             )
             marked = 0
+            exec_repo = ExecutionRepository(db)
             for proposal in candidates:
+                exec_row = exec_repo.get_by_proposal_id(
+                    organization_id,
+                    project_id,
+                    proposal.id,
+                    for_update=True,
+                )
+                if exec_row is not None and exec_row.status in {
+                    ExecutionStatus.RUNNING.value,
+                    ExecutionStatus.SUCCEEDED.value,
+                    ExecutionStatus.NEEDS_RECONCILIATION.value,
+                }:
+                    continue
                 reason = service._detect_staleness_reason(proposal)
                 if reason is None:
                     continue

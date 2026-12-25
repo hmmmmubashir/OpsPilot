@@ -9,6 +9,12 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.document import Document, DocumentStatus
+from app.models.execution import (
+    ActionExecution,
+    ExecutionAuditEventType,
+    ExecutionStage,
+    ExecutionStatus,
+)
 from app.models.ingestion_job import (
     IngestionJob,
     IngestionJobStatus,
@@ -39,6 +45,7 @@ class IngestionJobRepository:
         job_id: uuid.UUID,
         *,
         project_id: uuid.UUID | None = None,
+        for_update: bool = False,
     ) -> IngestionJob | None:
         """Fetch an IngestionJob strictly within organization_id (and optional project_id)."""
         stmt = select(IngestionJob).where(
@@ -47,7 +54,24 @@ class IngestionJobRepository:
         )
         if project_id is not None:
             stmt = stmt.where(IngestionJob.project_id == project_id)
+        if for_update:
+            stmt = stmt.with_for_update()
         return self._db.scalar(stmt)
+
+    def get_by_id_for_update(
+        self,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID | None = None,
+    ) -> IngestionJob | None:
+        """Lock and fetch an IngestionJob strictly within tenant scope."""
+        return self.get_by_id(
+            organization_id,
+            job_id,
+            project_id=project_id,
+            for_update=True,
+        )
 
     def get_active_repo_sync_job(
         self,
@@ -267,6 +291,57 @@ class IngestionJobRepository:
             status=IngestionJobStatus.QUEUED.value,
             target_commit_sha=target_commit_sha,
             force_sync=force_sync,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+        )
+        self._db.add(job)
+        self._db.flush()
+        return job
+
+    def get_active_action_execute_job(
+        self,
+        organization_id: uuid.UUID,
+        action_execution_id: uuid.UUID,
+    ) -> IngestionJob | None:
+        """Return currently queued or running action_execute job for an execution, if any."""
+        stmt = (
+            select(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.action_execution_id == action_execution_id,
+                IngestionJob.job_type == IngestionJobType.ACTION_EXECUTE.value,
+                IngestionJob.status.in_(
+                    [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+                ),
+            )
+            .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
+            .limit(1)
+        )
+        return self._db.scalar(stmt)
+
+    def create_action_execute_job(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        action_execution_id: uuid.UUID,
+        triggered_by_user_id: uuid.UUID | None = None,
+        target_commit_sha: str | None = None,
+        idempotency_key: str | None = None,
+        max_attempts: int = 3,
+    ) -> IngestionJob:
+        """Insert a queued controlled GitHub execution job in PostgreSQL."""
+        job = IngestionJob(
+            organization_id=organization_id,
+            project_id=project_id,
+            repository_id=repository_id,
+            document_id=None,
+            action_execution_id=action_execution_id,
+            triggered_by_user_id=triggered_by_user_id,
+            job_type=IngestionJobType.ACTION_EXECUTE.value,
+            status=IngestionJobStatus.QUEUED.value,
+            target_commit_sha=target_commit_sha,
             idempotency_key=idempotency_key,
             max_attempts=max_attempts,
         )
@@ -889,6 +964,7 @@ class IngestionJobRepository:
                 IngestionJob.organization_id,
                 IngestionJob.project_id,
                 IngestionJob.repository_id,
+                IngestionJob.action_execution_id,
             )
             .where(
                 IngestionJob.status == IngestionJobStatus.RUNNING.value,
@@ -906,7 +982,7 @@ class IngestionJobRepository:
         requeued = 0
         failed = 0
         mutated = False
-        for jid, jtype, org_id, proj_id, repo_id in stale_candidates:
+        for jid, jtype, org_id, proj_id, repo_id, exec_id in stale_candidates:
             if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
                 # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
                 locked_repo = self._db.scalar(
@@ -920,6 +996,32 @@ class IngestionJobRepository:
                 )
                 if locked_repo is None:
                     continue
+            elif jtype == IngestionJobType.ACTION_EXECUTE.value:
+                # Lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
+                if repo_id is not None:
+                    locked_repo = self._db.scalar(
+                        select(Repository)
+                        .where(
+                            Repository.organization_id == org_id,
+                            Repository.project_id == proj_id,
+                            Repository.id == repo_id,
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    if locked_repo is None:
+                        continue
+                if exec_id is not None:
+                    locked_exec = self._db.scalar(
+                        select(ActionExecution)
+                        .where(
+                            ActionExecution.organization_id == org_id,
+                            ActionExecution.project_id == proj_id,
+                            ActionExecution.id == exec_id,
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    if locked_exec is None:
+                        continue
 
             job = self._db.scalar(
                 select(IngestionJob)
@@ -974,6 +1076,19 @@ class IngestionJobRepository:
                         message="Worker interruption detected; investigation requeued.",
                         metadata_json={"error_code": "stale_job_recovered"},
                     )
+                elif (
+                    job.job_type == IngestionJobType.ACTION_EXECUTE.value
+                    and job.action_execution_id is not None
+                ):
+                    self.transition_action_execution_for_retry(
+                        organization_id=job.organization_id,
+                        project_id=job.project_id,
+                        execution_id=job.action_execution_id,
+                        error_code=job.error_code,
+                        error_message=(
+                            "Worker heartbeat timed out; execution requeued for recovery."
+                        ),
+                    )
                 requeued += 1
             else:
                 self._mark_exhausted_job_and_target_failed(
@@ -994,6 +1109,7 @@ class IngestionJobRepository:
                 IngestionJob.organization_id,
                 IngestionJob.project_id,
                 IngestionJob.repository_id,
+                IngestionJob.action_execution_id,
             )
             .where(
                 and_(
@@ -1003,7 +1119,7 @@ class IngestionJobRepository:
             )
             .limit(limit)
         ).all()
-        for jid, jtype, org_id, proj_id, repo_id in exhausted_candidates:
+        for jid, jtype, org_id, proj_id, repo_id, exec_id in exhausted_candidates:
             if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
                 locked_repo = self._db.scalar(
                     select(Repository)
@@ -1016,6 +1132,31 @@ class IngestionJobRepository:
                 )
                 if locked_repo is None:
                     continue
+            elif jtype == IngestionJobType.ACTION_EXECUTE.value:
+                if repo_id is not None:
+                    locked_repo = self._db.scalar(
+                        select(Repository)
+                        .where(
+                            Repository.organization_id == org_id,
+                            Repository.project_id == proj_id,
+                            Repository.id == repo_id,
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    if locked_repo is None:
+                        continue
+                if exec_id is not None:
+                    locked_exec = self._db.scalar(
+                        select(ActionExecution)
+                        .where(
+                            ActionExecution.organization_id == org_id,
+                            ActionExecution.project_id == proj_id,
+                            ActionExecution.id == exec_id,
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    if locked_exec is None:
+                        continue
 
             job = self._db.scalar(
                 select(IngestionJob)
@@ -1041,6 +1182,109 @@ class IngestionJobRepository:
         if mutated:
             self._db.flush()
         return requeued, failed
+
+    def transition_action_execution_for_retry(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        error_code: str,
+        error_message: str,
+        actor_user_id: uuid.UUID | None = None,
+        metadata_json: dict[str, object] | None = None,
+    ) -> ActionExecution | None:
+        """Transition a RUNNING ActionExecution back to QUEUED while preserving current_stage."""
+        from app.repositories.execution_repository import ExecutionRepository
+
+        exec_repo = ExecutionRepository(self._db)
+        execution = exec_repo.get_by_id(
+            organization_id,
+            project_id,
+            execution_id,
+            for_update=True,
+        )
+        if execution is None or execution.status != ExecutionStatus.RUNNING.value:
+            return execution
+
+        stage = ExecutionStage(execution.current_stage)
+        execution.status = ExecutionStatus.QUEUED.value
+        execution.failure_code = error_code
+        execution.failure_message = error_message
+        execution.completed_at = None
+        exec_repo.append_audit_event(
+            execution=execution,
+            event_type=ExecutionAuditEventType.EXECUTION_RETRY_QUEUED,
+            actor_user_id=actor_user_id,
+            previous_status=ExecutionStatus.RUNNING,
+            new_status=ExecutionStatus.QUEUED,
+            previous_stage=stage,
+            new_stage=stage,
+            metadata=metadata_json or {"error_code": error_code},
+        )
+        self._db.flush()
+        return execution
+
+    def transition_action_execution_on_failure_or_exhaustion(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        error_code: str,
+        error_message: str,
+        now: datetime | None = None,
+        actor_user_id: uuid.UUID | None = None,
+        metadata_json: dict[str, object] | None = None,
+    ) -> ActionExecution | None:
+        """Mark an ActionExecution FAILED or NEEDS_RECONCILIATION based on remote side effects."""
+        from app.repositories.execution_repository import ExecutionRepository
+
+        current_time = now or _utcnow()
+        exec_repo = ExecutionRepository(self._db)
+        execution = exec_repo.get_by_id(
+            organization_id,
+            project_id,
+            execution_id,
+            for_update=True,
+        )
+        if execution is None or execution.status not in {
+            ExecutionStatus.QUEUED.value,
+            ExecutionStatus.RUNNING.value,
+        }:
+            return execution
+
+        prev_status = ExecutionStatus(execution.status)
+        stage = ExecutionStage(execution.current_stage)
+        remote_mutated = stage in {
+            ExecutionStage.BRANCH_CREATED,
+            ExecutionStage.PULL_REQUEST_CREATED,
+            ExecutionStage.REMOTE_VERIFIED,
+        }
+        target_status = (
+            ExecutionStatus.NEEDS_RECONCILIATION if remote_mutated else ExecutionStatus.FAILED
+        )
+        event_type = (
+            ExecutionAuditEventType.NEEDS_RECONCILIATION
+            if remote_mutated
+            else ExecutionAuditEventType.EXECUTION_FAILED
+        )
+        execution.status = target_status.value
+        execution.failure_code = error_code
+        execution.failure_message = error_message
+        execution.completed_at = current_time
+        exec_repo.append_audit_event(
+            execution=execution,
+            event_type=event_type,
+            actor_user_id=actor_user_id,
+            previous_status=prev_status,
+            new_status=target_status,
+            previous_stage=stage,
+            new_stage=stage,
+            metadata=metadata_json or {"error_code": error_code},
+        )
+        self._db.flush()
+        return execution
 
     def _mark_exhausted_job_and_target_failed(
         self,
@@ -1118,4 +1362,16 @@ class IngestionJobRepository:
                 status=InvestigationStatus.FAILED.value,
                 message=error_message,
                 metadata_json={"error_code": error_code},
+            )
+        if (
+            job.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and job.action_execution_id is not None
+        ):
+            self.transition_action_execution_on_failure_or_exhaustion(
+                organization_id=job.organization_id,
+                project_id=job.project_id,
+                execution_id=job.action_execution_id,
+                error_code=error_code,
+                error_message=error_message,
+                now=now,
             )

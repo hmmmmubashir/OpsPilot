@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
+from app.models.execution import ActionExecution
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.investigation import (
     Investigation,
@@ -26,6 +27,10 @@ from app.models.repository import Repository, RepositoryIndexStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.investigation_repository import InvestigationRepository
+from app.services.action_executor import (
+    ActionExecutor,
+    RetryableExecutionTaskError,
+)
 from app.services.code_analysis_service import (
     CodeAnalysisExecutor,
     RetryableAnalysisTaskError,
@@ -72,15 +77,32 @@ def _record_task_failure(
             return
         locked_repo: Repository | None = None
         if (
-            job_ref.job_type == IngestionJobType.REPO_SYNC.value
+            job_ref.job_type
+            in {
+                IngestionJobType.REPO_SYNC.value,
+                IngestionJobType.ACTION_EXECUTE.value,
+            }
             and job_ref.repository_id is not None
         ):
-            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            # Canonical lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
             locked_repo = db.scalar(
                 select(Repository)
                 .where(
                     Repository.organization_id == organization_id,
                     Repository.id == job_ref.repository_id,
+                )
+                .with_for_update()
+            )
+        if (
+            job_ref.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and job_ref.action_execution_id is not None
+        ):
+            _ = db.scalar(
+                select(ActionExecution)
+                .where(
+                    ActionExecution.organization_id == organization_id,
+                    ActionExecution.project_id == job_ref.project_id,
+                    ActionExecution.id == job_ref.action_execution_id,
                 )
                 .with_for_update()
             )
@@ -102,6 +124,17 @@ def _record_task_failure(
                     error_message=retry_message,
                     queued_via_celery=False,
                 )
+                if (
+                    job.job_type == IngestionJobType.ACTION_EXECUTE.value
+                    and job.action_execution_id is not None
+                ):
+                    jobs.transition_action_execution_for_retry(
+                        organization_id=organization_id,
+                        project_id=job.project_id,
+                        execution_id=job.action_execution_id,
+                        error_code=error_code,
+                        error_message=retry_message,
+                    )
                 if (
                     job.job_type == IngestionJobType.INVESTIGATION.value
                     and job.investigation_id is not None
@@ -141,6 +174,7 @@ def _record_task_failure(
                         IngestionJobType.KNOWLEDGE_INDEX.value,
                         IngestionJobType.CODE_ANALYSIS.value,
                         IngestionJobType.INVESTIGATION.value,
+                        IngestionJobType.ACTION_EXECUTE.value,
                     }
                     and job.document_id is not None
                 ):
@@ -184,6 +218,17 @@ def _record_task_failure(
                             message=final_message,
                             metadata_json={"error_code": error_code},
                         )
+                if (
+                    job.job_type == IngestionJobType.ACTION_EXECUTE.value
+                    and job.action_execution_id is not None
+                ):
+                    jobs.transition_action_execution_on_failure_or_exhaustion(
+                        organization_id=organization_id,
+                        project_id=job.project_id,
+                        execution_id=job.action_execution_id,
+                        error_code=error_code,
+                        error_message=final_message,
+                    )
             db.commit()
 
 
@@ -619,3 +664,86 @@ def run_investigation_task(
             final_message="Investigation encountered an unexpected error.",
         )
         raise
+
+
+@celery_app.task(
+    bind=True,
+    name="app.workers.ingestion_tasks.execute_action_task",
+    max_retries=5,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def execute_action_task(
+    self: Task,
+    *,
+    organization_id: str,
+    job_id: str,
+) -> dict[str, object]:
+    """Execute a PostgreSQL-backed controlled GitHub ActionExecution job."""
+    org_uuid = uuid.UUID(organization_id)
+    job_uuid = uuid.UUID(job_id)
+    settings = get_settings()
+    session_factory = get_session_factory()
+
+    redis_client = Redis.from_url(settings.redis_url, decode_responses=False)
+    github_client = GitHubAppClient(settings=settings)
+    token_service = GitHubTokenService(
+        settings=settings,
+        redis_client=redis_client,
+        github_client=github_client,
+    )
+    executor = ActionExecutor(
+        session_factory=session_factory,
+        settings=settings,
+        github_client=github_client,
+        token_service=token_service,
+    )
+
+    try:
+        result = executor.execute_action_job(
+            org_uuid,
+            job_uuid,
+            celery_task_id=self.request.id,
+            queued_via_celery=not bool(self.request.is_eager),
+        )
+        return {
+            "outcome": result.outcome,
+            "job_id": str(result.job_id),
+            "execution_id": str(result.execution_id) if result.execution_id else None,
+            "status": result.status,
+            "error_code": result.error_code,
+        }
+    except RetryableExecutionTaskError as exc:
+        logger.warning(
+            "Retrying execute_action_task job_id=%s countdown=%ds",
+            job_uuid,
+            exc.delay_seconds,
+        )
+        raise self.retry(exc=exc, countdown=exc.delay_seconds) from exc
+    except SoftTimeLimitExceeded:
+        logger.error("Action execution task hit soft time limit job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="task_time_limit_exceeded",
+            retry_message="Action execution exceeded worker time limit; requeued.",
+            final_message="Action execution exceeded worker time limit.",
+        )
+        raise
+    except Retry:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in execute_action_task job_id=%s", job_uuid)
+        _record_task_failure(
+            session_factory,
+            organization_id=org_uuid,
+            job_id=job_uuid,
+            error_code="unexpected_worker_error",
+            retry_message="Unexpected worker failure; execution job requeued.",
+            final_message="Action execution encountered an unexpected error.",
+        )
+        raise
+    finally:
+        redis_client.close()
+        github_client.close()
