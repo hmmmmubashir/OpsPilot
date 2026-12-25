@@ -140,6 +140,13 @@ class GitHubUnprocessableEntityError(GitHubAPIError):
     http_status = 422
 
 
+class GitHubPullRequestAlreadyExistsError(GitHubAPIError):
+    """Raised when GitHub reports a Pull Request already exists for head -> base."""
+
+    code = "github_pull_request_already_exists"
+    http_status = 409
+
+
 GITHUB_READ_ONLY_PERMISSIONS: dict[str, str] = {
     "contents": "read",
     "metadata": "read",
@@ -266,6 +273,7 @@ class GitHubPullRequest:
     html_url: str
     state: str
     title: str
+    body: str
     head_ref: str
     head_sha: str
     base_ref: str
@@ -491,6 +499,10 @@ class GitHubAppClient:
         if status == 422:
             if "reference already exists" in lowered:
                 raise GitHubRefAlreadyExistsError("Target Git reference already exists on GitHub.")
+            if "a pull request already exists" in lowered:
+                raise GitHubPullRequestAlreadyExistsError(
+                    "A pull request already exists for this branch on GitHub."
+                )
             raise GitHubUnprocessableEntityError(
                 f"GitHub rejected request payload: {message or 'unprocessable entity'}."
             )
@@ -1168,6 +1180,117 @@ class GitHubAppClient:
             sha=str(obj_sha),
             node_id=str(payload["node_id"]) if isinstance(payload.get("node_id"), str) else None,
         )
+
+    @staticmethod
+    def _parse_pull_request(payload: dict[str, Any]) -> GitHubPullRequest:
+        number = payload.get("number")
+        html_url = payload.get("html_url")
+        api_url = payload.get("url")
+        head_obj = payload.get("head") or {}
+        base_obj = payload.get("base") or {}
+        if not isinstance(number, int) or not isinstance(html_url, str):
+            raise GitHubUpstreamServerError("GitHub pull request payload omitted required fields.")
+        if not isinstance(head_obj, dict) or not isinstance(base_obj, dict):
+            raise GitHubUpstreamServerError(
+                "GitHub pull request payload omitted head or base metadata."
+            )
+        return GitHubPullRequest(
+            number=number,
+            url=str(api_url or html_url),
+            html_url=html_url,
+            state=str(payload.get("state") or "open"),
+            title=str(payload.get("title") or ""),
+            body=str(payload.get("body") or ""),
+            head_ref=str(head_obj.get("ref") or ""),
+            head_sha=str(head_obj.get("sha") or ""),
+            base_ref=str(base_obj.get("ref") or ""),
+            draft=bool(payload.get("draft", False)),
+        )
+
+    def list_pull_requests(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        head: str | None = None,
+        base: str | None = None,
+        state: str = "all",
+    ) -> list[GitHubPullRequest]:
+        """List pull requests for a repository filtered by head/base/state."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        params: dict[str, str] = {"state": state, "per_page": "30"}
+        if head:
+            params["head"] = head
+        if base:
+            params["base"] = base
+        query = urlencode(params)
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/pulls?{query}",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, list):
+            raise GitHubUpstreamServerError("Unexpected pull request listing payload from GitHub.")
+        return [self._parse_pull_request(item) for item in payload if isinstance(item, dict)]
+
+    def create_pull_request(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        title: str,
+        body: str,
+        head: str,
+        base: str,
+        draft: bool = False,
+    ) -> GitHubPullRequest:
+        """Create a pull request from a dedicated head branch targeting base branch."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "POST",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/pulls",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+            json_body={
+                "title": title,
+                "body": body,
+                "head": head,
+                "base": base,
+                "draft": draft,
+            },
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected create_pull_request payload from GitHub.")
+        return self._parse_pull_request(payload)
+
+    def get_pull_request(
+        self,
+        installation_token: str,
+        *,
+        owner: str,
+        repo: str,
+        pull_number: int,
+    ) -> GitHubPullRequest:
+        """Fetch an exact pull request by number for remote state verification."""
+        base_api = self._settings.github_api_base_url.rstrip("/")
+        safe_owner = quote(owner, safe="")
+        safe_repo = quote(repo, safe="")
+        payload = self._request_json(
+            "GET",
+            f"{base_api}/repos/{safe_owner}/{safe_repo}/pulls/{pull_number}",
+            headers=self._auth_headers(installation_token),
+            auth_mode="installation_repo_resource",
+        )
+        if not isinstance(payload, dict):
+            raise GitHubUpstreamServerError("Unexpected get_pull_request payload from GitHub.")
+        return self._parse_pull_request(payload)
 
     @staticmethod
     def _parse_repository(data: dict[str, Any]) -> GitHubRepositoryMetadata:

@@ -1194,7 +1194,7 @@ class IngestionJobRepository:
         actor_user_id: uuid.UUID | None = None,
         metadata_json: dict[str, object] | None = None,
     ) -> ActionExecution | None:
-        """Transition a RUNNING ActionExecution back to QUEUED while preserving current_stage."""
+        """Record an automatic retry on a RUNNING ActionExecution preserving current_stage."""
         from app.repositories.execution_repository import ExecutionRepository
 
         exec_repo = ExecutionRepository(self._db)
@@ -1208,7 +1208,6 @@ class IngestionJobRepository:
             return execution
 
         stage = ExecutionStage(execution.current_stage)
-        execution.status = ExecutionStatus.QUEUED.value
         execution.failure_code = error_code
         execution.failure_message = error_message
         execution.completed_at = None
@@ -1217,7 +1216,7 @@ class IngestionJobRepository:
             event_type=ExecutionAuditEventType.EXECUTION_RETRY_QUEUED,
             actor_user_id=actor_user_id,
             previous_status=ExecutionStatus.RUNNING,
-            new_status=ExecutionStatus.QUEUED,
+            new_status=ExecutionStatus.RUNNING,
             previous_stage=stage,
             new_stage=stage,
             metadata=metadata_json or {"error_code": error_code},

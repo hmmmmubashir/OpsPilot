@@ -119,8 +119,10 @@ class _FakeGitHubState:
     refs: dict[str, str] = field(default_factory=dict)
     created_blobs: list[dict[str, Any]] = field(default_factory=list)
     created_trees: list[dict[str, Any]] = field(default_factory=list)
+    tree_objects: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     created_commits: list[dict[str, Any]] = field(default_factory=list)
     created_refs: list[dict[str, Any]] = field(default_factory=list)
+    pull_requests: list[dict[str, Any]] = field(default_factory=list)
     write_requests: list[tuple[str, str]] = field(default_factory=list)
     token_mint_requests: list[dict[str, Any]] = field(default_factory=list)
     fail_next_get_repo_401: bool = False
@@ -219,8 +221,10 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
             path.startswith(f"/repos/{state.owner}/{state.repo_name}/git/trees/")
             and method == "GET"
         ):
+            tree_sha = path.rsplit("/", 1)[-1]
+            tree_files = state.tree_objects.get(tree_sha, state.files)
             entries = []
-            for idx, (fpath, meta) in enumerate(state.files.items()):
+            for idx, (fpath, meta) in enumerate(tree_files.items()):
                 if state.tree_truncated and idx > 0:
                     continue
                 entries.append(
@@ -229,13 +233,13 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
                         "mode": meta["mode"],
                         "type": "blob",
                         "sha": meta["sha"],
-                        "size": len(meta["content"].encode("utf-8")),
+                        "size": len(meta.get("content", "").encode("utf-8")),
                     }
                 )
             return httpx.Response(
                 200,
                 json={
-                    "sha": state.live_root_tree_sha,
+                    "sha": tree_sha,
                     "truncated": state.tree_truncated,
                     "tree": entries,
                 },
@@ -243,7 +247,13 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
 
         if path.startswith(f"/repos/{state.owner}/{state.repo_name}/contents/") and method == "GET":
             rel_path = path.split("/contents/", 1)[-1]
-            meta = state.files.get(rel_path)
+            ref_param = request.url.params.get("ref", "")
+            file_map = state.files
+            for c_obj in state.created_commits:
+                if c_obj["sha"] == ref_param:
+                    file_map = state.tree_objects.get(c_obj["tree"]["sha"], state.files)
+                    break
+            meta = file_map.get(rel_path)
             if meta is None:
                 return httpx.Response(404, json={"message": "Not Found"})
             return httpx.Response(
@@ -252,7 +262,7 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
                     "type": "file",
                     "path": rel_path,
                     "sha": meta["sha"],
-                    "size": len(meta["content"].encode("utf-8")),
+                    "size": len(meta.get("content", "").encode("utf-8")),
                 },
             )
 
@@ -284,6 +294,17 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
         if path == f"/repos/{state.owner}/{state.repo_name}/git/trees" and method == "POST":
             body = json.loads(request.content.decode("utf-8"))
             new_tree_sha = f"{len(state.created_trees) + 500:040x}"
+            base_files = dict(state.tree_objects.get(body["base_tree"], state.files))
+            for entry in body["tree"]:
+                if entry["sha"] is None:
+                    base_files.pop(entry["path"], None)
+                else:
+                    base_files[entry["path"]] = {
+                        "sha": entry["sha"],
+                        "mode": entry["mode"],
+                        "content": "",
+                    }
+            state.tree_objects[new_tree_sha] = base_files
             state.created_trees.append({"sha": new_tree_sha, **body})
             return httpx.Response(201, json={"sha": new_tree_sha})
 
@@ -315,6 +336,43 @@ def _build_fake_github_transport(state: _FakeGitHubState) -> httpx.MockTransport
             state.refs[full_ref] = body["sha"]
             state.created_refs.append(body)
             return httpx.Response(201, json={"ref": full_ref, "object": {"sha": body["sha"]}})
+
+        if path == f"/repos/{state.owner}/{state.repo_name}/pulls" and method == "GET":
+            head_q = request.url.params.get("head")
+            base_q = request.url.params.get("base")
+            matches = [
+                pr
+                for pr in state.pull_requests
+                if (head_q is None or f"{state.owner}:{pr['head']['ref']}" == head_q)
+                and (base_q is None or pr["base"]["ref"] == base_q)
+            ]
+            return httpx.Response(200, json=matches)
+
+        if path == f"/repos/{state.owner}/{state.repo_name}/pulls" and method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            head_ref = body["head"]
+            head_sha = state.refs.get(f"refs/heads/{head_ref}", "")
+            pr_num = len(state.pull_requests) + 1
+            pr_obj = {
+                "number": pr_num,
+                "url": f"https://api.github.com/repos/{state.owner}/{state.repo_name}/pulls/{pr_num}",
+                "html_url": f"https://github.com/{state.owner}/{state.repo_name}/pull/{pr_num}",
+                "state": "open",
+                "title": body["title"],
+                "body": body["body"],
+                "head": {"ref": head_ref, "sha": head_sha},
+                "base": {"ref": body["base"]},
+                "draft": bool(body.get("draft", False)),
+            }
+            state.pull_requests.append(pr_obj)
+            return httpx.Response(201, json=pr_obj)
+
+        if path.startswith(f"/repos/{state.owner}/{state.repo_name}/pulls/") and method == "GET":
+            num = int(path.rsplit("/", 1)[-1])
+            for pr in state.pull_requests:
+                if pr["number"] == num:
+                    return httpx.Response(200, json=pr)
+            return httpx.Response(404, json={"message": "Not Found"})
 
         return httpx.Response(404, json={"message": f"Unhandled mock route {method} {path}"})
 
@@ -672,8 +730,8 @@ def test_executor_creates_verified_commit_and_branch_for_create_modify_delete(
     )
 
     result = executor.execute_action_job(ctx["org_id"], ctx["job_id"])
-    assert result.outcome == "branch_created"
-    assert result.error_code == "pr_delivery_pending"
+    assert result.outcome == "succeeded"
+    assert result.status == ExecutionStatus.SUCCEEDED.value
 
     # Verify blobs: 3 created (CREATE_FILE + 2 MODIFY_FILE), none for DELETE_FILE.
     assert len(fake_state.created_blobs) == 3
@@ -709,9 +767,10 @@ def test_executor_creates_verified_commit_and_branch_for_create_modify_delete(
             ctx["org_id"], ctx["project_id"], ctx["execution_id"]
         )
         assert ex is not None
-        assert ex.current_stage == ExecutionStage.BRANCH_CREATED.value
+        assert ex.current_stage == ExecutionStage.COMPLETED.value
         assert ex.resulting_tree_sha == fake_state.created_trees[0]["sha"]
         assert ex.resulting_commit_sha == fake_state.created_commits[0]["sha"]
+        assert ex.created_pull_request_number == 1
 
 
 @pytest.mark.parametrize(
@@ -904,5 +963,6 @@ def test_truncated_tree_fallback_and_unified_diff_mismatch(db_engine: Engine) ->
         github_client=gh_client,
         token_service=token_svc,
     ).execute_action_job(ctx["org_id"], ctx["job_id"])
-    assert result.outcome == "branch_created"
+    assert result.outcome == "succeeded"
     assert len(fake_state.created_refs) == 1
+    assert len(fake_state.pull_requests) == 1

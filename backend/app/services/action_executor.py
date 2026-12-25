@@ -23,8 +23,11 @@ from app.integrations.github import (
     GitHubInstallationSuspendedError,
     GitHubInsufficientPermissionsError,
     GitHubNetworkError,
+    GitHubPullRequest,
+    GitHubPullRequestAlreadyExistsError,
     GitHubRateLimitError,
     GitHubRefAlreadyExistsError,
+    GitHubRepositoryMetadata,
     GitHubRepositoryNotAccessibleError,
     GitHubTokenExpiredError,
     GitHubTreeEntry,
@@ -285,22 +288,50 @@ class ActionExecutor:
             )
 
         try:
-            live_state = self._run_preflight_checks(plan)
-            self._verify_still_approved_before_writes(plan)
+            self._verify_installation_and_repo(plan)
 
-            tree_sha, commit_sha = self._ensure_branch_objects_created(
+            if plan.current_stage in {
+                ExecutionStage.PREFLIGHT,
+                ExecutionStage.BRANCH_OBJECTS_CREATED,
+            }:
+                live_state = self._verify_live_base_and_file_baselines(plan)
+                self._verify_still_approved_before_writes(plan)
+                tree_sha, commit_sha = self._ensure_branch_objects_created(
+                    plan=plan,
+                    live_state=live_state,
+                )
+                self._ensure_branch_created(
+                    plan=plan,
+                    commit_sha=commit_sha,
+                    tree_sha=tree_sha,
+                )
+            else:
+                if not plan.resulting_tree_sha or not plan.resulting_commit_sha:
+                    raise ExecutionPreflightError(
+                        "missing_remote_commit_metadata",
+                        "Execution reached branch stage without persisted tree or commit SHA.",
+                        needs_reconciliation=True,
+                    )
+                tree_sha = plan.resulting_tree_sha
+                commit_sha = plan.resulting_commit_sha
+                self._ensure_branch_created(
+                    plan=plan,
+                    commit_sha=commit_sha,
+                    tree_sha=tree_sha,
+                )
+
+            pr = self._ensure_pull_request_created(plan=plan, commit_sha=commit_sha)
+            verification_payload = self._verify_remote_delivery(
                 plan=plan,
-                live_state=live_state,
-            )
-            self._ensure_branch_created(
-                plan=plan,
-                commit_sha=commit_sha,
                 tree_sha=tree_sha,
+                commit_sha=commit_sha,
+                pr=pr,
             )
-
-            # Increment 3 will implement Pull Request delivery and remote state verification
-            # cleanly atop the persisted BRANCH_CREATED checkpoint.
-            return self._handle_branch_created_pending_pr(plan)
+            return self._mark_execution_completed_succeeded(
+                plan=plan,
+                pr=pr,
+                verification_payload=verification_payload,
+            )
 
         except ExecutionPreflightError as exc:
             if exc.retryable:
@@ -743,12 +774,11 @@ class ActionExecutor:
             fresh_token = self._mint_write_token(plan, force_refresh=True)
             return fn(fresh_token)
 
-    def _run_preflight_checks(self, plan: _ExecutionPlan) -> _VerifiedLiveState:
-        """Execute strictly read-only live GitHub checks before any Git write."""
+    def _verify_installation_and_repo(self, plan: _ExecutionPlan) -> GitHubRepositoryMetadata:
+        """Verify installation status, explicit write scopes, and repository identity."""
         assert self._github_client is not None
         client = self._github_client
 
-        # A. Verify installation metadata and explicit write permissions via App JWT.
         try:
             inst_meta = client.get_installation(plan.installation_id)
         except GitHubInstallationRevokedError as exc:
@@ -777,8 +807,7 @@ class ActionExecutor:
                 "'pull_requests: write'. Update App permissions on GitHub before executing.",
             )
 
-        def _inspect_live_repo(token: str) -> _VerifiedLiveState:
-            # Verify live repository ID and default branch.
+        def _check_repo(token: str) -> GitHubRepositoryMetadata:
             try:
                 repo_meta = client.get_repository(token, owner=plan.owner_name, repo=plan.repo_name)
             except (
@@ -807,7 +836,23 @@ class ActionExecutor:
                     "protected_branch_violation",
                     "Execution branch matches remote default branch.",
                 )
+            return repo_meta
 
+        try:
+            return self._with_fresh_token(plan, _check_repo)
+        except GitHubNetworkError as exc:
+            raise ExecutionPreflightError(
+                "github_network_error",
+                "Network failure communicating with GitHub during preflight verification.",
+                retryable=True,
+            ) from exc
+
+    def _verify_live_base_and_file_baselines(self, plan: _ExecutionPlan) -> _VerifiedLiveState:
+        """Verify live branch HEAD, tree SHA, and every approved file baseline (read-only)."""
+        assert self._github_client is not None
+        client = self._github_client
+
+        def _inspect_live_repo(token: str) -> _VerifiedLiveState:
             # B. Verify live branch HEAD equals base_commit_sha and root tree matches.
             branch_head = client.get_branch_head(
                 token,
@@ -1224,7 +1269,345 @@ class ActionExecutor:
                 job.last_heartbeat_at = now
             db.commit()
 
-    def _handle_branch_created_pending_pr(self, plan: _ExecutionPlan) -> ActionExecutionResult:
+    def _build_pr_title(self, plan: _ExecutionPlan) -> str:
+        if plan.pull_request_spec and isinstance(plan.pull_request_spec.get("title"), str):
+            raw_title = plan.pull_request_spec["title"].strip()
+            if raw_title:
+                return raw_title[:200]
+        return f"OpsPilot: {plan.title}"[:200]
+
+    def _build_pr_body(self, plan: _ExecutionPlan) -> str:
+        intro = plan.description.strip()
+        if plan.pull_request_spec and isinstance(plan.pull_request_spec.get("body"), str):
+            pr_body = plan.pull_request_spec["body"].strip()
+            if pr_body:
+                intro = pr_body
+
+        op_lines = [
+            f"- `{op.operation_type}` `{op.path}`"
+            + (
+                f" ({op.source_metadata.summary})"
+                if op.source_metadata and op.source_metadata.summary
+                else ""
+            )
+            for op in plan.file_operations
+        ]
+        ev_lines = [
+            f"- `{ev.get('citation_label') or 'EVIDENCE'}`: `{ev.get('file_path') or 'doc'}`"
+            for ev in plan.evidence_refs
+        ]
+        sections = [
+            intro,
+            "",
+            "### Approved File Operations",
+            *op_lines,
+        ]
+        if ev_lines:
+            sections.extend(["", "### Supporting Evidence", *ev_lines])
+        sections.extend(
+            [
+                "",
+                "---",
+                "AI-proposed, human-approved change delivered through controlled OpsPilot "
+                "execution.",
+                f"OpsPilot-Proposal-ID: {plan.proposal_id}",
+                f"OpsPilot-Approved-SHA256: {plan.approved_payload_sha256}",
+                f"Target-Branch: {plan.target_branch}",
+                f"Base-Commit: {plan.base_commit_sha}",
+            ]
+        )
+        if plan.source_investigation_id is not None:
+            sections.append(f"Investigation-ID: {plan.source_investigation_id}")
+        return "\n".join(sections)
+
+    def _matches_expected_pr(
+        self,
+        *,
+        plan: _ExecutionPlan,
+        pr: GitHubPullRequest,
+        commit_sha: str,
+    ) -> bool:
+        return (
+            pr.head_ref == plan.github_branch_name
+            and pr.base_ref == plan.target_branch
+            and pr.head_sha.lower() == commit_sha.lower()
+            and f"OpsPilot-Proposal-ID: {plan.proposal_id}" in pr.body
+            and f"OpsPilot-Approved-SHA256: {plan.approved_payload_sha256}" in pr.body
+        )
+
+    def _ensure_pull_request_created(
+        self,
+        *,
+        plan: _ExecutionPlan,
+        commit_sha: str,
+    ) -> GitHubPullRequest:
+        assert self._github_client is not None
+        client = self._github_client
+        pr_title = self._build_pr_title(plan)
+        pr_body = self._build_pr_body(plan)
+        is_draft = (
+            bool(plan.pull_request_spec.get("draft", False)) if plan.pull_request_spec else False
+        )
+
+        def _create_or_reconcile_pr(token: str) -> tuple[GitHubPullRequest, bool]:
+            if plan.created_pull_request_number is not None:
+                existing_by_num = client.get_pull_request(
+                    token,
+                    owner=plan.owner_name,
+                    repo=plan.repo_name,
+                    pull_number=plan.created_pull_request_number,
+                )
+                if self._matches_expected_pr(plan=plan, pr=existing_by_num, commit_sha=commit_sha):
+                    return existing_by_num, True
+                raise ExecutionPreflightError(
+                    "mismatched_existing_pull_request",
+                    f"Recorded PR #{plan.created_pull_request_number} does not match "
+                    "approved execution commit or proposal identity.",
+                    needs_reconciliation=True,
+                )
+
+            existing_list = client.list_pull_requests(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                head=f"{plan.owner_name}:{plan.github_branch_name}",
+                base=plan.target_branch,
+                state="all",
+            )
+            for candidate in existing_list:
+                if self._matches_expected_pr(plan=plan, pr=candidate, commit_sha=commit_sha):
+                    return candidate, True
+            if existing_list:
+                raise ExecutionPreflightError(
+                    "mismatched_existing_pull_request",
+                    f"An existing PR #{existing_list[0].number} was found on branch "
+                    f"'{plan.github_branch_name}' without matching OpsPilot approval identity.",
+                    needs_reconciliation=True,
+                )
+
+            try:
+                created = client.create_pull_request(
+                    token,
+                    owner=plan.owner_name,
+                    repo=plan.repo_name,
+                    title=pr_title,
+                    body=pr_body,
+                    head=plan.github_branch_name,
+                    base=plan.target_branch,
+                    draft=is_draft,
+                )
+                return created, False
+            except GitHubPullRequestAlreadyExistsError as exc:
+                raced = client.list_pull_requests(
+                    token,
+                    owner=plan.owner_name,
+                    repo=plan.repo_name,
+                    head=f"{plan.owner_name}:{plan.github_branch_name}",
+                    base=plan.target_branch,
+                    state="all",
+                )
+                for candidate in raced:
+                    if self._matches_expected_pr(plan=plan, pr=candidate, commit_sha=commit_sha):
+                        return candidate, True
+                raise ExecutionPreflightError(
+                    "mismatched_existing_pull_request",
+                    "Pull request already existed remotely with mismatched metadata.",
+                    needs_reconciliation=True,
+                ) from exc
+
+        try:
+            pr, reused_pr = self._with_fresh_token(plan, _create_or_reconcile_pr)
+        except GitHubNetworkError as exc:
+            raise ExecutionPreflightError(
+                "ambiguous_pr_creation",
+                "Network interruption while creating pull request; reconciliation required.",
+                needs_reconciliation=True,
+            ) from exc
+
+        self._record_stage_advance(
+            plan=plan,
+            new_stage=ExecutionStage.PULL_REQUEST_CREATED,
+            created_pull_request_number=pr.number,
+            pull_request_url=pr.html_url,
+            metadata={
+                "pull_request_number": pr.number,
+                "pull_request_url": pr.html_url,
+                "reused_existing_pr": reused_pr,
+            },
+        )
+        return pr
+
+    def _verify_remote_delivery(
+        self,
+        *,
+        plan: _ExecutionPlan,
+        tree_sha: str,
+        commit_sha: str,
+        pr: GitHubPullRequest,
+    ) -> dict[str, Any]:
+        """Independently verify live remote branch, commit ancestry, tree diff, and PR state."""
+        assert self._github_client is not None
+        client = self._github_client
+
+        def _verify_on_github(token: str) -> dict[str, Any]:
+            live_ref = client.get_ref(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                ref_path=f"heads/{plan.github_branch_name}",
+            )
+            if live_ref is None or live_ref.sha.lower() != commit_sha.lower():
+                raise ExecutionPreflightError(
+                    "remote_verification_branch_mismatch",
+                    f"Remote branch '{plan.github_branch_name}' missing or does not point to "
+                    f"expected commit {commit_sha[:12]}.",
+                    needs_reconciliation=True,
+                )
+
+            remote_commit = client.get_git_commit(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                commit_sha=commit_sha,
+            )
+            if remote_commit.tree_sha.lower() != tree_sha.lower() or [
+                p.lower() for p in remote_commit.parents
+            ] != [plan.base_commit_sha.lower()]:
+                raise ExecutionPreflightError(
+                    "remote_verification_commit_mismatch",
+                    "Created Git commit tree or parent SHA failed remote verification.",
+                    needs_reconciliation=True,
+                )
+
+            pr_live = client.get_pull_request(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                pull_number=pr.number,
+            )
+            if not self._matches_expected_pr(plan=plan, pr=pr_live, commit_sha=commit_sha):
+                raise ExecutionPreflightError(
+                    "remote_verification_pr_mismatch",
+                    f"Remote PR #{pr.number} head/base/markers failed post-execution verification.",
+                    needs_reconciliation=True,
+                )
+
+            base_commit = client.get_git_commit(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                commit_sha=plan.base_commit_sha,
+            )
+            base_tree = client.get_git_tree(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                tree_sha=base_commit.tree_sha,
+                recursive=True,
+            )
+            new_tree = client.get_git_tree(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                tree_sha=tree_sha,
+                recursive=True,
+            )
+            expected_paths = {op.path for op in plan.file_operations}
+            if not base_tree.truncated and not new_tree.truncated:
+                base_map = {e.path: e.sha for e in base_tree.entries if e.entry_type == "blob"}
+                new_map = {e.path: e.sha for e in new_tree.entries if e.entry_type == "blob"}
+                changed_paths = {
+                    p
+                    for p in (base_map.keys() | new_map.keys())
+                    if base_map.get(p) != new_map.get(p)
+                }
+                if changed_paths != expected_paths:
+                    raise ExecutionPreflightError(
+                        "remote_verification_tree_diff_mismatch",
+                        "Remote resulting Git tree diff does not match approved file operations.",
+                        needs_reconciliation=True,
+                    )
+                for op in plan.file_operations:
+                    if op.operation_type == "CREATE_FILE" and (
+                        op.path in base_map or op.path not in new_map
+                    ):
+                        raise ExecutionPreflightError(
+                            "remote_verification_tree_diff_mismatch",
+                            f"CREATE_FILE operation '{op.path}' failed tree diff check.",
+                            needs_reconciliation=True,
+                        )
+                    if op.operation_type == "MODIFY_FILE" and (
+                        op.path not in base_map
+                        or op.path not in new_map
+                        or new_map[op.path] == base_map[op.path]
+                    ):
+                        raise ExecutionPreflightError(
+                            "remote_verification_tree_diff_mismatch",
+                            f"MODIFY_FILE operation '{op.path}' failed tree diff check.",
+                            needs_reconciliation=True,
+                        )
+                    if op.operation_type == "DELETE_FILE" and (
+                        op.path not in base_map or op.path in new_map
+                    ):
+                        raise ExecutionPreflightError(
+                            "remote_verification_tree_diff_mismatch",
+                            f"DELETE_FILE operation '{op.path}' failed tree diff check.",
+                            needs_reconciliation=True,
+                        )
+            else:
+                for op in plan.file_operations:
+                    content = client.get_path_content_at_ref(
+                        token,
+                        owner=plan.owner_name,
+                        repo=plan.repo_name,
+                        path=op.path,
+                        ref=commit_sha,
+                    )
+                    if op.operation_type == "DELETE_FILE":
+                        if content is not None:
+                            raise ExecutionPreflightError(
+                                "remote_verification_tree_diff_mismatch",
+                                f"Deleted file '{op.path}' still present at {commit_sha[:12]}.",
+                                needs_reconciliation=True,
+                            )
+                    elif content is None or (
+                        op.operation_type == "MODIFY_FILE"
+                        and op.expected_blob_sha
+                        and content.sha.lower() == op.expected_blob_sha.lower()
+                    ):
+                        raise ExecutionPreflightError(
+                            "remote_verification_tree_diff_mismatch",
+                            f"Updated file '{op.path}' missing or unchanged at {commit_sha[:12]}.",
+                            needs_reconciliation=True,
+                        )
+
+            return {
+                "branch_ref": f"refs/heads/{plan.github_branch_name}",
+                "branch_head_sha": live_ref.sha,
+                "commit_sha": remote_commit.sha,
+                "commit_parents": remote_commit.parents,
+                "tree_sha": remote_commit.tree_sha,
+                "verified_operations": [
+                    {"path": op.path, "operation_type": op.operation_type}
+                    for op in plan.file_operations
+                ],
+                "pull_request_number": pr_live.number,
+                "pull_request_url": pr_live.html_url,
+                "pull_request_state": pr_live.state,
+                "pull_request_head_ref": pr_live.head_ref,
+                "pull_request_base_ref": pr_live.base_ref,
+                "verified_at": _utcnow().isoformat(),
+            }
+
+        try:
+            verification = self._with_fresh_token(plan, _verify_on_github)
+        except GitHubNetworkError as exc:
+            raise ExecutionPreflightError(
+                "ambiguous_remote_verification",
+                "Network failure during post-execution verification; reconciliation required.",
+                needs_reconciliation=True,
+            ) from exc
+
         now = _utcnow()
         with self._session_factory() as db:
             jobs = IngestionJobRepository(db)
@@ -1235,41 +1618,101 @@ class ActionExecutor:
                 plan.execution_id,
                 for_update=True,
             )
+            if execution is not None:
+                prev_stage = ExecutionStage(execution.current_stage)
+                execution.remote_verification_json = verification
+                execution.last_reconciled_at = now
+                if prev_stage != ExecutionStage.REMOTE_VERIFIED:
+                    execution.current_stage = ExecutionStage.REMOTE_VERIFIED.value
+                    exec_repo.append_audit_event(
+                        execution=execution,
+                        event_type=ExecutionAuditEventType.STAGE_ADVANCED,
+                        actor_user_id=None,
+                        previous_status=ExecutionStatus(execution.status),
+                        new_status=ExecutionStatus(execution.status),
+                        previous_stage=prev_stage,
+                        new_stage=ExecutionStage.REMOTE_VERIFIED,
+                        metadata={
+                            "pull_request_number": pr.number,
+                            "commit_sha": commit_sha,
+                        },
+                    )
+                job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
+                if job is not None:
+                    job.last_heartbeat_at = now
+                db.commit()
+        return verification
+
+    def _mark_execution_completed_succeeded(
+        self,
+        *,
+        plan: _ExecutionPlan,
+        pr: GitHubPullRequest,
+        verification_payload: dict[str, Any],
+    ) -> ActionExecutionResult:
+        now = _utcnow()
+        with self._session_factory() as db:
+            jobs = IngestionJobRepository(db)
+            exec_repo = ExecutionRepository(db)
+            repositories = RepositoryRepository(db)
+            approvals = ApprovalRepository(db)
+
+            # Canonical lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
+            _ = repositories.get_by_project_and_id(
+                plan.organization_id, plan.project_id, plan.repository_id, for_update=True
+            )
+            _ = approvals.get_by_id(
+                plan.organization_id, plan.project_id, plan.proposal_id, for_update=True
+            )
+            execution = exec_repo.get_by_id(
+                plan.organization_id, plan.project_id, plan.execution_id, for_update=True
+            )
             job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
-            if job is not None:
+
+            if job is not None and job.status in {
+                IngestionJobStatus.QUEUED.value,
+                IngestionJobStatus.RUNNING.value,
+            }:
                 jobs.mark_terminal(
                     plan.organization_id,
                     plan.job_id,
-                    status=IngestionJobStatus.FAILED,
-                    error_code="pr_delivery_pending",
-                    error_message="Branch created; pull request delivery stage is pending.",
+                    status=IngestionJobStatus.COMPLETED,
+                    total_items=len(plan.file_operations),
+                    processed_items=len(plan.file_operations),
                     completed_at=now,
                 )
-            if execution is not None and execution.status == ExecutionStatus.RUNNING.value:
+
+            if execution is not None and execution.status != ExecutionStatus.SUCCEEDED.value:
+                prev_status = ExecutionStatus(execution.status)
                 prev_stage = ExecutionStage(execution.current_stage)
-                execution.status = ExecutionStatus.NEEDS_RECONCILIATION.value
-                execution.failure_code = "pr_delivery_pending"
-                execution.failure_message = (
-                    "Branch created; pull request delivery stage is pending."
-                )
+                execution.status = ExecutionStatus.SUCCEEDED.value
+                execution.current_stage = ExecutionStage.COMPLETED.value
+                execution.failure_code = None
+                execution.failure_message = None
                 execution.completed_at = now
+                execution.last_reconciled_at = now
+                execution.created_pull_request_number = pr.number
+                execution.pull_request_url = pr.html_url
+                execution.remote_verification_json = verification_payload
                 exec_repo.append_audit_event(
                     execution=execution,
-                    event_type=ExecutionAuditEventType.NEEDS_RECONCILIATION,
+                    event_type=ExecutionAuditEventType.EXECUTION_SUCCEEDED,
                     actor_user_id=None,
-                    previous_status=ExecutionStatus.RUNNING,
-                    new_status=ExecutionStatus.NEEDS_RECONCILIATION,
+                    previous_status=prev_status,
+                    new_status=ExecutionStatus.SUCCEEDED,
                     previous_stage=prev_stage,
-                    new_stage=prev_stage,
-                    metadata={"branch_name": plan.github_branch_name},
+                    new_stage=ExecutionStage.COMPLETED,
+                    metadata={
+                        "pull_request_number": pr.number,
+                        "pull_request_url": pr.html_url,
+                    },
                 )
             db.commit()
             return ActionExecutionResult(
-                outcome="branch_created",
+                outcome="succeeded",
                 job_id=plan.job_id,
                 execution_id=plan.execution_id,
-                status=ExecutionStatus.NEEDS_RECONCILIATION.value,
-                error_code="pr_delivery_pending",
+                status=ExecutionStatus.SUCCEEDED.value,
             )
 
     def _schedule_or_fail_retry(
