@@ -1096,6 +1096,21 @@ class ApprovalService:
         actor_user_id: uuid.UUID,
     ) -> None:
         """Persist EXPIRED transition in a clean atomic transaction before rejecting callers."""
+        repo_id = self._approvals.get_repository_id_for_proposal(
+            organization_id,
+            project_id,
+            proposal_id,
+        )
+        if repo_id is None:
+            self._db.rollback()
+            return
+        # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+        self._repositories.get_by_project_and_id(
+            organization_id,
+            project_id,
+            repo_id,
+            for_update=True,
+        )
         proposal = self._approvals.get_by_id(
             organization_id,
             project_id,

@@ -169,6 +169,8 @@ class RepositorySyncService:
         organization: Organization,
         project_id: uuid.UUID,
         repo_id: uuid.UUID,
+        *,
+        for_update: bool = False,
     ) -> Repository:
         project = self._projects.get_by_id(
             organization_id=organization.id,
@@ -180,6 +182,7 @@ class RepositorySyncService:
             organization.id,
             project.id,
             repo_id,
+            for_update=for_update,
         )
         if repository is None:
             raise SyncRepositoryNotFoundError("Repository not found.")
@@ -194,38 +197,48 @@ class RepositorySyncService:
         actor_user_id: uuid.UUID,
         force: bool = False,
     ) -> IngestionJob:
-        """Create and commit a durable PostgreSQL sync job, then enqueue best-effort."""
-        repository = self._require_project_and_repository(organization, project_id, repo_id)
-
-        if repository.integration_id is None:
-            raise SyncIntegrationUnavailableError(
-                "Repository is not linked to an active GitHub App installation."
-            )
-        integration = self._integrations.get_by_org_and_id(
-            organization.id,
-            repository.integration_id,
-        )
-        if integration is None:
-            raise SyncIntegrationUnavailableError(
-                "Repository GitHub integration is no longer connected."
-            )
-        if integration.status == IntegrationStatus.REVOKED.value:
-            raise SyncIntegrationUnavailableError(
-                "GitHub App installation has been revoked; reconnect GitHub before syncing."
-            )
-        if integration.status == IntegrationStatus.SUSPENDED.value:
-            raise SyncIntegrationUnavailableError(
-                "GitHub App installation is suspended; unsuspend it on GitHub before syncing."
-            )
-
-        existing_active = self._jobs.get_active_repo_sync_job(organization.id, repository.id)
-        if existing_active is not None:
-            raise SyncConflictError(
-                "A repository synchronization job is already queued or running."
-            )
-
-        idempotency_key = f"repo-sync:{repository.id}:{uuid.uuid4().hex}"
+        """Lock repository, create and commit a durable sync job, then enqueue best-effort."""
         try:
+            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            repository = self._require_project_and_repository(
+                organization,
+                project_id,
+                repo_id,
+                for_update=True,
+            )
+
+            if repository.integration_id is None:
+                raise SyncIntegrationUnavailableError(
+                    "Repository is not linked to an active GitHub App installation."
+                )
+            integration = self._integrations.get_by_org_and_id(
+                organization.id,
+                repository.integration_id,
+            )
+            if integration is None:
+                raise SyncIntegrationUnavailableError(
+                    "Repository GitHub integration is no longer connected."
+                )
+            if integration.status == IntegrationStatus.REVOKED.value:
+                raise SyncIntegrationUnavailableError(
+                    "GitHub App installation has been revoked; reconnect GitHub before syncing."
+                )
+            if integration.status == IntegrationStatus.SUSPENDED.value:
+                raise SyncIntegrationUnavailableError(
+                    "GitHub App installation is suspended; unsuspend it on GitHub before syncing."
+                )
+
+            existing_active = self._jobs.get_active_repo_sync_job(
+                organization.id,
+                repository.id,
+                project_id=repository.project_id,
+            )
+            if existing_active is not None:
+                raise SyncConflictError(
+                    "A repository synchronization job is already queued or running."
+                )
+
+            idempotency_key = f"repo-sync:{repository.id}:{uuid.uuid4().hex}"
             job = self._jobs.create_repo_sync_job(
                 organization_id=organization.id,
                 project_id=repository.project_id,
@@ -241,6 +254,9 @@ class RepositorySyncService:
             raise SyncConflictError(
                 "A repository synchronization job is already queued or running."
             ) from exc
+        except Exception:
+            self._db.rollback()
+            raise
 
         dispatch_committed_job_best_effort(
             self._db,
@@ -477,6 +493,17 @@ class RepositorySyncExecutor:
     ) -> SyncExecutionResult:
         now = datetime.now(UTC)
         with self._session_factory() as db:
+            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            repo: Repository | None = None
+            if repository_id is not None:
+                repo = db.scalar(
+                    select(Repository)
+                    .where(
+                        Repository.organization_id == organization_id,
+                        Repository.id == repository_id,
+                    )
+                    .with_for_update()
+                )
             jobs = IngestionJobRepository(db)
             if mark_integration_status is not None:
                 integ_id, new_status = mark_integration_status
@@ -497,16 +524,9 @@ class RepositorySyncExecutor:
                 error_message=error_message,
                 completed_at=now,
             )
-            if repository_id is not None:
-                repo = db.scalar(
-                    select(Repository).where(
-                        Repository.organization_id == organization_id,
-                        Repository.id == repository_id,
-                    )
-                )
-                if repo is not None:
-                    repo.index_status = RepositoryIndexStatus.FAILED.value
-                    repo.last_error_message = error_message
+            if repo is not None:
+                repo.index_status = RepositoryIndexStatus.FAILED.value
+                repo.last_error_message = error_message
             db.commit()
             return SyncExecutionResult(
                 outcome="failed",
@@ -527,9 +547,26 @@ class RepositorySyncExecutor:
     ) -> SyncExecutionResult:
         now = datetime.now(UTC)
         with self._session_factory() as db:
+            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            repo = db.scalar(
+                select(Repository)
+                .where(
+                    Repository.organization_id == organization_id,
+                    Repository.id == repository_id,
+                )
+                .with_for_update()
+            )
             jobs = IngestionJobRepository(db)
-            job = jobs.get_by_id(organization_id, job_id)
+            job = db.scalar(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.organization_id == organization_id,
+                    IngestionJob.id == job_id,
+                )
+                .with_for_update()
+            )
             if job is None:
+                db.rollback()
                 return SyncExecutionResult(outcome="missing", job_id=job_id)
 
             if job.attempt_count < job.max_attempts:
@@ -558,12 +595,6 @@ class RepositorySyncExecutor:
                 error_message=error_message,
                 completed_at=now,
             )
-            repo = db.scalar(
-                select(Repository).where(
-                    Repository.organization_id == organization_id,
-                    Repository.id == repository_id,
-                )
-            )
             if repo is not None:
                 repo.index_status = RepositoryIndexStatus.FAILED.value
                 repo.last_error_message = error_message
@@ -585,9 +616,22 @@ class RepositorySyncExecutor:
         """Execute an authoritative PostgreSQL repo_sync job idempotently."""
         now = datetime.now(UTC)
 
-        # Step 1: Claim job row safely in PostgreSQL.
+        # Step 1: Lock Repository -> IngestionJob in canonical order and claim job row safely.
         with self._session_factory() as db:
             jobs = IngestionJobRepository(db)
+            job_ref = jobs.get_by_id(organization_id, job_id)
+            if job_ref is None:
+                return SyncExecutionResult(outcome="missing", job_id=job_id)
+
+            locked_repo: Repository | None = None
+            if job_ref.repository_id is not None:
+                locked_repo = RepositoryRepository(db).get_by_project_and_id(
+                    organization_id,
+                    job_ref.project_id,
+                    job_ref.repository_id,
+                    for_update=True,
+                )
+
             claim_state, job = jobs.claim_for_running(
                 organization_id,
                 job_id,
@@ -611,16 +655,9 @@ class RepositorySyncExecutor:
                 )
 
             if claim_state == "retry_exhausted":
-                if job.repository_id is not None:
-                    repo = db.scalar(
-                        select(Repository).where(
-                            Repository.organization_id == organization_id,
-                            Repository.id == job.repository_id,
-                        )
-                    )
-                    if repo is not None:
-                        repo.index_status = RepositoryIndexStatus.FAILED.value
-                        repo.last_error_message = job.error_message
+                if locked_repo is not None:
+                    locked_repo.index_status = RepositoryIndexStatus.FAILED.value
+                    locked_repo.last_error_message = job.error_message
                 db.commit()
                 return SyncExecutionResult(
                     outcome="retry_exhausted",
@@ -647,10 +684,11 @@ class RepositorySyncExecutor:
                     status=IngestionJobStatus.FAILED.value,
                 )
 
-            repository = RepositoryRepository(db).get_by_project_and_id(
+            repository = locked_repo or RepositoryRepository(db).get_by_project_and_id(
                 organization_id,
                 project_id,
                 repository_id,
+                for_update=True,
             )
             if repository is None:
                 jobs.mark_terminal(

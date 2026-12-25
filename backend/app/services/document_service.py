@@ -470,17 +470,68 @@ class DocumentService:
     ) -> IngestionJob:
         """Reset an eligible failed or partial ingestion job cleanly for re-dispatch."""
         verified_project_id = self._require_project(organization, project_id)
-        # Lock parent Project row before mutating/checking knowledge_index overlaps.
-        from app.models.project import Project
-
-        self._db.scalar(
-            select(Project)
-            .where(
-                Project.organization_id == organization.id,
-                Project.id == verified_project_id,
-            )
-            .with_for_update()
+        peek = self._jobs.get_by_id(
+            organization.id,
+            job_id,
+            project_id=verified_project_id,
         )
+        if peek is None:
+            raise DocumentJobNotFoundError("Ingestion job not found.")
+
+        if peek.job_type == IngestionJobType.REPO_SYNC.value:
+            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            if peek.repository_id is None:
+                raise DocumentConflictError("Repository sync job target is missing.")
+            repo = self._repositories.get_by_project_and_id(
+                organization.id,
+                verified_project_id,
+                peek.repository_id,
+                for_update=True,
+            )
+            if repo is None:
+                self._db.rollback()
+                raise DocumentConflictError("Target repository no longer exists.")
+            integ = (
+                self._integrations.get_by_org_and_id(organization.id, repo.integration_id)
+                if repo.integration_id is not None
+                else None
+            )
+            if integ is None or integ.status in {
+                IntegrationStatus.REVOKED.value,
+                IntegrationStatus.SUSPENDED.value,
+            }:
+                self._db.rollback()
+                raise DocumentConflictError(
+                    "Repository GitHub integration is unavailable for retry."
+                )
+            existing_active = self._jobs.get_active_repo_sync_job(
+                organization.id,
+                repo.id,
+                project_id=verified_project_id,
+            )
+            if existing_active is not None:
+                self._db.rollback()
+                if existing_active.id == job_id:
+                    raise DocumentConflictError(
+                        f"Ingestion job in status '{existing_active.status}' cannot be retried; "
+                        "only failed or partial jobs can be retried."
+                    )
+                raise DocumentConflictError(
+                    "A repository synchronization job is already queued or running."
+                )
+        else:
+            # Lock parent Project row before mutating/checking knowledge_index overlaps.
+            from app.models.project import Project
+
+            self._db.scalar(
+                select(Project)
+                .where(
+                    Project.organization_id == organization.id,
+                    Project.id == verified_project_id,
+                )
+                .with_for_update()
+            )
+
         outcome, job = self._jobs.reset_job_for_manual_retry(
             organization.id,
             verified_project_id,
@@ -792,10 +843,7 @@ class DocumentExtractionExecutor:
                     status=IngestionJobStatus.CANCELLED.value,
                 )
 
-            if (
-                doc.source_type != DocumentSourceType.UPLOADED_DOC.value
-                or not doc.raw_storage_key
-            ):
+            if doc.source_type != DocumentSourceType.UPLOADED_DOC.value or not doc.raw_storage_key:
                 db.commit()
                 return self._fail_permanent(
                     organization_id=organization_id,
@@ -891,11 +939,7 @@ class DocumentExtractionExecutor:
                     )
                     .with_for_update()
                 )
-                if (
-                    doc is None
-                    or job is None
-                    or job.status != IngestionJobStatus.RUNNING.value
-                ):
+                if doc is None or job is None or job.status != IngestionJobStatus.RUNNING.value:
                     db.rollback()
                     return DocumentExtractionResult(
                         outcome="cancelled",

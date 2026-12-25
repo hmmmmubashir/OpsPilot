@@ -882,10 +882,49 @@ class IngestionJobRepository:
         current_time = now or _utcnow()
         cutoff = current_time - timedelta(seconds=stale_timeout_seconds)
 
-        stale_jobs = list(
-            self._db.scalars(
+        stale_candidates = self._db.execute(
+            select(
+                IngestionJob.id,
+                IngestionJob.job_type,
+                IngestionJob.organization_id,
+                IngestionJob.project_id,
+                IngestionJob.repository_id,
+            )
+            .where(
+                IngestionJob.status == IngestionJobStatus.RUNNING.value,
+                func.coalesce(
+                    IngestionJob.last_heartbeat_at,
+                    IngestionJob.started_at,
+                    IngestionJob.updated_at,
+                )
+                <= cutoff,
+            )
+            .order_by(IngestionJob.created_at.asc())
+            .limit(limit)
+        ).all()
+
+        requeued = 0
+        failed = 0
+        mutated = False
+        for jid, jtype, org_id, proj_id, repo_id in stale_candidates:
+            if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
+                # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+                locked_repo = self._db.scalar(
+                    select(Repository)
+                    .where(
+                        Repository.organization_id == org_id,
+                        Repository.project_id == proj_id,
+                        Repository.id == repo_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                )
+                if locked_repo is None:
+                    continue
+
+            job = self._db.scalar(
                 select(IngestionJob)
                 .where(
+                    IngestionJob.id == jid,
                     IngestionJob.status == IngestionJobStatus.RUNNING.value,
                     func.coalesce(
                         IngestionJob.last_heartbeat_at,
@@ -894,15 +933,12 @@ class IngestionJobRepository:
                     )
                     <= cutoff,
                 )
-                .order_by(IngestionJob.created_at.asc())
-                .limit(limit)
                 .with_for_update(skip_locked=True)
-            ).all()
-        )
+            )
+            if job is None:
+                continue
 
-        requeued = 0
-        failed = 0
-        for job in stale_jobs:
+            mutated = True
             if job.attempt_count < job.max_attempts:
                 job.status = IngestionJobStatus.QUEUED.value
                 job.dispatched_at = None
@@ -951,20 +987,49 @@ class IngestionJobRepository:
                 failed += 1
 
         # Also fail any queued jobs that somehow hit attempt_count >= max_attempts cleanly.
-        exhausted_queued = list(
-            self._db.scalars(
+        exhausted_candidates = self._db.execute(
+            select(
+                IngestionJob.id,
+                IngestionJob.job_type,
+                IngestionJob.organization_id,
+                IngestionJob.project_id,
+                IngestionJob.repository_id,
+            )
+            .where(
+                and_(
+                    IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                    IngestionJob.attempt_count >= IngestionJob.max_attempts,
+                )
+            )
+            .limit(limit)
+        ).all()
+        for jid, jtype, org_id, proj_id, repo_id in exhausted_candidates:
+            if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
+                locked_repo = self._db.scalar(
+                    select(Repository)
+                    .where(
+                        Repository.organization_id == org_id,
+                        Repository.project_id == proj_id,
+                        Repository.id == repo_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                )
+                if locked_repo is None:
+                    continue
+
+            job = self._db.scalar(
                 select(IngestionJob)
                 .where(
-                    and_(
-                        IngestionJob.status == IngestionJobStatus.QUEUED.value,
-                        IngestionJob.attempt_count >= IngestionJob.max_attempts,
-                    )
+                    IngestionJob.id == jid,
+                    IngestionJob.status == IngestionJobStatus.QUEUED.value,
+                    IngestionJob.attempt_count >= IngestionJob.max_attempts,
                 )
-                .limit(limit)
                 .with_for_update(skip_locked=True)
-            ).all()
-        )
-        for job in exhausted_queued:
+            )
+            if job is None:
+                continue
+
+            mutated = True
             self._mark_exhausted_job_and_target_failed(
                 job,
                 now=current_time,
@@ -973,7 +1038,7 @@ class IngestionJobRepository:
             )
             failed += 1
 
-        if stale_jobs or exhausted_queued:
+        if mutated:
             self._db.flush()
         return requeued, failed
 

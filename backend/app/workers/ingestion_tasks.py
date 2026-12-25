@@ -8,19 +8,21 @@ import uuid
 from celery import Task
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from redis import Redis
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
 from app.models.document import DocumentStatus
-from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
+from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.investigation import (
     Investigation,
     InvestigationEventType,
     InvestigationStatus,
 )
 from app.models.oske import CodeAnalysisRun, CodeAnalysisStatus, RepositorySnapshotStatus
+from app.models.repository import Repository, RepositoryIndexStatus
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.investigation_repository import InvestigationRepository
@@ -65,7 +67,31 @@ def _record_task_failure(
     """Record a soft time limit or unexpected crash cleanly in PostgreSQL."""
     with session_factory() as db:
         jobs = IngestionJobRepository(db)
-        job = jobs.get_by_id(organization_id, job_id)
+        job_ref = jobs.get_by_id(organization_id, job_id)
+        if job_ref is None:
+            return
+        locked_repo: Repository | None = None
+        if (
+            job_ref.job_type == IngestionJobType.REPO_SYNC.value
+            and job_ref.repository_id is not None
+        ):
+            # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
+            locked_repo = db.scalar(
+                select(Repository)
+                .where(
+                    Repository.organization_id == organization_id,
+                    Repository.id == job_ref.repository_id,
+                )
+                .with_for_update()
+            )
+        job = db.scalar(
+            select(IngestionJob)
+            .where(
+                IngestionJob.organization_id == organization_id,
+                IngestionJob.id == job_id,
+            )
+            .with_for_update()
+        )
         if job is not None and job.status == IngestionJobStatus.RUNNING.value:
             if job.attempt_count < job.max_attempts:
                 jobs.schedule_retry(
@@ -106,6 +132,9 @@ def _record_task_failure(
                     error_code=error_code,
                     error_message=final_message,
                 )
+                if job.job_type == IngestionJobType.REPO_SYNC.value and locked_repo is not None:
+                    locked_repo.index_status = RepositoryIndexStatus.FAILED.value
+                    locked_repo.last_error_message = final_message
                 if (
                     job.job_type
                     not in {

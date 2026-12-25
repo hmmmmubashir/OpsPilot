@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import anyio
 import httpx
@@ -60,8 +62,15 @@ from app.services.approval_service import (
     ApprovalSyncInProgressError,
     invalidate_superseded_proposals_best_effort,
 )
+from app.services.document_service import DocumentConflictError, DocumentService
 from app.services.github_token_service import GitHubTokenService
-from app.services.repository_sync_service import RepositorySyncExecutor
+from app.services.repository_sync_service import (
+    RepositorySyncExecutor,
+    RepositorySyncService,
+    SyncConflictError,
+)
+from app.storage import LocalBlobStorage
+from app.workers.dispatcher import IngestionDispatcher
 
 
 def _session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -3525,3 +3534,853 @@ def test_concurrent_sync_finalization_incomplete_vs_approval(db_engine: Engine) 
         final_detail = owner_client.get(f"{base_url}/{prop_id}").json()
         assert final_detail["status"] == "STALE"
         assert "incomplete" in (final_detail["stale_reason"] or "").lower()
+
+
+class _StubCelery:
+    """Minimal in-memory Celery double recording send_task invocations post-commit."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def send_task(
+        self,
+        name: str,
+        *,
+        kwargs: dict[str, object] | None = None,
+        task_id: str | None = None,
+        queue: str | None = None,
+    ) -> None:
+        self.calls.append(
+            {"name": name, "kwargs": kwargs or {}, "task_id": task_id, "queue": queue}
+        )
+
+
+def _seed_active_github_repo(
+    db_engine: Engine,
+    *,
+    org_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    suffix: str,
+) -> dict[str, uuid.UUID | str]:
+    """Create a project, active GitHub integration, repo, and COMPLETE main snapshot."""
+    factory = _session_factory(db_engine)
+    c_sha = "1a" + "0" * 38
+    b_sha = "2b" + "0" * 38
+    with factory() as db:
+        proj = Project(organization_id=org_id, name=f"M14 {suffix}", slug=f"m14-{suffix}")
+        db.add(proj)
+        db.flush()
+        integ = Integration(
+            organization_id=org_id,
+            provider=IntegrationProvider.GITHUB.value,
+            installation_id=660000 + abs(hash(suffix)) % 90000,
+            external_account_id=770000,
+            external_account_login="acme",
+            external_account_type="Organization",
+            repository_selection="all",
+            status=IntegrationStatus.ACTIVE.value,
+        )
+        db.add(integ)
+        db.flush()
+        repo = Repository(
+            organization_id=org_id,
+            project_id=proj.id,
+            integration_id=integ.id,
+            connected_by_user_id=owner_id,
+            github_repo_id=abs(hash(f"m14-{suffix}")) % 1_000_000_000 + 40_000,
+            owner_name="acme",
+            repo_name=f"m14-repo-{suffix}",
+            full_name=f"acme/m14-repo-{suffix}",
+            default_branch="main",
+            is_private=True,
+            html_url=f"https://github.com/acme/m14-repo-{suffix}",
+            index_status=RepositoryIndexStatus.READY.value,
+        )
+        db.add(repo)
+        db.flush()
+        snap = OSKERepository(db).record_snapshot_with_manifest(
+            organization_id=org_id,
+            project_id=proj.id,
+            repository_id=repo.id,
+            branch_name="main",
+            commit_sha=c_sha,
+            tree_sha="3c" + "0" * 38,
+            status=RepositorySnapshotStatus.COMPLETE,
+            expected_file_count=0,
+            manifest_entries=[],
+        )
+        db.commit()
+        return {
+            "project_id": proj.id,
+            "integration_id": integ.id,
+            "repo_id": repo.id,
+            "snapshot_id": snap.id,
+            "commit_sha": c_sha,
+            "blob_sha": b_sha,
+        }
+
+
+def test_concurrent_sync_trigger_vs_proposal_submission(db_engine: Engine) -> None:
+    """Submission holding Repository lock forces concurrent sync trigger to wait cleanly."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client:
+        owner_reg = _register_user(owner_client, email=f"m14-sub-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        seeded = _seed_active_github_repo(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = str(seeded["commit_sha"])
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        d1_id = uuid.UUID(
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "M14 concurrent submit",
+                    "description": "Locks repo before sync trigger",
+                    "target_branch": "main",
+                    "base_commit_sha": commit_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/m14_sub.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "a = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).json()["id"]
+        )
+        d2_id = uuid.UUID(
+            owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": "M14 post-sync blocked draft",
+                    "description": "Blocked once sync job commits",
+                    "target_branch": "main",
+                    "base_commit_sha": commit_sha,
+                    "file_operations": [
+                        {
+                            "path": "src/m14_sub2.py",
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "b = 2\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            ).json()["id"]
+        )
+
+        submit_holding_lock = threading.Event()
+        timestamps: dict[str, float] = {}
+        stub_celery = _StubCelery()
+
+        def _submit_worker() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                usr_row = db.get(User, owner_id)
+                assert org_row and usr_row
+                svc = ApprovalService(db=db, settings=settings)
+                orig_check = svc._check_active_repo_sync
+
+                def _paused_check(**kwargs):
+                    # Signal trigger thread while holding real PostgreSQL Repository FOR UPDATE.
+                    submit_holding_lock.set()
+                    time.sleep(0.25)
+                    return orig_check(**kwargs)
+
+                svc._check_active_repo_sync = _paused_check  # type: ignore[method-assign]
+                res = svc.submit_proposal(
+                    organization=org_row,
+                    project_id=proj_id,
+                    proposal_id=d1_id,
+                    actor=usr_row,
+                    payload=ActionProposalSubmitRequest(),
+                )
+                timestamps["submit_committed"] = time.monotonic()
+                return res.status
+
+        def _sync_trigger_worker() -> str:
+            assert submit_holding_lock.wait(timeout=10)
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                gh = GitHubAppClient(settings=settings)
+                tok = GitHubTokenService(
+                    settings=settings,
+                    github_client=gh,
+                    redis_client=Redis(
+                        host=settings.redis_host,
+                        port=settings.redis_port,
+                        db=15,
+                        decode_responses=True,
+                    ),
+                )
+                sync_svc = RepositorySyncService(
+                    db,
+                    settings,
+                    gh,
+                    tok,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                )
+                job = sync_svc.trigger_repository_sync(
+                    org_row,
+                    proj_id,
+                    repo_id,
+                    actor_user_id=owner_id,
+                )
+                timestamps["trigger_committed"] = time.monotonic()
+                return job.status
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sub = pool.submit(_submit_worker)
+            f_trig = pool.submit(_sync_trigger_worker)
+            sub_status = f_sub.result()
+            trig_status = f_trig.result()
+
+        assert sub_status == "PENDING_APPROVAL"
+        assert trig_status == "queued"
+        assert timestamps["trigger_committed"] >= timestamps["submit_committed"]
+        assert len(stub_celery.calls) == 1
+        assert owner_client.get(f"{base_url}/{d1_id}").json()["status"] == "PENDING_APPROVAL"
+
+        # Subsequent submission on d2 sees committed QUEUED job and returns 409 without STALE.
+        sub2 = owner_client.post(
+            f"{base_url}/{d2_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub2.status_code == 409
+        assert owner_client.get(f"{base_url}/{d2_id}").json()["status"] == "DRAFT"
+
+
+def test_concurrent_sync_trigger_vs_proposal_approval(db_engine: Engine) -> None:
+    """Serialize approval and sync trigger in both lock-first orders using PostgreSQL."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"m14-app-o-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"m14-app-a-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        admin_id = uuid.UUID(admin_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+        seeded = _seed_active_github_repo(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = str(seeded["commit_sha"])
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        def _make_pending(path: str) -> tuple[uuid.UUID, str]:
+            created = owner_client.post(
+                base_url,
+                json={
+                    "repository_id": str(repo_id),
+                    "source_snapshot_id": str(snap_id),
+                    "action_type": "CREATE_FILE",
+                    "title": f"M14 {path}",
+                    "description": "Approval vs trigger serialization",
+                    "target_branch": "main",
+                    "base_commit_sha": commit_sha,
+                    "file_operations": [
+                        {
+                            "path": path,
+                            "operation_type": "CREATE_FILE",
+                            "proposed_content": "v = 1\n",
+                        }
+                    ],
+                },
+                headers=_csrf_headers(owner_client),
+            )
+            assert created.status_code == 201
+            pid = uuid.UUID(created.json()["id"])
+            sub = owner_client.post(
+                f"{base_url}/{pid}/submit",
+                json={},
+                headers=_csrf_headers(owner_client),
+            )
+            assert sub.status_code == 200
+            return pid, sub.json()["payload_sha256"]
+
+        p1_id, p1_sha = _make_pending("src/m14_dir1.py")
+        p2_id, p2_sha = _make_pending("src/m14_dir2.py")
+
+        # Direction 1: Approval acquires Repository lock first; sync trigger waits cleanly.
+        app_holding = threading.Event()
+        dir1_ts: dict[str, float] = {}
+        stub_celery = _StubCelery()
+
+        def _dir1_approve() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                adm_row = db.get(User, admin_id)
+                assert org_row and adm_row
+                svc = ApprovalService(db=db, settings=settings)
+                orig_check = svc._check_active_repo_sync
+
+                def _paused_check(**kwargs):
+                    app_holding.set()
+                    time.sleep(0.25)
+                    return orig_check(**kwargs)
+
+                svc._check_active_repo_sync = _paused_check  # type: ignore[method-assign]
+                res = svc.approve_proposal(
+                    organization=org_row,
+                    project_id=proj_id,
+                    proposal_id=p1_id,
+                    actor=adm_row,
+                    payload=ActionProposalDecisionRequest(expected_payload_sha256=p1_sha),
+                )
+                dir1_ts["approve_committed"] = time.monotonic()
+                return res.status
+
+        def _dir1_trigger() -> uuid.UUID:
+            assert app_holding.wait(timeout=10)
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                gh = GitHubAppClient(settings=settings)
+                tok = GitHubTokenService(
+                    settings=settings,
+                    github_client=gh,
+                    redis_client=Redis(
+                        host=settings.redis_host,
+                        port=settings.redis_port,
+                        db=15,
+                        decode_responses=True,
+                    ),
+                )
+                job = RepositorySyncService(
+                    db,
+                    settings,
+                    gh,
+                    tok,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                ).trigger_repository_sync(org_row, proj_id, repo_id, actor_user_id=owner_id)
+                dir1_ts["trigger_committed"] = time.monotonic()
+                return job.id
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_app = pool.submit(_dir1_approve)
+            f_trig = pool.submit(_dir1_trigger)
+            assert f_app.result() == "APPROVED"
+            job1_id = f_trig.result()
+
+        assert dir1_ts["trigger_committed"] >= dir1_ts["approve_committed"]
+
+        # Clean job1 to completed before testing Direction 2.
+        with factory() as db:
+            jrow = db.get(IngestionJob, job1_id)
+            assert jrow is not None
+            jrow.status = IngestionJobStatus.COMPLETED.value
+            jrow.completed_at = datetime.now(UTC)
+            db.commit()
+
+        # Direction 2: Sync trigger holds Repository lock before commit; approval waits on QUEUED.
+        trig_holding = threading.Event()
+        dir2_ts: dict[str, float] = {}
+
+        def _dir2_trigger() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                gh = GitHubAppClient(settings=settings)
+                tok = GitHubTokenService(
+                    settings=settings,
+                    github_client=gh,
+                    redis_client=Redis(
+                        host=settings.redis_host,
+                        port=settings.redis_port,
+                        db=15,
+                        decode_responses=True,
+                    ),
+                )
+                sync_svc = RepositorySyncService(
+                    db,
+                    settings,
+                    gh,
+                    tok,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                )
+                orig_create = sync_svc._jobs.create_repo_sync_job
+                orig_commit = db.commit
+
+                def _timed_commit() -> None:
+                    orig_commit()
+                    if "trigger_committed" not in dir2_ts:
+                        dir2_ts["trigger_committed"] = time.monotonic()
+
+                def _paused_create(**kwargs):
+                    created_job = orig_create(**kwargs)
+                    # Signal approval thread while Repository FOR UPDATE lock is held pre-commit.
+                    trig_holding.set()
+                    time.sleep(0.25)
+                    return created_job
+
+                db.commit = _timed_commit  # type: ignore[method-assign]
+                sync_svc._jobs.create_repo_sync_job = _paused_create  # type: ignore[method-assign]
+                job = sync_svc.trigger_repository_sync(
+                    org_row, proj_id, repo_id, actor_user_id=owner_id
+                )
+                return job.status
+
+        def _dir2_approve() -> str:
+            assert trig_holding.wait(timeout=10)
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                adm_row = db.get(User, admin_id)
+                assert org_row and adm_row
+                try:
+                    ApprovalService(db=db, settings=settings).approve_proposal(
+                        organization=org_row,
+                        project_id=proj_id,
+                        proposal_id=p2_id,
+                        actor=adm_row,
+                        payload=ActionProposalDecisionRequest(expected_payload_sha256=p2_sha),
+                    )
+                    return "unexpected_approved"
+                except ApprovalSyncInProgressError:
+                    dir2_ts["approve_rejected"] = time.monotonic()
+                    return "rejected:sync_inprogress"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f2_trig = pool.submit(_dir2_trigger)
+            f2_app = pool.submit(_dir2_approve)
+            assert f2_trig.result() == "queued"
+            assert f2_app.result() == "rejected:sync_inprogress"
+
+        assert dir2_ts["approve_rejected"] >= dir2_ts["trigger_committed"]
+        # Proposal remains PENDING_APPROVAL (not falsely marked STALE) while sync runs.
+        assert owner_client.get(f"{base_url}/{p2_id}").json()["status"] == "PENDING_APPROVAL"
+
+
+def test_concurrent_sync_trigger_vs_sync_trigger(db_engine: Engine) -> None:
+    """Two concurrent sync triggers serialize cleanly: 1 queued job, 1 SyncConflictError."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client:
+        owner_reg = _register_user(owner_client, email=f"m14-dup-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        seeded = _seed_active_github_repo(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+
+        barrier = threading.Barrier(2)
+        stub_celery = _StubCelery()
+
+        def _fire_trigger() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                gh = GitHubAppClient(settings=settings)
+                tok = GitHubTokenService(
+                    settings=settings,
+                    github_client=gh,
+                    redis_client=Redis(
+                        host=settings.redis_host,
+                        port=settings.redis_port,
+                        db=15,
+                        decode_responses=True,
+                    ),
+                )
+                svc = RepositorySyncService(
+                    db,
+                    settings,
+                    gh,
+                    tok,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                )
+                barrier.wait(timeout=10)
+                try:
+                    job = svc.trigger_repository_sync(
+                        org_row, proj_id, repo_id, actor_user_id=owner_id
+                    )
+                    return f"queued:{job.id}"
+                except SyncConflictError:
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = [
+                f.result() for f in (pool.submit(_fire_trigger), pool.submit(_fire_trigger))
+            ]
+
+        assert outcomes.count("conflict") == 1
+        assert sum(1 for item in outcomes if item.startswith("queued:")) == 1
+        assert len(stub_celery.calls) == 1
+
+        with factory() as db:
+            active_jobs = db.scalars(
+                select(IngestionJob).where(
+                    IngestionJob.organization_id == org_id,
+                    IngestionJob.repository_id == repo_id,
+                    IngestionJob.job_type == IngestionJobType.REPO_SYNC.value,
+                    IngestionJob.status.in_(
+                        [IngestionJobStatus.QUEUED.value, IngestionJobStatus.RUNNING.value]
+                    ),
+                )
+            ).all()
+            assert len(active_jobs) == 1
+
+
+def test_concurrent_manual_retry_vs_approval(db_engine: Engine, tmp_path: Path) -> None:
+    """Manual REPO_SYNC retry acquires Repository FOR UPDATE and serializes with approval."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"m14-ret-o-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"m14-ret-a-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        admin_id = uuid.UUID(admin_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+        seeded = _seed_active_github_repo(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = str(seeded["commit_sha"])
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        created = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_FILE",
+                "title": "M14 retry vs approval",
+                "description": "Manual retry blocks concurrent approval",
+                "target_branch": "main",
+                "base_commit_sha": commit_sha,
+                "file_operations": [
+                    {
+                        "path": "src/m14_retry.py",
+                        "operation_type": "CREATE_FILE",
+                        "proposed_content": "r = 1\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert created.status_code == 201
+        prop_id = uuid.UUID(created.json()["id"])
+        sub = owner_client.post(
+            f"{base_url}/{prop_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub.status_code == 200
+        payload_sha = sub.json()["payload_sha256"]
+
+        with factory() as db:
+            failed_job = IngestionJob(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                job_type=IngestionJobType.REPO_SYNC.value,
+                status=IngestionJobStatus.FAILED.value,
+                attempt_count=1,
+                max_attempts=3,
+                error_code="transient_error",
+                error_message="Initial sync failed",
+                idempotency_key=f"m14-ret-{suffix}",
+            )
+            db.add(failed_job)
+            db.commit()
+            failed_job_id = failed_job.id
+
+        # Case A: Concurrent double manual retry on the same failed job -> 1 queued, 1 conflict
+        barrier = threading.Barrier(2)
+        storage = LocalBlobStorage(tmp_path)
+        stub_celery = _StubCelery()
+
+        def _fire_retry() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                svc = DocumentService(
+                    db,
+                    settings,
+                    storage,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                )
+                barrier.wait(timeout=10)
+                try:
+                    job = svc.retry_project_ingestion_job(
+                        org_row,
+                        proj_id,
+                        failed_job_id,
+                        actor_user_id=owner_id,
+                    )
+                    return f"requeued:{job.status}"
+                except DocumentConflictError:
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retry_outcomes = [
+                f.result() for f in (pool.submit(_fire_retry), pool.submit(_fire_retry))
+            ]
+        assert retry_outcomes.count("requeued:queued") == 1
+        assert retry_outcomes.count("conflict") == 1
+
+        # Reset back to FAILED so Case B tests retry holding Repository lock vs approve_proposal.
+        with factory() as db:
+            jrow = db.get(IngestionJob, failed_job_id)
+            assert jrow is not None
+            jrow.status = IngestionJobStatus.FAILED.value
+            db.commit()
+
+        retry_holding = threading.Event()
+        case_b_ts: dict[str, float] = {}
+
+        def _retry_first() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                assert org_row
+                svc = DocumentService(
+                    db,
+                    settings,
+                    storage,
+                    celery_client=stub_celery,  # type: ignore[arg-type]
+                )
+                orig_reset = svc._jobs.reset_job_for_manual_retry
+                orig_commit = db.commit
+
+                def _timed_commit() -> None:
+                    orig_commit()
+                    if "retry_committed" not in case_b_ts:
+                        case_b_ts["retry_committed"] = time.monotonic()
+
+                def _paused_reset(o_id, p_id, j_id):
+                    res = orig_reset(o_id, p_id, j_id)
+                    retry_holding.set()
+                    time.sleep(0.25)
+                    return res
+
+                db.commit = _timed_commit  # type: ignore[method-assign]
+                svc._jobs.reset_job_for_manual_retry = _paused_reset  # type: ignore[method-assign]
+                job = svc.retry_project_ingestion_job(
+                    org_row, proj_id, failed_job_id, actor_user_id=owner_id
+                )
+                return job.status
+
+        def _approve_blocked() -> str:
+            assert retry_holding.wait(timeout=10)
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                adm_row = db.get(User, admin_id)
+                assert org_row and adm_row
+                try:
+                    ApprovalService(db=db, settings=settings).approve_proposal(
+                        organization=org_row,
+                        project_id=proj_id,
+                        proposal_id=prop_id,
+                        actor=adm_row,
+                        payload=ActionProposalDecisionRequest(expected_payload_sha256=payload_sha),
+                    )
+                    return "unexpected_approved"
+                except ApprovalSyncInProgressError:
+                    case_b_ts["approve_rejected"] = time.monotonic()
+                    return "rejected:sync_inprogress"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ret = pool.submit(_retry_first)
+            f_app = pool.submit(_approve_blocked)
+            assert f_ret.result() == "queued"
+            assert f_app.result() == "rejected:sync_inprogress"
+
+        assert case_b_ts["approve_rejected"] >= case_b_ts["retry_committed"]
+        assert owner_client.get(f"{base_url}/{prop_id}").json()["status"] == "PENDING_APPROVAL"
+
+
+def test_sync_worker_step1_step5_recovery_and_approval_no_deadlock(db_engine: Engine) -> None:
+    """Verify worker claim, stale recovery, finalization, and approval cause zero deadlocks."""
+    factory = _session_factory(db_engine)
+    settings = _test_settings()
+    suffix = uuid.uuid4().hex[:8]
+    owner_client = _make_client(engine=db_engine, settings=settings)
+    admin_client = _make_client(engine=db_engine, settings=settings)
+
+    with owner_client, admin_client:
+        owner_reg = _register_user(owner_client, email=f"m14-wrk-o-{suffix}@example.com")
+        admin_reg = _register_user(admin_client, email=f"m14-wrk-a-{suffix}@example.com")
+        org_id = uuid.UUID(owner_reg["organizations"][0]["organization_id"])
+        owner_id = uuid.UUID(owner_reg["id"])
+        admin_id = uuid.UUID(admin_reg["id"])
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org_id}/members",
+                json={"email": admin_reg["email"], "role": "admin"},
+                headers=_csrf_headers(owner_client),
+            ).status_code
+            == 201
+        )
+        seeded = _seed_active_github_repo(
+            db_engine, org_id=org_id, owner_id=owner_id, suffix=suffix
+        )
+        proj_id = seeded["project_id"]
+        repo_id = seeded["repo_id"]
+        snap_id = seeded["snapshot_id"]
+        commit_sha = str(seeded["commit_sha"])
+        base_url = f"/api/v1/organizations/{org_id}/projects/{proj_id}/proposals"
+
+        created = owner_client.post(
+            base_url,
+            json={
+                "repository_id": str(repo_id),
+                "source_snapshot_id": str(snap_id),
+                "action_type": "CREATE_FILE",
+                "title": "M14 worker deadlock check",
+                "description": "Exhausted stale recovery + approval lock order",
+                "target_branch": "main",
+                "base_commit_sha": commit_sha,
+                "file_operations": [
+                    {
+                        "path": "src/m14_worker.py",
+                        "operation_type": "CREATE_FILE",
+                        "proposed_content": "w = 1\n",
+                    }
+                ],
+            },
+            headers=_csrf_headers(owner_client),
+        )
+        assert created.status_code == 201
+        prop_id = uuid.UUID(created.json()["id"])
+        sub = owner_client.post(
+            f"{base_url}/{prop_id}/submit",
+            json={},
+            headers=_csrf_headers(owner_client),
+        )
+        assert sub.status_code == 200
+        payload_sha = sub.json()["payload_sha256"]
+
+        # Seed a stale RUNNING REPO_SYNC job at attempt_count == max_attempts (exhausted).
+        stale_time = datetime.now(UTC) - timedelta(hours=2)
+        with factory() as db:
+            repo_row = db.get(Repository, repo_id)
+            assert repo_row is not None
+            repo_row.index_status = RepositoryIndexStatus.INDEXING.value
+            stale_job = IngestionJob(
+                organization_id=org_id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                job_type=IngestionJobType.REPO_SYNC.value,
+                status=IngestionJobStatus.RUNNING.value,
+                attempt_count=3,
+                max_attempts=3,
+                started_at=stale_time,
+                last_heartbeat_at=stale_time,
+                idempotency_key=f"m14-stale-{suffix}",
+            )
+            db.add(stale_job)
+            db.commit()
+            stale_job_id = stale_job.id
+
+        # Run IngestionDispatcher recovery concurrently with approval_proposal (no deadlock!).
+        barrier = threading.Barrier(2)
+        stub_celery = _StubCelery()
+
+        def _run_dispatcher_recovery() -> int:
+            dispatcher = IngestionDispatcher(
+                session_factory=factory,
+                celery_client=stub_celery,  # type: ignore[arg-type]
+                settings=settings,
+            )
+            barrier.wait(timeout=10)
+            stats = dispatcher.run_once(now=datetime.now(UTC))
+            return stats.failed_exhausted
+
+        def _run_approve_race() -> str:
+            with factory() as db:
+                org_row = db.get(Organization, org_id)
+                adm_row = db.get(User, admin_id)
+                assert org_row and adm_row
+                barrier.wait(timeout=10)
+                try:
+                    approved = ApprovalService(db=db, settings=settings).approve_proposal(
+                        organization=org_row,
+                        project_id=proj_id,
+                        proposal_id=prop_id,
+                        actor=adm_row,
+                        payload=ActionProposalDecisionRequest(expected_payload_sha256=payload_sha),
+                    )
+                    return approved.status
+                except ApprovalSyncInProgressError:
+                    return "blocked_sync"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_disp = pool.submit(_run_dispatcher_recovery)
+            f_app = pool.submit(_run_approve_race)
+            exhausted_count = f_disp.result()
+            app_result = f_app.result()
+
+        assert app_result in {"APPROVED", "blocked_sync"}
+        # If SKIP LOCKED skipped recovery during concurrent approval, a follow-up tick finishes it.
+        if exhausted_count == 0:
+            dispatcher2 = IngestionDispatcher(
+                session_factory=factory,
+                celery_client=stub_celery,  # type: ignore[arg-type]
+                settings=settings,
+            )
+            dispatcher2.run_once(now=datetime.now(UTC))
+
+        with factory() as db:
+            final_job = db.get(IngestionJob, stale_job_id)
+            final_repo = db.get(Repository, repo_id)
+            assert final_job is not None and final_job.status == IngestionJobStatus.FAILED.value
+            assert (
+                final_repo is not None
+                and final_repo.index_status == RepositoryIndexStatus.FAILED.value
+            )
+            events = db.scalars(
+                select(ProposalAuditEvent)
+                .where(ProposalAuditEvent.proposal_id == prop_id)
+                .order_by(ProposalAuditEvent.sequence_no.asc())
+            ).all()
+            seq_nos = [e.sequence_no for e in events]
+            assert seq_nos == list(range(1, len(events) + 1))
