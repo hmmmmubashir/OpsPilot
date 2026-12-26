@@ -22,6 +22,36 @@ export type ProposalAuditEventType =
   | "EXPIRED"
   | "MARKED_STALE";
 
+export type ActionExecutionStatus =
+  | "QUEUED"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "FAILED"
+  | "NEEDS_RECONCILIATION"
+  | "CANCELLED";
+
+export type ExecutionStatusBadgeValue = "NOT_EXECUTED" | ActionExecutionStatus;
+
+export type ExecutionStage =
+  | "QUEUED"
+  | "PREFLIGHT"
+  | "BRANCH_OBJECTS_CREATED"
+  | "BRANCH_CREATED"
+  | "PULL_REQUEST_CREATED"
+  | "REMOTE_VERIFIED"
+  | "COMPLETED";
+
+export type ExecutionAuditEventType =
+  | "EXECUTION_REQUESTED"
+  | "EXECUTION_STARTED"
+  | "STAGE_ADVANCED"
+  | "EXECUTION_SUCCEEDED"
+  | "EXECUTION_FAILED"
+  | "NEEDS_RECONCILIATION"
+  | "EXECUTION_RETRY_QUEUED"
+  | "EXECUTION_CANCELLED"
+  | "EXECUTION_RECONCILED";
+
 export type SnapshotFreshness =
   | "CURRENT"
   | "OUTDATED"
@@ -115,11 +145,83 @@ export interface ActionProposalSummary {
   cancellation_reason: string | null;
   stale_at: string | null;
   stale_reason: string | null;
-  execution_status: string;
+  execution_status: ExecutionStatusBadgeValue;
   integrity_verified: boolean;
   file_counts: ActionProposalCounts;
   created_at: string;
   updated_at: string;
+}
+
+export interface ActionExecution {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  proposal_id: string;
+  repository_id: string;
+  requested_by_user_id: string | null;
+  requester_email: string | null;
+  approved_payload_sha256: string;
+  idempotency_key: string;
+  status: ActionExecutionStatus;
+  current_stage: ExecutionStage;
+  attempt_count: number;
+  started_at: string | null;
+  completed_at: string | null;
+  failure_code: string | null;
+  failure_message: string | null;
+  github_repository_id: number;
+  github_branch_name: string;
+  target_branch: string;
+  base_commit_sha: string;
+  resulting_tree_sha: string | null;
+  resulting_commit_sha: string | null;
+  created_pull_request_number: number | null;
+  pull_request_url: string | null;
+  remote_verification_json: Record<string, unknown>;
+  last_reconciled_at: string | null;
+  cancelled_by_user_id: string | null;
+  cancelled_at: string | null;
+  cancellation_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ActionExecutionAuditEvent {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  execution_id: string;
+  proposal_id: string;
+  sequence_no: number;
+  event_type: ExecutionAuditEventType;
+  actor_user_id: string | null;
+  actor_email: string | null;
+  previous_status: ActionExecutionStatus | null;
+  new_status: ActionExecutionStatus;
+  previous_stage: ExecutionStage | null;
+  new_stage: ExecutionStage;
+  approved_payload_sha256: string;
+  metadata_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ActionExecutionAuditEventListResponse {
+  items: ActionExecutionAuditEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ActionProposalExecutePayload {
+  expected_payload_sha256?: string | null;
+}
+
+export interface ActionExecutionCancelPayload {
+  reason?: string | null;
+}
+
+export interface ActionExecutionRetryPayload {
+  expected_payload_sha256?: string | null;
 }
 
 export interface ActionProposalDetail extends ActionProposalSummary {
@@ -129,6 +231,7 @@ export interface ActionProposalDetail extends ActionProposalSummary {
   evidence_references: EvidenceReferenceSnapshot[];
   canonical_payload_snapshot: string | null;
   integrity_error: string | null;
+  execution?: ActionExecution | null;
   execution_notice: string;
 }
 

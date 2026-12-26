@@ -1,9 +1,14 @@
 import { apiClient } from "@/services/apiClient";
 import type {
+  ActionExecution,
+  ActionExecutionAuditEventListResponse,
+  ActionExecutionCancelPayload,
+  ActionExecutionRetryPayload,
   ActionProposalCancelPayload,
   ActionProposalCreatePayload,
   ActionProposalDecisionPayload,
   ActionProposalDetail,
+  ActionProposalExecutePayload,
   ActionProposalListResponse,
   ActionProposalMarkStalePayload,
   ProposalAuditEventListResponse,
@@ -162,5 +167,70 @@ export function listProposalAuditEvents(
   return apiClient.get<ProposalAuditEventListResponse>(
     `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/audit-events${query}`,
     { signal },
+  );
+}
+
+export function executeProposal(
+  orgId: string,
+  projectId: string,
+  proposalId: string,
+  payload: ActionProposalExecutePayload,
+  idempotencyKey?: string,
+): Promise<ActionExecution> {
+  return apiClient.post<ActionExecution>(
+    `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/execute`,
+    payload,
+    idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : undefined,
+  );
+}
+
+export function getProposalExecution(
+  orgId: string,
+  projectId: string,
+  proposalId: string,
+  signal?: AbortSignal,
+): Promise<ActionExecution> {
+  return apiClient.get<ActionExecution>(
+    `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/execution`,
+    { signal },
+  );
+}
+
+export function listExecutionAuditEvents(
+  orgId: string,
+  projectId: string,
+  proposalId: string,
+  limit = 100,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<ActionExecutionAuditEventListResponse> {
+  const query = buildQuery({ limit, offset });
+  return apiClient.get<ActionExecutionAuditEventListResponse>(
+    `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/execution/audit-events${query}`,
+    { signal },
+  );
+}
+
+export function cancelProposalExecution(
+  orgId: string,
+  projectId: string,
+  proposalId: string,
+  payload: ActionExecutionCancelPayload = {},
+): Promise<ActionExecution> {
+  return apiClient.post<ActionExecution>(
+    `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/execution/cancel`,
+    payload,
+  );
+}
+
+export function retryProposalExecution(
+  orgId: string,
+  projectId: string,
+  proposalId: string,
+  payload: ActionExecutionRetryPayload = {},
+): Promise<ActionExecution> {
+  return apiClient.post<ActionExecution>(
+    `/api/v1/organizations/${orgId}/projects/${projectId}/proposals/${proposalId}/execution/retry`,
+    payload,
   );
 }

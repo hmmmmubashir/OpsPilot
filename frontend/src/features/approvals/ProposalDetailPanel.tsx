@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ExecutionSection } from "@/features/approvals/ExecutionSection";
 import {
   ProposalActionBadge,
   ProposalStatusBadge,
@@ -206,25 +207,28 @@ export function ProposalDetailPanel({
           </div>
 
           {/* Explicit APPROVED-but-NOT-EXECUTED notice */}
-          {proposal.status === "APPROVED" && (
-            <div
-              role="status"
-              className="flex items-start gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200"
-            >
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
-              <div>
-                <p className="font-semibold">Approved — execution has not occurred.</p>
-                <p className="mt-0.5 text-emerald-200/80">
-                  Bound to exact payload SHA-256{" "}
-                  <span className="font-mono">
-                    {proposal.approved_payload_sha256 ?? proposal.payload_sha256}
-                  </span>
-                  {proposal.reviewer_email ? ` by ${proposal.reviewer_email}` : ""}. External
-                  GitHub writes are disabled in Milestone 1.
-                </p>
+          {proposal.status === "APPROVED" &&
+            !proposal.execution &&
+            proposal.execution_status === "NOT_EXECUTED" && (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
+                <div>
+                  <p className="font-semibold">Approved — execution has not occurred.</p>
+                  <p className="mt-0.5 text-emerald-200/80">
+                    Bound to exact payload SHA-256{" "}
+                    <span className="font-mono">
+                      {proposal.approved_payload_sha256 ?? proposal.payload_sha256}
+                    </span>
+                    {proposal.reviewer_email ? ` by ${proposal.reviewer_email}` : ""}. Controlled
+                    execution requires explicit authorization below and delivers changes via a
+                    dedicated branch and pull request.
+                  </p>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
           {proposal.status === "EXPIRED" && (
             <div className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -541,7 +545,12 @@ export function ProposalDetailPanel({
               )}
 
               {isOwnerOrAdmin &&
-                (proposal.status === "PENDING_APPROVAL" || proposal.status === "APPROVED") && (
+                (proposal.status === "PENDING_APPROVAL" ||
+                  (proposal.status === "APPROVED" &&
+                    proposal.execution_status !== "QUEUED" &&
+                    proposal.execution_status !== "RUNNING" &&
+                    proposal.execution_status !== "SUCCEEDED" &&
+                    proposal.execution_status !== "NEEDS_RECONCILIATION")) && (
                   <Button
                     type="button"
                     variant="secondary"
@@ -563,6 +572,13 @@ export function ProposalDetailPanel({
           </div>
         </CardContent>
       </Card>
+
+      <ExecutionSection
+        orgId={orgId}
+        proposal={proposal}
+        isOwnerOrAdmin={isOwnerOrAdmin}
+        isCreator={isCreator}
+      />
 
       {/* Immutable Audit History */}
       <Card>

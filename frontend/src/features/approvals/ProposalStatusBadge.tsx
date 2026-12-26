@@ -1,5 +1,9 @@
 import { Badge } from "@/components/ui/badge";
-import type { ProposalActionType, ProposalStatus } from "@/types/approval";
+import type {
+  ExecutionStatusBadgeValue,
+  ProposalActionType,
+  ProposalStatus,
+} from "@/types/approval";
 
 const STATUS_META: Record<
   ProposalStatus,
@@ -12,6 +16,19 @@ const STATUS_META: Record<
   EXPIRED: { label: "Expired", variant: "danger" },
   CANCELLED: { label: "Cancelled", variant: "secondary" },
   STALE: { label: "Stale", variant: "warning" },
+};
+
+const EXECUTION_STATUS_META: Record<
+  ExecutionStatusBadgeValue,
+  { label: string; variant: "default" | "secondary" | "success" | "warning" | "danger" | "info" }
+> = {
+  NOT_EXECUTED: { label: "Not Executed", variant: "secondary" },
+  QUEUED: { label: "Execution Queued", variant: "info" },
+  RUNNING: { label: "Executing", variant: "info" },
+  SUCCEEDED: { label: "PR Created", variant: "success" },
+  FAILED: { label: "Execution Failed", variant: "danger" },
+  NEEDS_RECONCILIATION: { label: "Needs Reconciliation", variant: "warning" },
+  CANCELLED: { label: "Execution Cancelled", variant: "secondary" },
 };
 
 const ACTION_LABELS: Record<ProposalActionType, string> = {
@@ -32,4 +49,9 @@ export function ProposalActionBadge({ actionType }: { actionType: ProposalAction
       {ACTION_LABELS[actionType] ?? actionType}
     </Badge>
   );
+}
+
+export function ExecutionStatusBadge({ status }: { status: ExecutionStatusBadgeValue }) {
+  const meta = EXECUTION_STATUS_META[status] ?? { label: status, variant: "default" as const };
+  return <Badge variant={meta.variant}>{meta.label}</Badge>;
 }

@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { CreateProposalDialog } from "@/features/approvals/CreateProposalDialog";
 import { ProposalDetailPanel } from "@/features/approvals/ProposalDetailPanel";
 import {
+  ExecutionStatusBadge,
   ProposalActionBadge,
   ProposalStatusBadge,
 } from "@/features/approvals/ProposalStatusBadge";
@@ -256,7 +257,12 @@ export function ApprovalsPage() {
                     )}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <ProposalStatusBadge status={item.status} />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <ProposalStatusBadge status={item.status} />
+                        {item.execution_status !== "NOT_EXECUTED" && (
+                          <ExecutionStatusBadge status={item.execution_status} />
+                        )}
+                      </div>
                       <ProposalActionBadge actionType={item.action_type} />
                     </div>
                     <p className="mt-2 truncate text-sm font-medium text-[var(--text-primary)]">

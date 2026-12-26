@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MotionConfig } from "framer-motion";
 import { MemoryRouter, useRoutes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -706,5 +706,223 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
       screen.getByText(/Wait for sync to finish before creating or submitting a proposal/i),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create & Submit" })).toBeDisabled();
+  });
+
+  it("supports controlled execution confirmation dialog, cancel queued, PR link on SUCCEEDED, and NEEDS_RECONCILIATION retry", async () => {
+    vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(makeUser("owner", REVIEWER_ID));
+    vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(makeOrgs("owner"));
+
+    const approvedProposal = makeProposalDetail({
+      status: "APPROVED",
+      reviewed_by_user_id: REVIEWER_ID,
+      reviewer_email: "owner@opspilot.local",
+      reviewed_at: "2026-12-24T11:00:00Z",
+      approved_payload_sha256: PAYLOAD_HASH,
+      execution_status: "NOT_EXECUTED",
+      execution: null,
+    });
+
+    const queuedExecution = {
+      id: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+      organization_id: ORG_ID,
+      project_id: PROJ_ID,
+      proposal_id: approvedProposal.id,
+      repository_id: REPO_ID,
+      requested_by_user_id: REVIEWER_ID,
+      requester_email: "owner@opspilot.local",
+      approved_payload_sha256: PAYLOAD_HASH,
+      idempotency_key: "ui-exec-key",
+      status: "QUEUED" as const,
+      current_stage: "QUEUED" as const,
+      attempt_count: 0,
+      started_at: null,
+      completed_at: null,
+      failure_code: null,
+      failure_message: null,
+      github_repository_id: 101,
+      github_branch_name: `opspilot/proposal-${approvedProposal.id}-${PAYLOAD_HASH.slice(0, 12)}`,
+      target_branch: "main",
+      base_commit_sha: "b".repeat(40),
+      resulting_tree_sha: null,
+      resulting_commit_sha: null,
+      created_pull_request_number: null,
+      pull_request_url: null,
+      remote_verification_json: {},
+      last_reconciled_at: null,
+      cancelled_by_user_id: null,
+      cancelled_at: null,
+      cancellation_reason: null,
+      created_at: "2026-12-26T10:00:00Z",
+      updated_at: "2026-12-26T10:00:00Z",
+    };
+
+    const succeededExecution = {
+      ...queuedExecution,
+      status: "SUCCEEDED" as const,
+      current_stage: "COMPLETED" as const,
+      attempt_count: 1,
+      resulting_tree_sha: "d".repeat(40),
+      resulting_commit_sha: "e".repeat(40),
+      created_pull_request_number: 42,
+      pull_request_url: "https://github.com/acme/auth-service/pull/42",
+    };
+
+    const listSpy = vi.spyOn(approvalService, "listOrganizationProposals").mockResolvedValue({
+      items: [approvedProposal],
+      total: 1,
+      limit: 12,
+      offset: 0,
+    });
+    const detailSpy = vi
+      .spyOn(approvalService, "getProposalDetail")
+      .mockResolvedValue(approvedProposal);
+    vi.spyOn(approvalService, "listProposalAuditEvents").mockResolvedValue({
+      items: AUDIT_EVENTS,
+      total: 2,
+      limit: 100,
+      offset: 0,
+    });
+    const execGetSpy = vi
+      .spyOn(approvalService, "getProposalExecution")
+      .mockResolvedValue(queuedExecution);
+    vi.spyOn(approvalService, "listExecutionAuditEvents").mockResolvedValue({
+      items: [
+        {
+          id: "bb000000-0000-0000-0000-000000000001",
+          organization_id: ORG_ID,
+          project_id: PROJ_ID,
+          execution_id: queuedExecution.id,
+          proposal_id: approvedProposal.id,
+          sequence_no: 1,
+          event_type: "EXECUTION_REQUESTED",
+          actor_user_id: REVIEWER_ID,
+          actor_email: "owner@opspilot.local",
+          previous_status: null,
+          new_status: "QUEUED",
+          previous_stage: null,
+          new_stage: "QUEUED",
+          approved_payload_sha256: PAYLOAD_HASH,
+          metadata_json: {},
+          created_at: "2026-12-26T10:00:00Z",
+        },
+      ],
+      total: 1,
+      limit: 100,
+      offset: 0,
+    });
+
+    const executeSpy = vi
+      .spyOn(approvalService, "executeProposal")
+      .mockImplementation(async () => {
+        const updatedDetail = {
+          ...approvedProposal,
+          execution_status: "QUEUED" as const,
+          execution: queuedExecution,
+        };
+        listSpy.mockResolvedValue({
+          items: [updatedDetail],
+          total: 1,
+          limit: 12,
+          offset: 0,
+        });
+        detailSpy.mockResolvedValue(updatedDetail);
+        return queuedExecution;
+      });
+    const cancelSpy = vi
+      .spyOn(approvalService, "cancelProposalExecution")
+      .mockResolvedValue({ ...queuedExecution, status: "CANCELLED" });
+
+    const { unmount } = renderApprovals();
+
+    const execBtn = await screen.findByRole("button", { name: "Execute Approved Proposal" });
+    fireEvent.click(execBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "Confirm Controlled GitHub Execution" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/never pushes directly to main/i),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(PAYLOAD_HASH)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Queue Execution" }));
+
+    await waitFor(() => {
+      expect(executeSpy).toHaveBeenCalledWith(
+        ORG_ID,
+        PROJ_ID,
+        approvedProposal.id,
+        { expected_payload_sha256: PAYLOAD_HASH },
+        expect.stringContaining("ui-exec-"),
+      );
+    });
+
+    // Queued execution shows Cancel Queued Execution control.
+    const cancelExecBtn = await screen.findByRole("button", { name: "Cancel Queued Execution" });
+    fireEvent.click(cancelExecBtn);
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith(
+        ORG_ID,
+        PROJ_ID,
+        approvedProposal.id,
+        expect.objectContaining({ reason: expect.any(String) }),
+      );
+    });
+    unmount();
+
+    // SUCCEEDED execution renders dedicated branch, commit SHA, and PR #42 link.
+    const succeededDetail = {
+      ...approvedProposal,
+      execution_status: "SUCCEEDED" as const,
+      execution: succeededExecution,
+    };
+    listSpy.mockResolvedValue({ items: [succeededDetail], total: 1, limit: 12, offset: 0 });
+    detailSpy.mockResolvedValue(succeededDetail);
+    execGetSpy.mockResolvedValue(succeededExecution);
+
+    const view2 = renderApprovals();
+    expect(
+      await screen.findByText(/Pull Request Created & Remotely Verified/i),
+    ).toBeInTheDocument();
+    const prLink = screen.getByRole("link", { name: /PR #42/i });
+    expect(prLink).toHaveAttribute("href", "https://github.com/acme/auth-service/pull/42");
+    expect(prLink).toHaveAttribute("rel", "noopener noreferrer");
+    view2.unmount();
+
+    // NEEDS_RECONCILIATION renders warning and triggers retryProposalExecution cleanly.
+    const reconcileExecution = {
+      ...queuedExecution,
+      status: "NEEDS_RECONCILIATION" as const,
+      current_stage: "BRANCH_CREATED" as const,
+      attempt_count: 1,
+      resulting_tree_sha: "d".repeat(40),
+      resulting_commit_sha: "e".repeat(40),
+      failure_code: "ambiguous_pr_creation",
+      failure_message: "Network interruption while opening PR.",
+    };
+    const reconcileDetail = {
+      ...approvedProposal,
+      execution_status: "NEEDS_RECONCILIATION" as const,
+      execution: reconcileExecution,
+    };
+    listSpy.mockResolvedValue({ items: [reconcileDetail], total: 1, limit: 12, offset: 0 });
+    detailSpy.mockResolvedValue(reconcileDetail);
+    execGetSpy.mockResolvedValue(reconcileExecution);
+    const retrySpy = vi
+      .spyOn(approvalService, "retryProposalExecution")
+      .mockResolvedValue({ ...reconcileExecution, status: "QUEUED" });
+
+    renderApprovals();
+    expect(
+      await screen.findByText(/Manual Reconciliation or Staged Retry Required/i),
+    ).toBeInTheDocument();
+    const retryBtn = screen.getByRole("button", { name: "Resume & Reconcile" });
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(retrySpy).toHaveBeenCalledWith(ORG_ID, PROJ_ID, approvedProposal.id, {
+        expected_payload_sha256: PAYLOAD_HASH,
+      });
+    });
   });
 });
