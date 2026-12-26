@@ -766,3 +766,495 @@ def test_agent_suite_deterministically_tightens_oversized_evidence_preserving_qu
     assert len(verifier_calls) == 1
     assert "UNIQUE_QUESTION_SENTINEL" in verifier_calls[0].user_prompt
     assert any("context" in w.lower() for w in outcome.warnings)
+
+
+def test_prompts_distinguish_executable_code_from_docstrings_and_number_lines() -> None:
+    """Verify prompts separate executable code from docstrings and format bounded L<n>: lines."""
+    from app.ai.prompts import (
+        ANALYST_SYSTEM_PROMPT,
+        PLANNER_SYSTEM_PROMPT,
+        REPORT_COMPOSER_SYSTEM_PROMPT,
+        VERIFIER_SYSTEM_PROMPT,
+    )
+
+    assert "Never guess or invent unverified file names" in PLANNER_SYSTEM_PROMPT
+    for prompt in (
+        ANALYST_SYSTEM_PROMPT,
+        VERIFIER_SYSTEM_PROMPT,
+        REPORT_COMPOSER_SYSTEM_PROMPT,
+    ):
+        assert "executable" in prompt.lower()
+        assert "docstring" in prompt.lower()
+        assert "[START, END]" in prompt
+
+    assert "concrete numerical" in ANALYST_SYSTEM_PROMPT.lower()
+    assert "concrete arithmetic" in VERIFIER_SYSTEM_PROMPT.lower()
+    assert "strict consistency" in REPORT_COMPOSER_SYSTEM_PROMPT.lower()
+
+    org_id = uuid.uuid4()
+    proj_id = uuid.uuid4()
+    scope = InvestigationScope(organization_id=org_id, project_id=proj_id)
+    catalog = EvidenceCatalog(scope=scope, max_items=5)
+    ev = _make_evidence(
+        org_id=org_id,
+        project_id=proj_id,
+        file_path="main.py",
+        start_line=5,
+        end_line=11,
+        content=(
+            "def calculate_retry_delay(attempt: int) -> int:\n"
+            '    """Calculate exponential retry delay, capped at 30 seconds."""\n'
+            "\n"
+            "    if attempt < 0:\n"
+            '        raise ValueError("Attempt cannot be negative")\n'
+            "\n"
+            "    return BASE_DELAY_SECONDS * (2 ** attempt)"
+        ),
+    )
+    catalog.add_retrieved([ev])
+    formatted = format_evidence_catalog_for_prompt(
+        catalog.to_prompt_dicts(), max_context_chars=2000
+    )
+    assert 'lines="5-11"' in formatted
+    assert "L5: def calculate_retry_delay(attempt: int) -> int:" in formatted
+    assert 'L6:     """Calculate exponential retry delay, capped at 30 seconds."""' in formatted
+    assert "L11:     return BASE_DELAY_SECONDS * (2 ** attempt)" in formatted
+
+
+def test_docstring_vs_implementation_contradiction_and_attempt_4_example_preserved() -> None:
+    """Verify code-vs-docstring/external-doc discrepancies & numerical examples stay supported."""
+    org = Organization(id=uuid.uuid4(), name="Acme", slug="acme", created_at=datetime.now(UTC))
+    proj_id = uuid.uuid4()
+    repo_id = uuid.uuid4()
+    snap_1 = uuid.uuid4()
+
+    ev_fn = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        repository_id=repo_id,
+        snapshot_id=snap_1,
+        commit_sha="029b45cc5411e25d7209845f9741f6b355cd975a",
+        file_path="main.py",
+        start_line=5,
+        end_line=11,
+        content=(
+            "def calculate_retry_delay(attempt: int) -> int:\n"
+            '    """Calculate exponential retry delay, capped at 30 seconds."""\n'
+            "\n"
+            "    if attempt < 0:\n"
+            '        raise ValueError("Attempt cannot be negative")\n'
+            "\n"
+            "    return BASE_DELAY_SECONDS * (2 ** attempt)"
+        ),
+    )
+    ev_const = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        repository_id=repo_id,
+        snapshot_id=snap_1,
+        commit_sha="029b45cc5411e25d7209845f9741f6b355cd975a",
+        file_path="main.py",
+        start_line=1,
+        end_line=2,
+        content="MAX_RETRY_DELAY_SECONDS = 30\nBASE_DELAY_SECONDS = 2",
+    )
+    ev_doc = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        repository_id=repo_id,
+        snapshot_id=snap_1,
+        commit_sha="029b45cc5411e25d7209845f9741f6b355cd975a",
+        file_path="docs/retry-policy.md",
+        start_line=3,
+        end_line=18,
+        content=(
+            "## Exponential Backoff\n"
+            "delay = min(base_delay * 2^attempt, maximum_delay)\n"
+            "- Base delay: 2 seconds\n"
+            "- Maximum delay: 30 seconds"
+        ),
+    )
+
+    stub_retrieval = _StubRetrievalService(
+        lambda **_: RetrievalResult(
+            query="calculate_retry_delay",
+            limit=8,
+            evidence=[ev_fn, ev_const, ev_doc],
+            scope=ResolvedRetrievalScope(
+                organization_id=org.id,
+                project_id=proj_id,
+                repository_id=repo_id,
+                snapshot_id=snap_1,
+                source_scope="all",
+                language=None,
+                path_prefix=None,
+                eligible_versions={},
+                eligible_version_ids=(
+                    ev_fn.document_version_id,
+                    ev_const.document_version_id,
+                    ev_doc.document_version_id,
+                ),
+                selected_snapshots=(
+                    SelectedSnapshotInfo(
+                        repository_id=repo_id,
+                        repository_full_name="hmmmmubashir/opspilot-sandbox-test",
+                        snapshot_id=snap_1,
+                        commit_sha="029b45cc5411e25d7209845f9741f6b355cd975a",
+                        tree_sha="tree_retry",
+                        snapshot_status="complete",
+                        newer_incomplete_exists=False,
+                    ),
+                ),
+                usable_analysis_runs=(),
+                structural_unavailable_repos=(),
+            ),
+            lane_results=[
+                LaneResult(lane="lexical", status=LaneStatus.AVAILABLE.value, candidate_count=3)
+            ],
+            rrf_k=60,
+            embedding_model="nomic-embed-text:v1.5",
+            embedding_model_revision="v1.5",
+            chunker_version="v1",
+            warnings=[],
+            elapsed_ms=4,
+        )
+    )
+
+    fake_llm = FakeLLMProvider(
+        responses_by_agent={
+            "planner": PlannerOutput(
+                problem_summary="Investigate retry delay exceeding 30s policy limit.",
+                search_queries=[
+                    PlannedSearchQuery(
+                        query="calculate_retry_delay MAX_RETRY_DELAY_SECONDS",
+                        rationale="code",
+                    ),
+                ],
+            ),
+            "hypothesis_analyst": AnalystOutput(
+                hypotheses=[
+                    CandidateHypothesis(
+                        hypothesis_id="h1",
+                        title="calculate_retry_delay omits MAX_RETRY_DELAY_SECONDS clamp",
+                        explanation=(
+                            "Executable return computes BASE_DELAY_SECONDS * (2 ** attempt) "
+                            "without min(..., MAX_RETRY_DELAY_SECONDS), contradicting docstring "
+                            "and docs/retry-policy.md. At attempt=4, 2 * (2 ** 4) = 32s > 30s."
+                        ),
+                        observed_facts=[
+                            "main.py L11 returns BASE_DELAY_SECONDS * (2 ** attempt) uncapped",
+                            "main.py L6 docstring states 'capped at 30 seconds'",
+                            "docs/retry-policy.md specifies min() cap at maximum_delay=30s",
+                        ],
+                        inferred_explanations=["Wrap return in min(..., MAX_RETRY_DELAY_SECONDS)."],
+                        cited_evidence=[
+                            EvidenceCitationRef(
+                                evidence_ref="E1", claimed_start_line=5, claimed_end_line=11
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E2", claimed_start_line=1, claimed_end_line=2
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E3", claimed_start_line=3, claimed_end_line=18
+                            ),
+                        ],
+                        confidence=0.96,
+                    )
+                ]
+            ),
+            "evidence_verifier": VerifierOutput(
+                reviews=[
+                    VerifiedHypothesisReview(
+                        hypothesis_id="h1",
+                        title="calculate_retry_delay omits MAX_RETRY_DELAY_SECONDS clamp",
+                        support_status=SupportClassification.SUPPORTED,
+                        critique=(
+                            "Executable L11 lacks a cap while L6 docstring and "
+                            "docs/retry-policy.md specify a 30s cap; attempt=4 gives 32 > 30."
+                        ),
+                        cited_evidence=[
+                            EvidenceCitationRef(
+                                evidence_ref="E1", claimed_start_line=5, claimed_end_line=11
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E2", claimed_start_line=1, claimed_end_line=2
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E3", claimed_start_line=3, claimed_end_line=18
+                            ),
+                        ],
+                        confidence=0.96,
+                    )
+                ],
+                contradictions_detected=[
+                    "main.py L6 docstring claims capped at 30s, contradicting L11 executable code."
+                ],
+                needs_additional_research=False,
+            ),
+            "report_composer": InvestigationReportDraft(
+                executive_summary=(
+                    "`calculate_retry_delay` in `main.py` returns uncapped exponential backoff "
+                    "without clamping to `MAX_RETRY_DELAY_SECONDS = 30`, contradicting both its "
+                    "docstring and `docs/retry-policy.md`. At attempt 4, 32s exceeds the 30s cap."
+                ),
+                findings=[
+                    ReportFindingDraft(
+                        title="Missing maximum delay cap in calculate_retry_delay",
+                        finding_type="verified_finding",
+                        support_status=SupportClassification.SUPPORTED,
+                        severity="high",
+                        confidence_score=0.96,
+                        statement=(
+                            "Executable L11 computes uncapped BASE_DELAY_SECONDS * (2 ** attempt) "
+                            "(yielding 32s at attempt 4 vs documented 30s maximum), contradicting "
+                            "the L6 docstring and `docs/retry-policy.md`."
+                        ),
+                        observed_facts=[
+                            "main.py L1-L2 sets BASE_DELAY_SECONDS=2 and MAX=30",
+                            "main.py L11 returns BASE_DELAY_SECONDS * (2 ** attempt) uncapped",
+                        ],
+                        inferred_explanations=[
+                            "Fix: min(BASE_DELAY_SECONDS * (2 ** attempt), MAX_RETRY_DELAY_SECONDS)"
+                        ],
+                        cited_evidence=[
+                            EvidenceCitationRef(
+                                evidence_ref="E1", claimed_start_line=5, claimed_end_line=11
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E2", claimed_start_line=1, claimed_end_line=2
+                            ),
+                            EvidenceCitationRef(
+                                evidence_ref="E3", claimed_start_line=3, claimed_end_line=18
+                            ),
+                        ],
+                    )
+                ],
+                uncertainties_and_limitations=[],
+            ),
+        }
+    )
+
+    scope = InvestigationScope(
+        organization_id=org.id,
+        project_id=proj_id,
+        repository_id=repo_id,
+        snapshot_id=snap_1,
+    )
+    outcome = run_investigation_graph(
+        question="Why can retry delays exceed 30 seconds?",
+        organization=org,
+        retrieval_service=stub_retrieval,  # type: ignore[arg-type]
+        llm_provider=fake_llm,
+        scope=scope,
+        bounds=InvestigationBounds(max_research_iterations=1, max_retrieval_calls=2),
+    )
+
+    composer_calls = [c for c in fake_llm.recorded_calls if c.agent_name == "report_composer"]
+    assert len(composer_calls) == 1
+    assert "E1:main.py:5-11" in composer_calls[0].user_prompt
+    assert len(outcome.findings) == 1
+    assert outcome.findings[0].support_status == SupportClassification.SUPPORTED
+    assert "32" in outcome.findings[0].statement
+    assert [c.evidence_ref for c in outcome.findings[0].validated_citations] == ["E1", "E2", "E3"]
+    assert (
+        "`1` supported | `0` partially supported | `0` contradicted | `0` unsupported"
+        in outcome.final_report_md
+    )
+    assert "Rejected out-of-range" not in " ".join(outcome.warnings)
+
+
+def test_fabricated_line_42_rejected_and_summary_reconciles_classifications() -> None:
+    """Verify fail-closed rejection of claimed_start_line=42 and summary/type reconciliation."""
+    org = Organization(id=uuid.uuid4(), name="Acme", slug="acme", created_at=datetime.now(UTC))
+    proj_id = uuid.uuid4()
+    ev = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="main.py",
+        start_line=5,
+        end_line=11,
+        content=(
+            "def calculate_retry_delay(attempt: int) -> int:\n"
+            "    return BASE_DELAY_SECONDS * (2 ** attempt)"
+        ),
+    )
+    stub_retrieval = _StubRetrievalService(
+        lambda **_: RetrievalResult(
+            query="calculate_retry_delay",
+            limit=5,
+            evidence=[ev],
+            scope=ResolvedRetrievalScope(
+                organization_id=org.id,
+                project_id=proj_id,
+                repository_id=None,
+                snapshot_id=None,
+                source_scope="all",
+                language=None,
+                path_prefix=None,
+                eligible_versions={},
+                eligible_version_ids=(ev.document_version_id,),
+                selected_snapshots=(),
+                usable_analysis_runs=(),
+                structural_unavailable_repos=(),
+            ),
+            lane_results=[
+                LaneResult(lane="lexical", status=LaneStatus.AVAILABLE.value, candidate_count=1)
+            ],
+            rrf_k=60,
+            embedding_model="nomic-embed-text:v1.5",
+            embedding_model_revision="v1.5",
+            chunker_version="v1",
+            warnings=[],
+            elapsed_ms=2,
+        )
+    )
+    fake_llm = FakeLLMProvider(
+        responses_by_agent={
+            "planner": PlannerOutput(
+                problem_summary="Inspect retry delay.",
+                search_queries=[
+                    PlannedSearchQuery(query="calculate_retry_delay", rationale="locate")
+                ],
+            ),
+            "hypothesis_analyst": AnalystOutput(
+                hypotheses=[
+                    CandidateHypothesis(
+                        hypothesis_id="h1",
+                        title="Uncapped delay",
+                        explanation="Missing clamp.",
+                        cited_evidence=[EvidenceCitationRef(evidence_ref="E1")],
+                    )
+                ]
+            ),
+            "evidence_verifier": VerifierOutput(
+                reviews=[
+                    VerifiedHypothesisReview(
+                        hypothesis_id="h1",
+                        title="Uncapped delay",
+                        support_status=SupportClassification.SUPPORTED,
+                        cited_evidence=[EvidenceCitationRef(evidence_ref="E1")],
+                    )
+                ],
+                needs_additional_research=False,
+            ),
+            "report_composer": InvestigationReportDraft(
+                executive_summary="Initial composer summary assuming all claims verified.",
+                findings=[
+                    ReportFindingDraft(
+                        title="Finding citing fabricated line 42",
+                        finding_type="verified_finding",
+                        support_status=SupportClassification.SUPPORTED,
+                        statement="Uncapped formula at line 42.",
+                        cited_evidence=[
+                            EvidenceCitationRef(evidence_ref="E1", claimed_start_line=42)
+                        ],
+                    ),
+                    ReportFindingDraft(
+                        title="Partial derived remediation",
+                        finding_type="verified_finding",
+                        support_status=SupportClassification.PARTIALLY_SUPPORTED,
+                        statement="Apply min() clamp.",
+                        cited_evidence=[EvidenceCitationRef(evidence_ref="E1")],
+                    ),
+                ],
+            ),
+        }
+    )
+
+    outcome = run_investigation_graph(
+        question="Why does delay exceed 30s?",
+        organization=org,
+        retrieval_service=stub_retrieval,  # type: ignore[arg-type]
+        llm_provider=fake_llm,
+        scope=InvestigationScope(organization_id=org.id, project_id=proj_id),
+        bounds=InvestigationBounds(max_research_iterations=1, max_retrieval_calls=2),
+    )
+
+    assert any(
+        "Rejected out-of-range claimed_start_line=42 for 'E1' (5-11)." in w
+        for w in outcome.warnings
+    )
+    # Finding 1 (partial) sorts before Finding 0 (downgraded to unsupported)
+    assert outcome.findings[0].support_status == SupportClassification.PARTIALLY_SUPPORTED
+    assert outcome.findings[0].finding_type == "hypothesis"
+    assert outcome.findings[1].support_status == SupportClassification.UNSUPPORTED
+    assert outcome.findings[1].finding_type == "hypothesis"
+    assert (
+        "Verification notice: 1 finding(s) were downgraded to 'unsupported'"
+        in outcome.executive_summary
+    )
+    assert (
+        "0` supported | `1` partially supported | `0` contradicted | `1` unsupported"
+        in outcome.final_report_md
+    )
+
+
+def test_fit_prompt_preserves_cited_constants_and_file_diversity_under_trimming() -> None:
+    """Verify tightening preserves cited E4 constants and distinct files before filler docs."""
+    from app.ai.agents.nodes import InvestigationAgentSuite
+
+    org = Organization(id=uuid.uuid4(), name="Acme", slug="acme", created_at=datetime.now(UTC))
+    proj_id = uuid.uuid4()
+    scope = InvestigationScope(organization_id=org.id, project_id=proj_id)
+    llm = FakeLLMProvider(context_window=2048)
+    stub_retrieval = _StubRetrievalService(lambda **_: None)
+    suite = InvestigationAgentSuite(
+        organization=org,
+        retrieval_service=stub_retrieval,  # type: ignore[arg-type]
+        llm_provider=llm,
+        scope=scope,
+        bounds=InvestigationBounds(max_context_chars=8000),
+    )
+
+    ev_doc = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="docs/retry-policy.md",
+        start_line=3,
+        end_line=18,
+        content="delay = min(base_delay * 2^attempt, maximum_delay)\n" * 4,
+    )
+    ev_code = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="main.py",
+        start_line=5,
+        end_line=11,
+        content="def calculate_retry_delay(attempt: int) -> int:\n    return BASE * (2 ** attempt)",
+    )
+    ev_readme_1 = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="README.md",
+        start_line=1,
+        end_line=30,
+        content="Filler overview documentation paragraph line.\n" * 18,
+    )
+    ev_constants = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="main.py",
+        start_line=1,
+        end_line=2,
+        content="MAX_RETRY_DELAY_SECONDS = 30\nBASE_DELAY_SECONDS = 2",
+    )
+    ev_readme_2 = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="README.md",
+        start_line=31,
+        end_line=60,
+        content="Additional verbose README section text.\n" * 18,
+    )
+
+    suite.catalog.add_retrieved([ev_doc, ev_code, ev_readme_1, ev_constants, ev_readme_2])
+    prompt, trimmed = suite._fit_prompt_with_evidence(
+        system_prompt="Verifier sys",
+        prompt_builder=lambda ev_block: f"Q: delay cap?\n{ev_block}",
+        initial_chars=8000,
+        priority_refs={"E1", "E2", "E4"},
+    )
+    assert trimmed is True
+    assert "MAX_RETRY_DELAY_SECONDS = 30" in prompt
+    assert "def calculate_retry_delay" in prompt
+    assert "min(base_delay * 2^attempt, maximum_delay)" in prompt

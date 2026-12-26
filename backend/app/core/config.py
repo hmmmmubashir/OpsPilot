@@ -178,7 +178,7 @@ class Settings(BaseSettings):
     ai_llm_timeout_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
     ai_llm_max_retries: int = Field(default=2, ge=0, le=5)
     ai_llm_temperature: float = Field(default=0.1, ge=0.0, le=1.0)
-    ai_llm_max_output_tokens: int = Field(default=1024, ge=128, le=4096)
+    ai_llm_max_output_tokens: int = Field(default=1280, ge=128, le=4096)
 
     # Bounded agentic investigation defaults (Task 09)
     investigation_max_duration_seconds: float = Field(default=180.0, ge=10.0, le=600.0)
