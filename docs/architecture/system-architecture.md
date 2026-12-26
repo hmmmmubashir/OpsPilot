@@ -38,7 +38,7 @@ OpsPilot is built as a **modular monolith** with a separated React SPA frontend,
 ```
 
 External and local runtime systems connected from backend/workers:
-- **GitHub API** (GitHub App installation discovery, read-only repository metadata/trees/blobs; approval-gated writes planned for Task 10)
+- **GitHub API** (GitHub App installation discovery, read-only repository metadata/trees/blobs; controlled approval-gated branch + Pull Request delivery in Task 10 Milestone 2)
 - **Local Ollama Runtime** (`OllamaEmbeddingProvider` for `nomic-embed-text:v1.5` with optional `FastEmbedOnnxProvider` CPU fallback; `OllamaLLMProvider` for `qwen3:4b-instruct` — zero external paid LLM APIs)
 - **Langfuse** *(Deferred Post-MVP — not currently wired)*
 
@@ -94,10 +94,10 @@ workers/ ──> services/, ai/, integrations/, db/
 4. Celery worker executes the bounded LangGraph state machine (`validate_request` -> `planner` -> `researcher` -> `hypothesis_analyst` -> `evidence_verifier` -> `report_composer`), persisting `investigation_agent_steps`, `investigation_evidence`, `investigation_findings`, and sanitized `investigation_events`.
 5. Frontend renders live stage transitions, retrieved evidence citations (`[E#]`), and structured findings in real time.
 
-### C. Action Proposal & Approval Governance Flow *(Task 10 — Milestones 1–1.4)*
-1. Authorized users (`owner`/`admin`/`member`) create a `DRAFT` `ActionProposal` scoped to a project repository's verified `default_branch` and anchored to the branch's **newest branch-provenanced** `RepositorySnapshot` when `COMPLETE` (`snapshot.branch_name == target_branch`, rejecting legacy `branch_name=NULL` snapshots, newer `INCOMPLETE` sync snapshots via `INCOMPLETE_NEWER`, and active `REPO_SYNC` jobs via `SYNC_INPROGRESS`), edit as needed, and submit (`DRAFT -> PENDING_APPROVAL`) under canonical `Repository -> ActionProposal -> IngestionJob -> RepositorySnapshot` row locking (shared with `REPO_SYNC` triggers, manual retries, and worker claim/recovery/finalization) to re-verify freshness and lock `canonical_payload_snapshot` / `payload_sha256`.
+### C. Action Proposal, Approval & Controlled Execution Flow *(Task 10 — Milestones 1–2)*
+1. Authorized users (`owner`/`admin`/`member`) create a `DRAFT` `ActionProposal` scoped to a project repository's verified `default_branch` and anchored to the branch's **newest branch-provenanced** `RepositorySnapshot` when `COMPLETE` (`snapshot.branch_name == target_branch`, rejecting legacy `branch_name=NULL` snapshots, newer `INCOMPLETE` sync snapshots via `INCOMPLETE_NEWER`, and active `REPO_SYNC` jobs via `SYNC_INPROGRESS`), edit as needed, and submit (`DRAFT -> PENDING_APPROVAL`) under canonical `Repository -> ActionProposal -> ActionExecution -> IngestionJob -> RepositorySnapshot` row locking (shared with `REPO_SYNC` triggers, manual retries, and worker claim/recovery/finalization) to re-verify freshness and lock `canonical_payload_snapshot` / `payload_sha256`.
 2. Organization `owner` or `admin` reviewers (excluding the requester under separation of duties) inspect the diffs, SHA-256 hash, snapshot branch/freshness telemetry, and evidence references in the Approval Centre, and approve or reject bound to `expected_payload_sha256` under `SELECT ... FOR UPDATE` with fail-closed branch-aware staleness and active-sync checks.
-3. Completing either a `COMPLETE` or `INCOMPLETE` repository sync (or default branch drift) invalidates active conflicting proposals to `STALE`, and every insert and status transition is verified at `COMMIT` against trigger-protected `proposal_audit_events`. **External GitHub write execution (`action_logs`) remains disabled pending live pre-write GitHub HEAD/blob verification in a future execution milestone.**
+3. Completing either a `COMPLETE` or `INCOMPLETE` repository sync (or default branch drift) invalidates active non-executed proposals to `STALE`. Once `APPROVED`, an independent `owner`/`admin` requests execution (`POST .../execute`), creating a durable `action_executions` record (`QUEUED`) and `IngestionJob(job_type=action_execute)` dispatched to Celery (`execute_action_task`), which mints an uncached repo-scoped write token, executes read-only live GitHub HEAD/blob preflight checks, creates commits via Git Data API on a deterministic non-default branch, opens a Pull Request with provenance markers, verifies remote branch/commit/tree/PR state (`SUCCEEDED`), and supports cancellation at `QUEUED`, safe staged retry, and `NEEDS_RECONCILIATION` recovery.
 
 ---
 

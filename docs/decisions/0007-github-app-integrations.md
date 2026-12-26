@@ -32,7 +32,8 @@ We disable GitHub's *"Request user authorization (OAuth) during installation"* t
 
 ### 2.3 Ephemeral Installation Tokens & AES-256-GCM Redis Caching
 - No GitHub installation tokens or user OAuth tokens are persisted in PostgreSQL.
-- `GitHubTokenService` mints short-lived read-only installation tokens using the backend RSA private key, encrypts cached tokens in Redis using versioned **AES-256-GCM** (`app/core/crypto.py`) with AAD `org:{organization_id}:integration:{integration_id}`, expires cache entries 5 minutes before GitHub token expiry, uses a safe owner-checked Lua script for Redis lock release, and falls back gracefully to uncached minting if Redis is unavailable.
+- `GitHubTokenService` mints short-lived read-only installation tokens (`contents: read`, `metadata: read`) by default using the backend RSA private key, encrypts cached org-wide read-only tokens in Redis using versioned **AES-256-GCM** (`app/core/crypto.py`) with AAD `org:{organization_id}:integration:{integration_id}`, expires cache entries 5 minutes before GitHub token expiry, uses a safe owner-checked Lua script for Redis lock release, and falls back gracefully to uncached minting if Redis is unavailable.
+- For **Task 10 Milestone 2 controlled execution**, `GitHubTokenService` accepts explicit `repository_ids` and write `permissions` (`contents: write`, `pull_requests: write`, `metadata: read`), bypassing the shared read-only Redis cache whenever scoped write permissions or repository subsets are requested so elevated execution credentials are never cached or shared with sync/discovery flows.
 
 ---
 
