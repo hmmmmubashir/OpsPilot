@@ -31,7 +31,10 @@ from app.integrations.github import (
     GitHubInvalidAppJWTError,
     GitHubNetworkError,
     GitHubPrimaryRateLimitError,
+    GitHubPullRequestAlreadyExistsError,
+    GitHubRefAlreadyExistsError,
     GitHubSecondaryRateLimitError,
+    GitHubUnprocessableEntityError,
     GitHubUpstreamServerError,
     compute_pkce_s256_challenge,
 )
@@ -62,10 +65,14 @@ def ephemeral_rsa_pem() -> tuple[str, str]:
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("utf-8")
-    pub_pem = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
     return priv_pem, pub_pem
 
 
@@ -473,15 +480,21 @@ def test_callback_security_boundaries_and_edge_cases(
         )
         db_session.commit()
         csrf_b = client_b.cookies.get("opspilot_csrf") or ""
-        assert client_b.post(
-            f"/api/v1/organizations/{org_a.id}/integrations/github/authorize",
-            headers={"X-CSRF-Token": csrf_b},
-        ).status_code == 403
+        assert (
+            client_b.post(
+                f"/api/v1/organizations/{org_a.id}/integrations/github/authorize",
+                headers={"X-CSRF-Token": csrf_b},
+            ).status_code
+            == 403
+        )
 
         # Missing CSRF rejected (403)
-        assert client_a.post(
-            f"/api/v1/organizations/{org_a.id}/integrations/github/authorize",
-        ).status_code == 403
+        assert (
+            client_a.post(
+                f"/api/v1/organizations/{org_a.id}/integrations/github/authorize",
+            ).status_code
+            == 403
+        )
 
         # 1. setup_action=request returns pending_approval and creates zero rows
         st1 = parse_qs(
@@ -516,14 +529,24 @@ def test_callback_security_boundaries_and_edge_cases(
         assert "github=error" in cross_cb.headers["location"]
 
         # 3. Expired/missing Stage 1 and Stage 2 states rejected
-        assert "github=error" in client_a.get(
-            "/api/v1/integrations/github/installation-callback",
-            params={"installation_id": "999", "setup_action": "install", "state": "expired-state"},
-        ).headers["location"]
-        assert "github=error" in client_a.get(
-            "/api/v1/integrations/github/oauth-callback",
-            params={"code": "abc", "state": "expired-oauth-state"},
-        ).headers["location"]
+        assert (
+            "github=error"
+            in client_a.get(
+                "/api/v1/integrations/github/installation-callback",
+                params={
+                    "installation_id": "999",
+                    "setup_action": "install",
+                    "state": "expired-state",
+                },
+            ).headers["location"]
+        )
+        assert (
+            "github=error"
+            in client_a.get(
+                "/api/v1/integrations/github/oauth-callback",
+                params={"code": "abc", "state": "expired-oauth-state"},
+            ).headers["location"]
+        )
 
         # 4. Installation 999 absent from user's /user/installations is rejected
         st_unowned = parse_qs(
@@ -789,12 +812,128 @@ def test_upstream_error_classification_and_refresh_does_not_revoke_on_bad_app_jw
 def test_log_redaction_helper_scrubs_oauth_secrets() -> None:
     """Log filter scrubs OAuth query params, verifier, bearer tokens, and PEM keys."""
     line = (
-        'GET /api/v1/integrations/github/oauth-callback?code=secretcode123&state=xyz789 '
-        'Authorization: Bearer ghs_secret999 '
-        '-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----'
+        "GET /api/v1/integrations/github/oauth-callback?code=secretcode123&state=xyz789 "
+        "Authorization: Bearer ghs_secret999 "
+        "-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----"
     )
     clean = redact_sensitive_text(line)
     assert "secretcode123" not in clean
     assert "xyz789" not in clean
     assert "ghs_secret999" not in clean
     assert "BEGIN RSA PRIVATE KEY" not in clean
+
+
+def test_github_422_classification_distinguishes_permissions_refs_prs_and_payloads(
+    ephemeral_rsa_pem: tuple[str, str],
+) -> None:
+    """HTTP 422 maps ungranted token permissions cleanly without swallowing other 422 cases."""
+    priv_pem, _ = ephemeral_rsa_pem
+    settings = _build_github_settings(priv_pem)
+    case = "token_ungranted_message"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if case == "token_ungranted_message":
+            return httpx.Response(
+                422,
+                json={"message": "The permissions requested are not granted to this installation."},
+            )
+        if case == "token_ungranted_errors_array":
+            return httpx.Response(
+                422,
+                json={
+                    "message": "Validation Failed",
+                    "errors": [
+                        {
+                            "resource": "InstallationToken",
+                            "field": "permissions",
+                            "message": "Requested permissions are not granted",
+                        }
+                    ],
+                },
+            )
+        if case == "token_bad_repo_ids":
+            return httpx.Response(
+                422,
+                json={
+                    "message": "Validation Failed",
+                    "errors": [{"resource": "InstallationToken", "field": "repository_ids"}],
+                },
+            )
+        if case == "ref_exists":
+            return httpx.Response(422, json={"message": "Reference already exists"})
+        if case == "pr_exists_in_errors":
+            return httpx.Response(
+                422,
+                json={
+                    "message": "Validation Failed",
+                    "errors": [
+                        {
+                            "resource": "PullRequest",
+                            "code": "custom",
+                            "message": (
+                                "A pull request already exists for acme:opspilot/proposal-1."
+                            ),
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(422, json={"message": "Commit parent SHA is not valid"})
+
+    gh_client = GitHubAppClient(settings=settings, transport=httpx.MockTransport(handler))
+
+    case = "token_ungranted_message"
+    with pytest.raises(GitHubInsufficientPermissionsError):
+        gh_client.mint_installation_token(
+            123,
+            repository_ids=[42],
+            permissions={"contents": "write", "pull_requests": "write", "metadata": "read"},
+        )
+
+    case = "token_ungranted_errors_array"
+    with pytest.raises(GitHubInsufficientPermissionsError):
+        gh_client.mint_installation_token(
+            123,
+            repository_ids=[42],
+            permissions={"contents": "write", "pull_requests": "write", "metadata": "read"},
+        )
+
+    case = "token_bad_repo_ids"
+    with pytest.raises(GitHubUnprocessableEntityError):
+        gh_client.mint_installation_token(
+            123,
+            repository_ids=[999999],
+            permissions={"contents": "write", "pull_requests": "write", "metadata": "read"},
+        )
+
+    case = "ref_exists"
+    with pytest.raises(GitHubRefAlreadyExistsError):
+        gh_client.create_ref(
+            "ghs_tok",
+            owner="acme",
+            repo="app-service",
+            full_ref="refs/heads/opspilot/proposal-1",
+            sha="a" * 40,
+        )
+
+    case = "pr_exists_in_errors"
+    with pytest.raises(GitHubPullRequestAlreadyExistsError):
+        gh_client.create_pull_request(
+            "ghs_tok",
+            owner="acme",
+            repo="app-service",
+            title="Test PR",
+            body="Body",
+            head="opspilot/proposal-1",
+            base="main",
+        )
+
+    case = "other_invalid_payload"
+    with pytest.raises(GitHubUnprocessableEntityError):
+        gh_client.create_commit(
+            "ghs_tok",
+            owner="acme",
+            repo="app-service",
+            message="Msg",
+            tree_sha="b" * 40,
+            parents=["c" * 40],
+        )

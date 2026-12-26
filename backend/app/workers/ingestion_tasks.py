@@ -773,21 +773,29 @@ def execute_action_task(
     settings = get_settings()
     session_factory = get_session_factory()
 
-    redis_client = Redis.from_url(settings.redis_url, decode_responses=False)
+    redis_client: Redis | None = None
     github_client = GitHubAppClient(settings=settings)
-    token_service = GitHubTokenService(
-        settings=settings,
-        redis_client=redis_client,
-        github_client=github_client,
-    )
-    executor = ActionExecutor(
-        session_factory=session_factory,
-        settings=settings,
-        github_client=github_client,
-        token_service=token_service,
-    )
 
     try:
+        redis_client = Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            db=settings.redis_db,
+            decode_responses=False,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        token_service = GitHubTokenService(
+            settings=settings,
+            redis_client=redis_client,
+            github_client=github_client,
+        )
+        executor = ActionExecutor(
+            session_factory=session_factory,
+            settings=settings,
+            github_client=github_client,
+            token_service=token_service,
+        )
         result = executor.execute_action_job(
             org_uuid,
             job_uuid,
@@ -833,5 +841,5 @@ def execute_action_task(
         )
         raise
     finally:
-        redis_client.close()
-        github_client.close()
+        if redis_client is not None:
+            redis_client.close()

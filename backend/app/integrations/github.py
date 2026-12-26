@@ -326,8 +326,33 @@ def _extract_github_message(response: httpx.Response) -> str:
     return ""
 
 
+def _extract_github_error_details(response: httpx.Response) -> str:
+    """Collect top-level message and nested errors strings for accurate 422 classification."""
+    parts: list[str] = []
+    try:
+        payload = response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    msg = payload.get("message")
+    if isinstance(msg, str) and msg:
+        parts.append(msg)
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, dict):
+                for key in ("message", "field", "code", "resource"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+    return " ".join(parts)
+
+
 class GitHubAppClient:
-    """Strictly read-only GitHub App integration client (zero write endpoints)."""
+    """GitHub App integration client for read-only discovery/sync and controlled PR execution."""
 
     def __init__(
         self,
@@ -441,7 +466,7 @@ class GitHubAppClient:
             raise GitHubUpstreamServerError(f"GitHub API returned upstream error status {status}.")
 
         if status == 401:
-            if auth_mode == "app_jwt":
+            if auth_mode in ("app_jwt", "app_jwt_token_mint"):
                 raise GitHubInvalidAppJWTError(
                     "GitHub rejected the App JWT authentication credential."
                 )
@@ -452,7 +477,7 @@ class GitHubAppClient:
             raise GitHubOAuthExchangeError("GitHub rejected the temporary user access token.")
 
         if status == 404:
-            if auth_mode in ("app_jwt", "installation_token"):
+            if auth_mode in ("app_jwt", "app_jwt_token_mint", "installation_token"):
                 raise GitHubInstallationRevokedError(
                     "GitHub App installation was uninstalled or is no longer accessible."
                 )
@@ -497,11 +522,29 @@ class GitHubAppClient:
             )
 
         if status == 422:
-            if "reference already exists" in lowered:
+            details_lower = _extract_github_error_details(response).lower() or lowered
+            if "reference already exists" in details_lower:
                 raise GitHubRefAlreadyExistsError("Target Git reference already exists on GitHub.")
-            if "a pull request already exists" in lowered:
+            if "a pull request already exists" in details_lower:
                 raise GitHubPullRequestAlreadyExistsError(
                     "A pull request already exists for this branch on GitHub."
+                )
+            if (
+                auth_mode == "app_jwt_token_mint"
+                and "permission" in details_lower
+                and any(
+                    phrase in details_lower
+                    for phrase in (
+                        "not granted",
+                        "ungranted",
+                        "not permitted",
+                        "not authorized",
+                        "does not have",
+                    )
+                )
+            ):
+                raise GitHubInsufficientPermissionsError(
+                    "GitHub installation has not been granted the requested permissions."
                 )
             raise GitHubUnprocessableEntityError(
                 f"GitHub rejected request payload: {message or 'unprocessable entity'}."
@@ -659,7 +702,7 @@ class GitHubAppClient:
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
-            auth_mode="app_jwt",
+            auth_mode="app_jwt_token_mint",
             json_body=body,
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("token"), str):
