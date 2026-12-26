@@ -15,12 +15,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import Engine, delete
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import Engine, delete, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.integrations.github import (
-    GITHUB_EXECUTION_WRITE_PERMISSIONS,
     GITHUB_READ_ONLY_PERMISSIONS,
     GitHubAppClient,
     GitHubInstallationMetadata,
@@ -28,11 +27,12 @@ from app.integrations.github import (
     GitHubRepositoryMetadata,
 )
 from app.models.approval import ProposalActionType, ProposalStatus
+from app.models.document import Document
 from app.models.execution import ExecutionStage, ExecutionStatus
 from app.models.integration import Integration, IntegrationProvider, IntegrationStatus
 from app.models.membership import Membership, MembershipRole
 from app.models.organization import Organization
-from app.models.oske import RepositorySnapshotStatus
+from app.models.oske import RepositorySnapshot, RepositorySnapshotFile, RepositorySnapshotStatus
 from app.models.project import Project
 from app.models.repository import Repository, RepositoryIndexStatus
 from app.models.user import User
@@ -48,6 +48,8 @@ from app.schemas.approval import (
 )
 from app.services.approval_service import ApprovalService
 from app.services.execution_service import ActionExecutionService
+from app.services.github_token_service import GitHubTokenService
+from app.services.repository_sync_service import RepositorySyncExecutor, RepositorySyncService
 from app.workers.ingestion_tasks import execute_action_task
 
 LIVE_ENV_FLAG = "OPSPILOT_RUN_LIVE_GITHUB_TESTS"
@@ -177,6 +179,163 @@ def verify_live_disposable_repository(
     return installation_meta, repo_meta
 
 
+class _NoOpCelery:
+    """Stub Celery dispatcher for inline sync/execution harness calls."""
+
+    def send_task(self, *_args: object, **_kwargs: object) -> object:
+        class _Dummy:
+            id = str(uuid.uuid4())
+
+        return _Dummy()
+
+
+def sync_and_verify_disposable_snapshot(
+    *,
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    github_client: GitHubAppClient,
+    token_service: GitHubTokenService,
+    organization: Organization,
+    project_id: uuid.UUID,
+    repository_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    installation_id: int,
+    owner: str,
+    repo_name: str,
+    default_branch: str,
+    proposed_create_paths: list[str] | None = None,
+    force: bool = True,
+) -> tuple[RepositorySnapshot, dict[str, str]]:
+    """Run RepositorySyncExecutor ingestion and verify snapshot completeness and provenance."""
+    with session_factory() as db:
+        sync_svc = RepositorySyncService(
+            db=db,
+            settings=settings,
+            github_client=github_client,
+            token_service=token_service,
+            celery_client=_NoOpCelery(),  # type: ignore[arg-type]
+        )
+        sync_job = sync_svc.trigger_repository_sync(
+            organization,
+            project_id,
+            repository_id,
+            actor_user_id=actor_user_id,
+            force=force,
+        )
+        sync_job_id = sync_job.id
+
+    executor = RepositorySyncExecutor(
+        session_factory=session_factory,
+        settings=settings,
+        github_client=github_client,
+        token_service=token_service,
+    )
+    sync_result = executor.execute_sync_job(
+        organization.id,
+        sync_job_id,
+        queued_via_celery=False,
+    )
+    if (
+        sync_result.outcome not in {"completed", "noop_unchanged"}
+        or sync_result.snapshot_id is None
+        or sync_result.snapshot_status != RepositorySnapshotStatus.COMPLETE.value
+    ):
+        raise LiveGitHubHarnessSafetyError(
+            "Repository synchronization did not produce a COMPLETE snapshot "
+            f"(outcome={sync_result.outcome}, snapshot_status={sync_result.snapshot_status})."
+        )
+
+    read_token = github_client.mint_installation_token(
+        installation_id,
+        permissions=dict(GITHUB_READ_ONLY_PERMISSIONS),
+    )
+    remote_head = github_client.get_branch_head(
+        read_token.token,
+        owner=owner,
+        repo=repo_name,
+        branch=default_branch,
+    )
+    remote_commit = github_client.get_git_commit(
+        read_token.token,
+        owner=owner,
+        repo=repo_name,
+        commit_sha=remote_head.commit_sha,
+    )
+
+    with session_factory() as db:
+        snapshot = OSKERepository(db).get_snapshot_by_id(
+            organization.id,
+            project_id,
+            repository_id,
+            sync_result.snapshot_id,
+        )
+        if snapshot is None or snapshot.status != RepositorySnapshotStatus.COMPLETE.value:
+            raise LiveGitHubHarnessSafetyError(
+                "Persisted snapshot is missing or incomplete after synchronization."
+            )
+        if (
+            snapshot.branch_name != default_branch
+            or snapshot.commit_sha.lower() != remote_head.commit_sha.lower()
+            or snapshot.tree_sha.lower() != remote_head.tree_sha.lower()
+            or remote_commit.tree_sha.lower() != remote_head.tree_sha.lower()
+        ):
+            raise LiveGitHubHarnessSafetyError(
+                "Synced snapshot commit/tree/branch provenance does not match authoritative "
+                "remote HEAD."
+            )
+
+        manifest_rows = db.execute(
+            select(RepositorySnapshotFile, Document.file_path)
+            .join(
+                Document,
+                (Document.organization_id == RepositorySnapshotFile.organization_id)
+                & (Document.project_id == RepositorySnapshotFile.project_id)
+                & (Document.repository_id == RepositorySnapshotFile.repository_id)
+                & (Document.id == RepositorySnapshotFile.document_id),
+            )
+            .where(
+                RepositorySnapshotFile.organization_id == organization.id,
+                RepositorySnapshotFile.project_id == project_id,
+                RepositorySnapshotFile.repository_id == repository_id,
+                RepositorySnapshotFile.snapshot_id == snapshot.id,
+            )
+        ).all()
+        if len(manifest_rows) != snapshot.expected_file_count:
+            raise LiveGitHubHarnessSafetyError(
+                f"Snapshot manifest file count ({len(manifest_rows)}) disagreed with "
+                f"expected_file_count ({snapshot.expected_file_count})."
+            )
+        manifest_map: dict[str, str] = {}
+        for snap_file, doc_path in manifest_rows:
+            if not snap_file.git_blob_sha:
+                raise LiveGitHubHarnessSafetyError(
+                    f"Manifest entry '{snap_file.file_path}' is missing git_blob_sha."
+                )
+            manifest_map[doc_path] = snap_file.git_blob_sha
+
+    if proposed_create_paths:
+        for candidate in proposed_create_paths:
+            if candidate in manifest_map:
+                raise LiveGitHubHarnessSafetyError(
+                    f"Proposed CREATE_FILE path '{candidate}' already exists in repository "
+                    "baseline."
+                )
+            remote_existing = github_client.get_path_content_at_ref(
+                read_token.token,
+                owner=owner,
+                repo=repo_name,
+                path=candidate,
+                ref=snapshot.commit_sha,
+            )
+            if remote_existing is not None:
+                raise LiveGitHubHarnessSafetyError(
+                    f"Proposed CREATE_FILE path '{candidate}' exists remotely at "
+                    f"{snapshot.commit_sha[:12]}."
+                )
+
+    return snapshot, manifest_map
+
+
 pytestmark = pytest.mark.skipif(
     os.getenv(LIVE_ENV_FLAG) != "1",
     reason=(
@@ -184,16 +343,6 @@ pytestmark = pytest.mark.skipif(
         f"(set {LIVE_ENV_FLAG}=1 and {LIVE_REPO_ENV}=<owner>/<disposable-repo> to run)."
     ),
 )
-
-
-class _NoOpCelery:
-    """Stub Celery dispatcher for live worker test without external worker daemon."""
-
-    def send_task(self, *_args: object, **_kwargs: object) -> object:
-        class _Dummy:
-            id = str(uuid.uuid4())
-
-        return _Dummy()
 
 
 def test_live_disposable_github_controlled_pr_execution(db_engine: Engine) -> None:
@@ -296,34 +445,27 @@ def test_live_disposable_github_controlled_pr_execution(db_engine: Engine) -> No
         author_obj, reviewer_obj = author, reviewer
 
     try:
-        write_token = github_client.mint_installation_token(
-            installation_id,
-            repository_ids=[repo_meta.github_repo_id],
-            permissions=dict(GITHUB_EXECUTION_WRITE_PERMISSIONS),
-        )
-        branch_head = github_client.get_branch_head(
-            write_token.token,
+        token_service = GitHubTokenService(settings=settings, github_client=github_client)
+        sandbox_path = f"opspilot_live_validation_{suffix}.md"
+        snap, _manifest = sync_and_verify_disposable_snapshot(
+            session_factory=session_factory,
+            settings=settings,
+            github_client=github_client,
+            token_service=token_service,
+            organization=org,
+            project_id=project_id,
+            repository_id=repo_id,
+            actor_user_id=reviewer_obj.id,
+            installation_id=installation_id,
             owner=repo_meta.owner_name,
-            repo=repo_meta.repo_name,
-            branch=repo_meta.default_branch,
+            repo_name=repo_meta.repo_name,
+            default_branch=repo_meta.default_branch,
+            proposed_create_paths=[sandbox_path],
+            force=True,
         )
 
         with session_factory() as db:
-            snap = OSKERepository(db).record_snapshot_with_manifest(
-                organization_id=org_id,
-                project_id=project_id,
-                repository_id=repo_id,
-                commit_sha=branch_head.commit_sha,
-                tree_sha=branch_head.tree_sha,
-                branch_name=repo_meta.default_branch,
-                status=RepositorySnapshotStatus.COMPLETE,
-                expected_file_count=0,
-                manifest_entries=[],
-            )
-            db.commit()
-
             approval_svc = ApprovalService(db=db, settings=settings)
-            sandbox_path = f"opspilot_live_validation_{suffix}.md"
             proposal = approval_svc.create_draft(
                 organization=org,
                 project_id=project_id,
@@ -335,7 +477,7 @@ def test_live_disposable_github_controlled_pr_execution(db_engine: Engine) -> No
                     title=f"Live validation smoke file ({suffix})",
                     description="Controlled live GitHub execution validation on disposable repo.",
                     target_branch=repo_meta.default_branch,
-                    base_commit_sha=branch_head.commit_sha,
+                    base_commit_sha=snap.commit_sha,
                     file_operations=[
                         ProposedFileOperation(
                             path=sandbox_path,
