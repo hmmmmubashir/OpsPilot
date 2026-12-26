@@ -24,6 +24,7 @@ from app.models.approval import (
     ProposalStatus,
 )
 from app.models.execution import ActionExecution
+from app.models.investigation import InvestigationFinding
 from app.models.membership import MembershipRole
 from app.schemas.approval import (
     ActionProposalCancelRequest,
@@ -39,6 +40,7 @@ from app.schemas.approval import (
     EvidenceReferenceSnapshot,
     ProposalAuditEventListResponse,
     ProposalAuditEventResponse,
+    ProposalFindingSummary,
     ProposedFileOperation,
     PullRequestProposalSpec,
 )
@@ -95,10 +97,17 @@ def _to_proposal_response(
     user_map: dict[uuid.UUID, tuple[str, str | None]],
     baseline_map: dict[uuid.UUID, ProposalBaselineContext] | None = None,
     execution_map: dict[uuid.UUID, ActionExecution] | None = None,
+    investigation_map: dict[uuid.UUID, tuple[str, str]] | None = None,
 ) -> ActionProposalResponse:
     integrity = verify_proposal_payload_integrity(proposal)
     baseline = (baseline_map or {}).get(proposal.id, ProposalBaselineContext())
     execution = (execution_map or {}).get(proposal.id)
+    inv_info = (
+        (investigation_map or {}).get(proposal.source_investigation_id)
+        if proposal.source_investigation_id is not None
+        else None
+    )
+    raw_finding_ids = (proposal.payload_json or {}).get("finding_ids") or []
     req_user = (
         user_map.get(proposal.requested_by_user_id)
         if proposal.requested_by_user_id is not None
@@ -119,6 +128,9 @@ def _to_proposal_response(
         requester_email=req_user[0] if req_user else None,
         requester_full_name=req_user[1] if req_user else None,
         source_investigation_id=proposal.source_investigation_id,
+        source_investigation_question=inv_info[0] if inv_info else None,
+        source_investigation_status=inv_info[1] if inv_info else None,
+        linked_findings_count=len(raw_finding_ids),
         source_snapshot_id=proposal.source_snapshot_id,
         source_snapshot_branch=baseline.source_snapshot_branch,
         source_snapshot_status=baseline.source_snapshot_status,
@@ -163,6 +175,8 @@ def _to_proposal_detail_response(
     baseline_map: dict[uuid.UUID, ProposalBaselineContext] | None = None,
     execution_map: dict[uuid.UUID, ActionExecution] | None = None,
     execution_user_map: dict[uuid.UUID, str] | None = None,
+    investigation_map: dict[uuid.UUID, tuple[str, str]] | None = None,
+    finding_map: dict[tuple[uuid.UUID, uuid.UUID], InvestigationFinding] | None = None,
 ) -> ActionProposalDetailResponse:
     base = _to_proposal_response(
         proposal,
@@ -170,6 +184,7 @@ def _to_proposal_detail_response(
         user_map=user_map,
         baseline_map=baseline_map,
         execution_map=execution_map,
+        investigation_map=investigation_map,
     )
     integrity = verify_proposal_payload_integrity(proposal)
     raw = proposal.payload_json or {}
@@ -180,6 +195,19 @@ def _to_proposal_detail_response(
         else None
     )
     findings = [uuid.UUID(str(fid)) for fid in raw.get("finding_ids", [])]
+    linked_findings: list[ProposalFindingSummary] = []
+    if proposal.source_investigation_id is not None and finding_map:
+        for fid in findings:
+            f_row = finding_map.get((proposal.source_investigation_id, fid))
+            if f_row is not None:
+                linked_findings.append(
+                    ProposalFindingSummary(
+                        id=f_row.id,
+                        title=f_row.title,
+                        support_status=f_row.support_status,
+                        finding_type=f_row.finding_type,
+                    )
+                )
     evidence = [
         EvidenceReferenceSnapshot.model_validate(item)
         for item in raw.get("evidence_references", [])
@@ -195,6 +223,7 @@ def _to_proposal_detail_response(
         file_operations=ops,
         pull_request=pr,
         finding_ids=findings,
+        linked_findings=linked_findings,
         evidence_references=evidence,
         canonical_payload_snapshot=proposal.canonical_payload_snapshot,
         integrity_error=integrity.reason,
@@ -218,6 +247,11 @@ def _load_proposal_detail_response(
         organization_id=ctx.organization.id,
         proposals=[loaded],
     )
+    investigation_map, finding_map = service.get_provenance_maps(
+        organization_id=ctx.organization.id,
+        proposals=[loaded],
+        include_findings=True,
+    )
     return _to_proposal_detail_response(
         loaded,
         repo_map=repo_map,
@@ -225,6 +259,8 @@ def _load_proposal_detail_response(
         baseline_map=baseline_map,
         execution_map=execution_map,
         execution_user_map=execution_user_map,
+        investigation_map=investigation_map,
+        finding_map=finding_map,
     )
 
 
@@ -281,6 +317,7 @@ def list_organization_proposals(
     service: Annotated[ApprovalService, Depends(get_approval_service)],
     project_id: uuid.UUID | None = None,
     repository_id: uuid.UUID | None = None,
+    source_investigation_id: uuid.UUID | None = None,
     proposal_status: Annotated[ProposalStatus | None, Query(alias="status")] = None,
     action_type: ProposalActionType | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -292,6 +329,7 @@ def list_organization_proposals(
             organization=ctx.organization,
             project_id=project_id,
             repository_id=repository_id,
+            source_investigation_id=source_investigation_id,
             status=proposal_status,
             action_type=action_type,
             limit=limit,
@@ -304,6 +342,11 @@ def list_organization_proposals(
         organization_id=ctx.organization.id,
         proposals=items,
     )
+    investigation_map, _ = service.get_provenance_maps(
+        organization_id=ctx.organization.id,
+        proposals=items,
+        include_findings=False,
+    )
     return ActionProposalListResponse(
         items=[
             _to_proposal_response(
@@ -312,6 +355,7 @@ def list_organization_proposals(
                 user_map=user_map,
                 baseline_map=baseline_map,
                 execution_map=execution_map,
+                investigation_map=investigation_map,
             )
             for item in items
         ],
@@ -331,6 +375,7 @@ def list_project_proposals(
     ctx: Annotated[OrgAccessContext, Depends(get_org_context)],
     service: Annotated[ApprovalService, Depends(get_approval_service)],
     repository_id: uuid.UUID | None = None,
+    source_investigation_id: uuid.UUID | None = None,
     proposal_status: Annotated[ProposalStatus | None, Query(alias="status")] = None,
     action_type: ProposalActionType | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -342,6 +387,7 @@ def list_project_proposals(
             organization=ctx.organization,
             project_id=project_id,
             repository_id=repository_id,
+            source_investigation_id=source_investigation_id,
             status=proposal_status,
             action_type=action_type,
             limit=limit,
@@ -354,6 +400,11 @@ def list_project_proposals(
         organization_id=ctx.organization.id,
         proposals=items,
     )
+    investigation_map, _ = service.get_provenance_maps(
+        organization_id=ctx.organization.id,
+        proposals=items,
+        include_findings=False,
+    )
     return ActionProposalListResponse(
         items=[
             _to_proposal_response(
@@ -362,6 +413,7 @@ def list_project_proposals(
                 user_map=user_map,
                 baseline_map=baseline_map,
                 execution_map=execution_map,
+                investigation_map=investigation_map,
             )
             for item in items
         ],

@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
@@ -47,6 +47,7 @@ from app.models.execution import (
 )
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.integration import IntegrationStatus
+from app.models.investigation import InvestigationFinding
 from app.models.oske import RepositorySnapshotStatus
 from app.models.repository import Repository
 from app.repositories.approval_repository import ApprovalRepository
@@ -159,6 +160,7 @@ class _ExecutionPlan:
     resulting_tree_sha: str | None
     resulting_commit_sha: str | None
     created_pull_request_number: int | None
+    finding_summaries: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -652,6 +654,30 @@ class ActionExecutor:
                 for item in raw_payload.get("evidence_references", [])
                 if isinstance(item, dict)
             ]
+            finding_summaries: list[dict[str, str]] = []
+            raw_finding_ids = [
+                uuid.UUID(str(fid)) for fid in (raw_payload.get("finding_ids") or [])
+            ]
+            if proposal.source_investigation_id is not None and raw_finding_ids:
+                finding_rows = db.scalars(
+                    select(InvestigationFinding)
+                    .where(
+                        InvestigationFinding.organization_id == organization_id,
+                        InvestigationFinding.project_id == execution.project_id,
+                        InvestigationFinding.investigation_id == proposal.source_investigation_id,
+                        InvestigationFinding.id.in_(raw_finding_ids),
+                    )
+                    .order_by(InvestigationFinding.finding_order.asc())
+                ).all()
+                finding_summaries = [
+                    {
+                        "id": str(f.id),
+                        "title": f.title,
+                        "support_status": f.support_status,
+                        "finding_type": f.finding_type,
+                    }
+                    for f in finding_rows
+                ]
 
             plan = _ExecutionPlan(
                 organization_id=organization_id,
@@ -677,6 +703,7 @@ class ActionExecutor:
                 file_operations=ops,
                 pull_request_spec=pr_spec,
                 evidence_refs=ev_refs,
+                finding_summaries=finding_summaries,
                 current_stage=new_stage,
                 resulting_tree_sha=execution.resulting_tree_sha,
                 resulting_commit_sha=execution.resulting_commit_sha,
@@ -1520,16 +1547,34 @@ class ActionExecutor:
             )
             for op in plan.file_operations
         ]
-        ev_lines = [
-            f"- `{ev.get('citation_label') or 'EVIDENCE'}`: `{ev.get('file_path') or 'doc'}`"
-            for ev in plan.evidence_refs
+        ev_lines: list[str] = []
+        for ev in plan.evidence_refs:
+            ref = str(ev.get("evidence_ref") or ev.get("citation_label") or "EVIDENCE").strip()
+            file_path = str(ev.get("file_path") or "doc").strip()
+            start_line = ev.get("start_line")
+            end_line = ev.get("end_line")
+            location = (
+                f"{file_path}:{start_line}-{end_line}"
+                if start_line is not None and end_line is not None
+                else file_path
+            )
+            commit_sha = ev.get("commit_sha")
+            commit_note = f" @ `{str(commit_sha)[:8]}`" if commit_sha else ""
+            ev_lines.append(f"- `[{ref}]` `{location}`{commit_note}")
+
+        finding_lines = [
+            f"- `{item['support_status']}` {item['title']} (`{item['finding_type']}`)"
+            for item in plan.finding_summaries
         ]
+
         sections = [
             intro,
             "",
             "### Approved File Operations",
             *op_lines,
         ]
+        if finding_lines:
+            sections.extend(["", "### Linked Investigation Findings", *finding_lines])
         if ev_lines:
             sections.extend(["", "### Supporting Evidence", *ev_lines])
         sections.extend(

@@ -24,6 +24,7 @@ from app.models.approval import (
 from app.models.document import Document, DocumentVersion
 from app.models.execution import ActionExecution, ExecutionStatus
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
+from app.models.investigation import InvestigationFinding, InvestigationStatus
 from app.models.membership import MembershipRole
 from app.models.organization import Organization
 from app.models.oske import RepositorySnapshot, RepositorySnapshotFile, RepositorySnapshotStatus
@@ -400,9 +401,26 @@ class ApprovalService:
         )
         if investigation is None:
             raise ApprovalNotFoundError("Referenced source investigation not found.")
+        if investigation.status not in {
+            InvestigationStatus.COMPLETED.value,
+            InvestigationStatus.PARTIAL.value,
+        }:
+            raise ApprovalValidationError(
+                "Referenced source investigation must have status 'completed' or 'partial' "
+                f"(got '{investigation.status}')."
+            )
         if investigation.repository_id is not None and investigation.repository_id != repository_id:
             raise ApprovalValidationError(
                 "Referenced investigation is scoped to a different repository."
+            )
+        if (
+            investigation.repository_id is not None
+            and source_snapshot_id is not None
+            and investigation.snapshot_id is not None
+            and investigation.snapshot_id != source_snapshot_id
+        ):
+            raise ApprovalConflictError(
+                "Referenced investigation is pinned to a different repository snapshot."
             )
 
         finding_map = {item.id: item for item in investigation.findings}
@@ -421,9 +439,24 @@ class ApprovalService:
         ev_by_id = {ev.id: ev for ev in investigation.evidence_items}
         ev_by_ref = {ev.evidence_ref.upper(): ev for ev in investigation.evidence_items}
         for ref in op_evidence_refs:
-            if ref not in ev_by_ref:
+            ref_ev = ev_by_ref.get(ref)
+            if ref_ev is None:
                 raise ApprovalValidationError(
                     f"File operation evidence_ref '{ref}' does not exist in investigation."
+                )
+            if ref_ev.repository_id is not None and ref_ev.repository_id != repository_id:
+                raise ApprovalValidationError(
+                    f"File operation evidence_ref '{ref_ev.evidence_ref}' belongs to a different "
+                    "repository."
+                )
+            if (
+                source_snapshot_id is not None
+                and ref_ev.repository_snapshot_id is not None
+                and ref_ev.repository_snapshot_id != source_snapshot_id
+            ):
+                raise ApprovalConflictError(
+                    f"File operation evidence_ref '{ref_ev.evidence_ref}' belongs to a different "
+                    "repository snapshot."
                 )
 
         resolved_evidence: list[EvidenceReferenceSnapshot] = []
@@ -1898,6 +1931,7 @@ class ApprovalService:
         organization: Organization,
         project_id: uuid.UUID | None = None,
         repository_id: uuid.UUID | None = None,
+        source_investigation_id: uuid.UUID | None = None,
         status: ProposalStatus | None = None,
         action_type: ProposalActionType | None = None,
         limit: int = 20,
@@ -1922,6 +1956,7 @@ class ApprovalService:
             organization_id=organization.id,
             project_id=project_id,
             repository_id=repository_id,
+            source_investigation_id=source_investigation_id,
             status=status,
             action_type=action_type,
             limit=limit,
@@ -2010,6 +2045,23 @@ class ApprovalService:
                 user_ids.add(ex.cancelled_by_user_id)
         user_map = exec_repo.get_user_email_map(user_ids)
         return exec_map, user_map
+
+    def get_provenance_maps(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        proposals: list[ActionProposal],
+        include_findings: bool = False,
+    ) -> tuple[
+        dict[uuid.UUID, tuple[str, str]],
+        dict[tuple[uuid.UUID, uuid.UUID], InvestigationFinding],
+    ]:
+        """Batch-load derived Investigation summaries and InvestigationFinding display rows."""
+        return self._approvals.get_provenance_context_maps(
+            organization_id=organization_id,
+            proposals=proposals,
+            include_findings=include_findings,
+        )
 
 
 def invalidate_superseded_proposals_best_effort(

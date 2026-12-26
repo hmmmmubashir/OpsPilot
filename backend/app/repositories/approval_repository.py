@@ -16,6 +16,7 @@ from app.models.approval import (
     ProposalIdempotencyRecord,
     ProposalStatus,
 )
+from app.models.investigation import Investigation, InvestigationFinding
 from app.models.repository import Repository
 from app.models.user import User
 
@@ -70,6 +71,7 @@ class ApprovalRepository:
         organization_id: uuid.UUID,
         project_id: uuid.UUID | None = None,
         repository_id: uuid.UUID | None = None,
+        source_investigation_id: uuid.UUID | None = None,
         status: ProposalStatus | None = None,
         action_type: ProposalActionType | None = None,
         limit: int = 20,
@@ -81,6 +83,8 @@ class ApprovalRepository:
             conditions.append(ActionProposal.project_id == project_id)
         if repository_id is not None:
             conditions.append(ActionProposal.repository_id == repository_id)
+        if source_investigation_id is not None:
+            conditions.append(ActionProposal.source_investigation_id == source_investigation_id)
         if status is not None:
             conditions.append(ActionProposal.status == status.value)
         if action_type is not None:
@@ -163,6 +167,55 @@ class ApprovalRepository:
             user_map = {row[0]: (row[1], row[2]) for row in user_rows}
 
         return repo_map, user_map
+
+    def get_provenance_context_maps(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        proposals: list[ActionProposal],
+        include_findings: bool = False,
+    ) -> tuple[
+        dict[uuid.UUID, tuple[str, str]],
+        dict[tuple[uuid.UUID, uuid.UUID], InvestigationFinding],
+    ]:
+        """Batch-resolve source Investigation summaries and linked InvestigationFinding rows."""
+        inv_ids = {
+            p.source_investigation_id for p in proposals if p.source_investigation_id is not None
+        }
+        investigation_map: dict[uuid.UUID, tuple[str, str]] = {}
+        finding_map: dict[tuple[uuid.UUID, uuid.UUID], InvestigationFinding] = {}
+        if not inv_ids:
+            return investigation_map, finding_map
+
+        inv_rows = self._db.execute(
+            select(Investigation.id, Investigation.question, Investigation.status).where(
+                Investigation.organization_id == organization_id,
+                Investigation.id.in_(inv_ids),
+            )
+        ).all()
+        investigation_map = {row[0]: (row[1], row[2]) for row in inv_rows}
+
+        if include_findings:
+            finding_ids: set[uuid.UUID] = set()
+            for p in proposals:
+                for raw_fid in (p.payload_json or {}).get("finding_ids") or []:
+                    try:
+                        finding_ids.add(uuid.UUID(str(raw_fid)))
+                    except (ValueError, TypeError):
+                        continue
+            if finding_ids:
+                findings = self._db.scalars(
+                    select(InvestigationFinding)
+                    .where(
+                        InvestigationFinding.organization_id == organization_id,
+                        InvestigationFinding.investigation_id.in_(inv_ids),
+                        InvestigationFinding.id.in_(finding_ids),
+                    )
+                    .order_by(InvestigationFinding.finding_order.asc())
+                ).all()
+                finding_map = {(f.investigation_id, f.id): f for f in findings}
+
+        return investigation_map, finding_map
 
     def next_audit_sequence_no(self, proposal_id: uuid.UUID) -> int:
         """Compute next strictly monotonic audit sequence number for a locked proposal."""

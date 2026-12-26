@@ -113,7 +113,7 @@ class ActionProposal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
                 "investigations.id",
             ],
             name="fk_action_proposals_org_proj_investigation",
-            ondelete="SET NULL (source_investigation_id)",
+            ondelete="NO ACTION",
         ),
         ForeignKeyConstraint(
             ["organization_id", "project_id", "repository_id", "source_snapshot_id"],
@@ -191,6 +191,12 @@ class ActionProposal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "organization_id",
             "repository_id",
             "status",
+        ),
+        Index(
+            "ix_action_proposals_org_proj_inv",
+            "organization_id",
+            "project_id",
+            "source_investigation_id",
         ),
     )
 

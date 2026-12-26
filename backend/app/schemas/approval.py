@@ -239,6 +239,17 @@ class ActionProposalMarkStaleRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=1000)
 
 
+class ProposalFindingSummary(BaseModel):
+    """Derived read-only summary of a linked InvestigationFinding (never hashed)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    title: str
+    support_status: str
+    finding_type: str
+
+
 class ActionProposalCountsResponse(BaseModel):
     """Summary counts of proposed file modifications for review queues."""
 
@@ -262,6 +273,9 @@ class ActionProposalResponse(BaseModel):
     requester_email: str | None = None
     requester_full_name: str | None = None
     source_investigation_id: uuid.UUID | None = None
+    source_investigation_question: str | None = None
+    source_investigation_status: str | None = None
+    linked_findings_count: int = 0
     source_snapshot_id: uuid.UUID | None = None
     source_snapshot_branch: str | None = None
     source_snapshot_status: str | None = None
@@ -405,6 +419,7 @@ class ActionProposalDetailResponse(ActionProposalResponse):
     file_operations: list[ProposedFileOperation]
     pull_request: PullRequestProposalSpec | None = None
     finding_ids: list[uuid.UUID] = Field(default_factory=list)
+    linked_findings: list[ProposalFindingSummary] = Field(default_factory=list)
     evidence_references: list[EvidenceReferenceSnapshot] = Field(default_factory=list)
     canonical_payload_snapshot: str | None = None
     integrity_error: str | None = None
