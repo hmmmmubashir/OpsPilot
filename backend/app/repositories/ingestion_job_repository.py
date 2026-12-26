@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
+from app.models.approval import ActionProposal
 from app.models.document import Document, DocumentStatus
 from app.models.execution import (
     ActionExecution,
@@ -31,6 +32,26 @@ from app.models.repository import Repository, RepositoryIndexStatus
 def _utcnow() -> datetime:
     """Return timezone-aware UTC timestamp."""
     return datetime.now(UTC)
+
+
+def execution_has_ambiguous_remote_state(
+    stage: ExecutionStage,
+    execution: ActionExecution | None = None,
+) -> bool:
+    """Return True if remote GitHub side effects may exist at or beyond this checkpoint."""
+    if stage in {
+        ExecutionStage.BRANCH_OBJECTS_CREATED,
+        ExecutionStage.BRANCH_CREATED,
+        ExecutionStage.PULL_REQUEST_CREATED,
+        ExecutionStage.REMOTE_VERIFIED,
+    }:
+        return True
+    if execution is not None and (
+        execution.resulting_commit_sha is not None
+        or execution.created_pull_request_number is not None
+    ):
+        return True
+    return False
 
 
 class IngestionJobRepository:
@@ -983,6 +1004,7 @@ class IngestionJobRepository:
         failed = 0
         mutated = False
         for jid, jtype, org_id, proj_id, repo_id, exec_id in stale_candidates:
+            locked_exec: ActionExecution | None = None
             if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
                 # Canonical lock order: Repository -> ActionProposal -> IngestionJob -> Snapshot.
                 locked_repo = self._db.scalar(
@@ -997,31 +1019,14 @@ class IngestionJobRepository:
                 if locked_repo is None:
                     continue
             elif jtype == IngestionJobType.ACTION_EXECUTE.value:
-                # Lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
-                if repo_id is not None:
-                    locked_repo = self._db.scalar(
-                        select(Repository)
-                        .where(
-                            Repository.organization_id == org_id,
-                            Repository.project_id == proj_id,
-                            Repository.id == repo_id,
-                        )
-                        .with_for_update(skip_locked=True)
-                    )
-                    if locked_repo is None:
-                        continue
-                if exec_id is not None:
-                    locked_exec = self._db.scalar(
-                        select(ActionExecution)
-                        .where(
-                            ActionExecution.organization_id == org_id,
-                            ActionExecution.project_id == proj_id,
-                            ActionExecution.id == exec_id,
-                        )
-                        .with_for_update(skip_locked=True)
-                    )
-                    if locked_exec is None:
-                        continue
+                acquired, locked_exec = self._lock_action_execution_aggregate_skip_locked(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    repository_id=repo_id,
+                    execution_id=exec_id,
+                )
+                if not acquired:
+                    continue
 
             job = self._db.scalar(
                 select(IngestionJob)
@@ -1041,6 +1046,35 @@ class IngestionJobRepository:
                 continue
 
             mutated = True
+            if (
+                job.job_type == IngestionJobType.ACTION_EXECUTE.value
+                and locked_exec is not None
+                and locked_exec.status
+                in {
+                    ExecutionStatus.CANCELLED.value,
+                    ExecutionStatus.SUCCEEDED.value,
+                    ExecutionStatus.FAILED.value,
+                    ExecutionStatus.NEEDS_RECONCILIATION.value,
+                }
+            ):
+                if locked_exec.status == ExecutionStatus.CANCELLED.value:
+                    job.status = IngestionJobStatus.CANCELLED.value
+                elif locked_exec.status == ExecutionStatus.SUCCEEDED.value:
+                    job.status = IngestionJobStatus.COMPLETED.value
+                else:
+                    job.status = IngestionJobStatus.FAILED.value
+                    job.error_code = locked_exec.failure_code or "stale_job_recovered"
+                    job.error_message = (
+                        locked_exec.failure_message
+                        or "Execution reached terminal state before stale-job recovery."
+                    )
+                    failed += 1
+                job.completed_at = current_time
+                job.last_heartbeat_at = current_time
+                job.dispatch_claimed_by = None
+                job.dispatch_claim_expires_at = None
+                continue
+
             if job.attempt_count < job.max_attempts:
                 job.status = IngestionJobStatus.QUEUED.value
                 job.dispatched_at = None
@@ -1088,6 +1122,7 @@ class IngestionJobRepository:
                         error_message=(
                             "Worker heartbeat timed out; execution requeued for recovery."
                         ),
+                        locked_execution=locked_exec,
                     )
                 requeued += 1
             else:
@@ -1098,6 +1133,7 @@ class IngestionJobRepository:
                     error_message=(
                         "Ingestion job exceeded maximum retry attempts after worker timeout."
                     ),
+                    locked_execution=locked_exec,
                 )
                 failed += 1
 
@@ -1120,6 +1156,7 @@ class IngestionJobRepository:
             .limit(limit)
         ).all()
         for jid, jtype, org_id, proj_id, repo_id, exec_id in exhausted_candidates:
+            locked_exec = None
             if jtype == IngestionJobType.REPO_SYNC.value and repo_id is not None:
                 locked_repo = self._db.scalar(
                     select(Repository)
@@ -1133,30 +1170,14 @@ class IngestionJobRepository:
                 if locked_repo is None:
                     continue
             elif jtype == IngestionJobType.ACTION_EXECUTE.value:
-                if repo_id is not None:
-                    locked_repo = self._db.scalar(
-                        select(Repository)
-                        .where(
-                            Repository.organization_id == org_id,
-                            Repository.project_id == proj_id,
-                            Repository.id == repo_id,
-                        )
-                        .with_for_update(skip_locked=True)
-                    )
-                    if locked_repo is None:
-                        continue
-                if exec_id is not None:
-                    locked_exec = self._db.scalar(
-                        select(ActionExecution)
-                        .where(
-                            ActionExecution.organization_id == org_id,
-                            ActionExecution.project_id == proj_id,
-                            ActionExecution.id == exec_id,
-                        )
-                        .with_for_update(skip_locked=True)
-                    )
-                    if locked_exec is None:
-                        continue
+                acquired, locked_exec = self._lock_action_execution_aggregate_skip_locked(
+                    organization_id=org_id,
+                    project_id=proj_id,
+                    repository_id=repo_id,
+                    execution_id=exec_id,
+                )
+                if not acquired:
+                    continue
 
             job = self._db.scalar(
                 select(IngestionJob)
@@ -1176,12 +1197,70 @@ class IngestionJobRepository:
                 now=current_time,
                 error_code=job.error_code or "retry_exhausted",
                 error_message=job.error_message or "Ingestion job exhausted retry budget.",
+                locked_execution=locked_exec,
             )
             failed += 1
 
         if mutated:
             self._db.flush()
         return requeued, failed
+
+    def _lock_action_execution_aggregate_skip_locked(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID | None,
+        repository_id: uuid.UUID | None,
+        execution_id: uuid.UUID | None,
+    ) -> tuple[bool, ActionExecution | None]:
+        """Acquire Repository -> ActionProposal -> ActionExecution locks with SKIP LOCKED."""
+        proposal_id: uuid.UUID | None = None
+        if execution_id is not None:
+            proposal_id = self._db.scalar(
+                select(ActionExecution.proposal_id).where(
+                    ActionExecution.organization_id == organization_id,
+                    ActionExecution.id == execution_id,
+                )
+            )
+
+        if repository_id is not None and project_id is not None:
+            locked_repo = self._db.scalar(
+                select(Repository)
+                .where(
+                    Repository.organization_id == organization_id,
+                    Repository.project_id == project_id,
+                    Repository.id == repository_id,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if locked_repo is None:
+                return False, None
+
+        if proposal_id is not None and project_id is not None:
+            locked_proposal = self._db.scalar(
+                select(ActionProposal)
+                .where(
+                    ActionProposal.organization_id == organization_id,
+                    ActionProposal.project_id == project_id,
+                    ActionProposal.id == proposal_id,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if locked_proposal is None:
+                return False, None
+
+        locked_exec: ActionExecution | None = None
+        if execution_id is not None:
+            stmt = select(ActionExecution).where(
+                ActionExecution.organization_id == organization_id,
+                ActionExecution.id == execution_id,
+            )
+            if project_id is not None:
+                stmt = stmt.where(ActionExecution.project_id == project_id)
+            locked_exec = self._db.scalar(stmt.with_for_update(skip_locked=True))
+            if locked_exec is None:
+                return False, None
+        return True, locked_exec
 
     def transition_action_execution_for_retry(
         self,
@@ -1193,16 +1272,21 @@ class IngestionJobRepository:
         error_message: str,
         actor_user_id: uuid.UUID | None = None,
         metadata_json: dict[str, object] | None = None,
+        locked_execution: ActionExecution | None = None,
     ) -> ActionExecution | None:
         """Record an automatic retry on a RUNNING ActionExecution preserving current_stage."""
         from app.repositories.execution_repository import ExecutionRepository
 
         exec_repo = ExecutionRepository(self._db)
-        execution = exec_repo.get_by_id(
-            organization_id,
-            project_id,
-            execution_id,
-            for_update=True,
+        execution = (
+            locked_execution
+            if locked_execution is not None
+            else exec_repo.get_by_id(
+                organization_id,
+                project_id,
+                execution_id,
+                for_update=True,
+            )
         )
         if execution is None or execution.status != ExecutionStatus.RUNNING.value:
             return execution
@@ -1235,17 +1319,23 @@ class IngestionJobRepository:
         now: datetime | None = None,
         actor_user_id: uuid.UUID | None = None,
         metadata_json: dict[str, object] | None = None,
+        locked_execution: ActionExecution | None = None,
+        remote_absent_confirmed: bool = False,
     ) -> ActionExecution | None:
         """Mark an ActionExecution FAILED or NEEDS_RECONCILIATION based on remote side effects."""
         from app.repositories.execution_repository import ExecutionRepository
 
         current_time = now or _utcnow()
         exec_repo = ExecutionRepository(self._db)
-        execution = exec_repo.get_by_id(
-            organization_id,
-            project_id,
-            execution_id,
-            for_update=True,
+        execution = (
+            locked_execution
+            if locked_execution is not None
+            else exec_repo.get_by_id(
+                organization_id,
+                project_id,
+                execution_id,
+                for_update=True,
+            )
         )
         if execution is None or execution.status not in {
             ExecutionStatus.QUEUED.value,
@@ -1255,11 +1345,11 @@ class IngestionJobRepository:
 
         prev_status = ExecutionStatus(execution.status)
         stage = ExecutionStage(execution.current_stage)
-        remote_mutated = stage in {
-            ExecutionStage.BRANCH_CREATED,
-            ExecutionStage.PULL_REQUEST_CREATED,
-            ExecutionStage.REMOTE_VERIFIED,
-        }
+        remote_mutated = (
+            False
+            if remote_absent_confirmed
+            else execution_has_ambiguous_remote_state(stage, execution)
+        )
         target_status = (
             ExecutionStatus.NEEDS_RECONCILIATION if remote_mutated else ExecutionStatus.FAILED
         )
@@ -1292,6 +1382,7 @@ class IngestionJobRepository:
         now: datetime,
         error_code: str,
         error_message: str,
+        locked_execution: ActionExecution | None = None,
     ) -> None:
         """Transition an exhausted job and its parent indexing/processing target to failed."""
         job.status = IngestionJobStatus.FAILED.value
@@ -1373,4 +1464,5 @@ class IngestionJobRepository:
                 error_code=error_code,
                 error_message=error_message,
                 now=now,
+                locked_execution=locked_execution,
             )

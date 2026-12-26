@@ -45,13 +45,16 @@ from app.models.execution import (
     ExecutionStage,
     ExecutionStatus,
 )
-from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
+from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.integration import IntegrationStatus
 from app.models.oske import RepositorySnapshotStatus
 from app.models.repository import Repository
 from app.repositories.approval_repository import ApprovalRepository
 from app.repositories.execution_repository import ExecutionRepository
-from app.repositories.ingestion_job_repository import IngestionJobRepository
+from app.repositories.ingestion_job_repository import (
+    IngestionJobRepository,
+    execution_has_ambiguous_remote_state,
+)
 from app.repositories.integration_repository import IntegrationRepository
 from app.repositories.oske_repository import OSKERepository
 from app.repositories.repository_repository import RepositoryRepository
@@ -64,6 +67,24 @@ logger = logging.getLogger(__name__)
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _T = TypeVar("_T")
+
+_STAGE_ORDER: dict[ExecutionStage, int] = {
+    ExecutionStage.PREFLIGHT: 0,
+    ExecutionStage.BRANCH_OBJECTS_CREATED: 1,
+    ExecutionStage.BRANCH_CREATED: 2,
+    ExecutionStage.PULL_REQUEST_CREATED: 3,
+    ExecutionStage.REMOTE_VERIFIED: 4,
+    ExecutionStage.COMPLETED: 5,
+}
+
+_TERMINAL_EXECUTION_STATUSES: frozenset[str] = frozenset(
+    {
+        ExecutionStatus.SUCCEEDED.value,
+        ExecutionStatus.FAILED.value,
+        ExecutionStatus.CANCELLED.value,
+        ExecutionStatus.NEEDS_RECONCILIATION.value,
+    }
+)
 
 
 class RetryableExecutionTaskError(Exception):
@@ -84,6 +105,7 @@ class ExecutionPreflightError(Exception):
         *,
         mark_proposal_stale: bool = False,
         needs_reconciliation: bool = False,
+        remote_absent_confirmed: bool = False,
         retryable: bool = False,
         retry_after_seconds: int = 15,
     ) -> None:
@@ -92,6 +114,7 @@ class ExecutionPreflightError(Exception):
         self.message = message
         self.mark_proposal_stale = mark_proposal_stale
         self.needs_reconciliation = needs_reconciliation
+        self.remote_absent_confirmed = remote_absent_confirmed
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
 
@@ -290,10 +313,7 @@ class ActionExecutor:
         try:
             self._verify_installation_and_repo(plan)
 
-            if plan.current_stage in {
-                ExecutionStage.PREFLIGHT,
-                ExecutionStage.BRANCH_OBJECTS_CREATED,
-            }:
+            if plan.current_stage == ExecutionStage.PREFLIGHT:
                 live_state = self._verify_live_base_and_file_baselines(plan)
                 self._verify_still_approved_before_writes(plan)
                 tree_sha, commit_sha = self._ensure_branch_objects_created(
@@ -305,6 +325,8 @@ class ActionExecutor:
                     commit_sha=commit_sha,
                     tree_sha=tree_sha,
                 )
+            elif plan.current_stage == ExecutionStage.BRANCH_OBJECTS_CREATED:
+                tree_sha, commit_sha = self._resume_from_branch_objects_created(plan)
             else:
                 if not plan.resulting_tree_sha or not plan.resulting_commit_sha:
                     raise ExecutionPreflightError(
@@ -494,17 +516,25 @@ class ActionExecutor:
                     error_code="retry_exhausted",
                     error_message="Execution job exhausted maximum retry budget.",
                     now=now,
+                    locked_execution=execution,
                 )
                 db.commit()
+                final_status = updated_exec.status if updated_exec else ExecutionStatus.FAILED.value
                 return (
-                    "failed",
+                    (
+                        "needs_reconciliation"
+                        if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                        else "failed"
+                    ),
                     ActionExecutionResult(
-                        outcome="failed",
+                        outcome=(
+                            "needs_reconciliation"
+                            if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                            else "failed"
+                        ),
                         job_id=job_id,
                         execution_id=execution.id,
-                        status=updated_exec.status
-                        if updated_exec
-                        else ExecutionStatus.FAILED.value,
+                        status=final_status,
                         error_code="retry_exhausted",
                     ),
                     None,
@@ -547,13 +577,22 @@ class ActionExecutor:
                     error_code=code,
                     error_message=msg,
                     now=now,
+                    locked_execution=execution,
                 )
                 db.commit()
                 final_status = updated_exec.status if updated_exec else ExecutionStatus.FAILED.value
                 return (
-                    "failed",
+                    (
+                        "needs_reconciliation"
+                        if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                        else "failed"
+                    ),
                     ActionExecutionResult(
-                        outcome="failed",
+                        outcome=(
+                            "needs_reconciliation"
+                            if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                            else "failed"
+                        ),
                         job_id=job_id,
                         execution_id=execution.id,
                         status=final_status,
@@ -1032,6 +1071,95 @@ class ActionExecutor:
         lines.append("Governance: AI-proposed, human-approved OpsPilot execution")
         return "\n".join(lines)
 
+    def _resume_from_branch_objects_created(self, plan: _ExecutionPlan) -> tuple[str, str]:
+        """Resume BRANCH_OBJECTS_CREATED by inspecting remote ref before checking base drift."""
+        assert self._github_client is not None
+        client = self._github_client
+        if not plan.resulting_tree_sha or not plan.resulting_commit_sha:
+            raise ExecutionPreflightError(
+                "missing_remote_commit_metadata",
+                "Execution reached BRANCH_OBJECTS_CREATED without persisted tree or commit SHA.",
+                needs_reconciliation=True,
+            )
+
+        def _inspect_objects_and_ref(token: str) -> tuple[GitHubGitCommit, Any]:
+            try:
+                existing_commit = client.get_git_commit(
+                    token,
+                    owner=plan.owner_name,
+                    repo=plan.repo_name,
+                    commit_sha=plan.resulting_commit_sha,  # type: ignore[arg-type]
+                )
+            except GitHubAPIError as exc:
+                raise ExecutionPreflightError(
+                    "reconcile_commit_missing",
+                    "Previously recorded execution commit could not be verified on GitHub.",
+                    needs_reconciliation=True,
+                ) from exc
+            if (
+                existing_commit.tree_sha.lower() != plan.resulting_tree_sha.lower()  # type: ignore[union-attr]
+                or plan.base_commit_sha.lower() not in [p.lower() for p in existing_commit.parents]
+            ):
+                raise ExecutionPreflightError(
+                    "reconcile_commit_missing",
+                    "Previously recorded execution commit does not match approved base/tree.",
+                    needs_reconciliation=True,
+                )
+            existing_ref = client.get_ref(
+                token,
+                owner=plan.owner_name,
+                repo=plan.repo_name,
+                ref_path=f"heads/{plan.github_branch_name}",
+            )
+            return existing_commit, existing_ref
+
+        try:
+            existing_commit, existing_ref = self._with_fresh_token(plan, _inspect_objects_and_ref)
+        except GitHubNetworkError as exc:
+            raise ExecutionPreflightError(
+                "ambiguous_branch_creation",
+                "Network failure verifying resumed execution branch; reconciliation required.",
+                needs_reconciliation=True,
+            ) from exc
+
+        if existing_ref is not None:
+            if existing_ref.sha.lower() == existing_commit.sha.lower():
+                self._record_stage_advance(
+                    plan=plan,
+                    new_stage=ExecutionStage.BRANCH_CREATED,
+                    resulting_tree_sha=existing_commit.tree_sha,
+                    resulting_commit_sha=existing_commit.sha,
+                    metadata={
+                        "github_branch_name": plan.github_branch_name,
+                        "commit_sha": existing_commit.sha,
+                        "reused_existing_ref": True,
+                    },
+                )
+                self._verify_still_approved_before_writes(plan)
+                return existing_commit.tree_sha, existing_commit.sha
+            raise ExecutionPreflightError(
+                "branch_collision",
+                f"Deterministic branch '{plan.github_branch_name}' already exists on GitHub "
+                f"at {existing_ref.sha[:12]} instead of {existing_commit.sha[:12]}.",
+                needs_reconciliation=True,
+            )
+
+        # Remote branch absent: verify live target branch & file baselines before creating the ref.
+        try:
+            _ = self._verify_live_base_and_file_baselines(plan)
+            self._verify_still_approved_before_writes(plan)
+        except ExecutionPreflightError as exc:
+            if not exc.retryable and not exc.needs_reconciliation:
+                exc.remote_absent_confirmed = True
+            raise
+
+        self._ensure_branch_created(
+            plan=plan,
+            commit_sha=existing_commit.sha,
+            tree_sha=existing_commit.tree_sha,
+        )
+        return existing_commit.tree_sha, existing_commit.sha
+
     def _ensure_branch_objects_created(
         self,
         *,
@@ -1215,6 +1343,81 @@ class ActionExecutor:
             },
         )
 
+    def _lock_execution_aggregate(
+        self,
+        db: Session,
+        *,
+        plan: _ExecutionPlan,
+    ) -> tuple[
+        Repository | None,
+        ActionProposal | None,
+        ActionExecution | None,
+        IngestionJob | None,
+    ]:
+        """Acquire locks: Repository -> ActionProposal -> ActionExecution -> IngestionJob."""
+        repo = RepositoryRepository(db).get_by_project_and_id(
+            plan.organization_id,
+            plan.project_id,
+            plan.repository_id,
+            for_update=True,
+        )
+        proposal = ApprovalRepository(db).get_by_id(
+            plan.organization_id,
+            plan.project_id,
+            plan.proposal_id,
+            for_update=True,
+        )
+        execution = ExecutionRepository(db).get_by_id(
+            plan.organization_id,
+            plan.project_id,
+            plan.execution_id,
+            for_update=True,
+        )
+        job = IngestionJobRepository(db).get_by_id_for_update(plan.organization_id, plan.job_id)
+        return repo, proposal, execution, job
+
+    def _sync_job_to_terminal_execution(
+        self,
+        *,
+        jobs: IngestionJobRepository,
+        plan: _ExecutionPlan,
+        execution: ActionExecution,
+        job: IngestionJob | None,
+        now: datetime,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        if job is None or job.status not in {
+            IngestionJobStatus.QUEUED.value,
+            IngestionJobStatus.RUNNING.value,
+        }:
+            return
+        if execution.status == ExecutionStatus.CANCELLED.value:
+            jobs.mark_terminal(
+                plan.organization_id,
+                plan.job_id,
+                status=IngestionJobStatus.CANCELLED,
+                error_code=error_code,
+                error_message="Execution cancelled.",
+                completed_at=now,
+            )
+        elif execution.status == ExecutionStatus.SUCCEEDED.value:
+            jobs.mark_terminal(
+                plan.organization_id,
+                plan.job_id,
+                status=IngestionJobStatus.COMPLETED,
+                completed_at=now,
+            )
+        else:
+            jobs.mark_terminal(
+                plan.organization_id,
+                plan.job_id,
+                status=IngestionJobStatus.FAILED,
+                error_code=execution.failure_code or error_code,
+                error_message=execution.failure_message or error_message,
+                completed_at=now,
+            )
+
     def _record_stage_advance(
         self,
         *,
@@ -1224,21 +1427,43 @@ class ActionExecutor:
         resulting_commit_sha: str | None = None,
         created_pull_request_number: int | None = None,
         pull_request_url: str | None = None,
+        remote_verification_json: dict[str, Any] | None = None,
+        last_reconciled_at: datetime | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         now = _utcnow()
         with self._session_factory() as db:
-            jobs = IngestionJobRepository(db)
             exec_repo = ExecutionRepository(db)
-            execution = exec_repo.get_by_id(
-                plan.organization_id,
-                plan.project_id,
-                plan.execution_id,
-                for_update=True,
-            )
+            _, _, execution, job = self._lock_execution_aggregate(db, plan=plan)
             if execution is None:
-                return
+                db.rollback()
+                raise ExecutionPreflightError(
+                    "missing_execution",
+                    "Execution record missing while recording stage transition.",
+                    needs_reconciliation=execution_has_ambiguous_remote_state(new_stage),
+                )
+            if execution.status != ExecutionStatus.RUNNING.value:
+                db.rollback()
+                raise ExecutionPreflightError(
+                    "execution_state_changed_concurrently",
+                    f"Execution entered '{execution.status}' while worker reached "
+                    f"'{new_stage.value}'.",
+                    needs_reconciliation=(
+                        execution.status != ExecutionStatus.CANCELLED.value
+                        and execution_has_ambiguous_remote_state(new_stage, execution)
+                    ),
+                )
+
             prev_stage = ExecutionStage(execution.current_stage)
+            if _STAGE_ORDER[new_stage] < _STAGE_ORDER[prev_stage]:
+                db.rollback()
+                raise ExecutionPreflightError(
+                    "stage_regression_blocked",
+                    f"Refused backward stage transition from '{prev_stage.value}' "
+                    f"to '{new_stage.value}'.",
+                    needs_reconciliation=True,
+                )
+
             if resulting_tree_sha is not None and execution.resulting_tree_sha is None:
                 execution.resulting_tree_sha = resulting_tree_sha
             if resulting_commit_sha is not None and execution.resulting_commit_sha is None:
@@ -1250,6 +1475,10 @@ class ActionExecutor:
                 execution.created_pull_request_number = created_pull_request_number
             if pull_request_url is not None and execution.pull_request_url is None:
                 execution.pull_request_url = pull_request_url
+            if remote_verification_json is not None:
+                execution.remote_verification_json = remote_verification_json
+            if last_reconciled_at is not None:
+                execution.last_reconciled_at = last_reconciled_at
 
             if prev_stage != new_stage:
                 execution.current_stage = new_stage.value
@@ -1264,8 +1493,7 @@ class ActionExecutor:
                     metadata=metadata or {},
                 )
 
-            job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
-            if job is not None:
+            if job is not None and job.status == IngestionJobStatus.RUNNING.value:
                 job.last_heartbeat_at = now
             db.commit()
 
@@ -1609,38 +1837,16 @@ class ActionExecutor:
             ) from exc
 
         now = _utcnow()
-        with self._session_factory() as db:
-            jobs = IngestionJobRepository(db)
-            exec_repo = ExecutionRepository(db)
-            execution = exec_repo.get_by_id(
-                plan.organization_id,
-                plan.project_id,
-                plan.execution_id,
-                for_update=True,
-            )
-            if execution is not None:
-                prev_stage = ExecutionStage(execution.current_stage)
-                execution.remote_verification_json = verification
-                execution.last_reconciled_at = now
-                if prev_stage != ExecutionStage.REMOTE_VERIFIED:
-                    execution.current_stage = ExecutionStage.REMOTE_VERIFIED.value
-                    exec_repo.append_audit_event(
-                        execution=execution,
-                        event_type=ExecutionAuditEventType.STAGE_ADVANCED,
-                        actor_user_id=None,
-                        previous_status=ExecutionStatus(execution.status),
-                        new_status=ExecutionStatus(execution.status),
-                        previous_stage=prev_stage,
-                        new_stage=ExecutionStage.REMOTE_VERIFIED,
-                        metadata={
-                            "pull_request_number": pr.number,
-                            "commit_sha": commit_sha,
-                        },
-                    )
-                job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
-                if job is not None:
-                    job.last_heartbeat_at = now
-                db.commit()
+        self._record_stage_advance(
+            plan=plan,
+            new_stage=ExecutionStage.REMOTE_VERIFIED,
+            remote_verification_json=verification,
+            last_reconciled_at=now,
+            metadata={
+                "pull_request_number": pr.number,
+                "commit_sha": commit_sha,
+            },
+        )
         return verification
 
     def _mark_execution_completed_succeeded(
@@ -1654,20 +1860,43 @@ class ActionExecutor:
         with self._session_factory() as db:
             jobs = IngestionJobRepository(db)
             exec_repo = ExecutionRepository(db)
-            repositories = RepositoryRepository(db)
-            approvals = ApprovalRepository(db)
+            _, _, execution, job = self._lock_execution_aggregate(db, plan=plan)
 
-            # Canonical lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
-            _ = repositories.get_by_project_and_id(
-                plan.organization_id, plan.project_id, plan.repository_id, for_update=True
-            )
-            _ = approvals.get_by_id(
-                plan.organization_id, plan.project_id, plan.proposal_id, for_update=True
-            )
-            execution = exec_repo.get_by_id(
-                plan.organization_id, plan.project_id, plan.execution_id, for_update=True
-            )
-            job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
+            if execution is None:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="ignored",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status="missing_execution",
+                )
+
+            if execution.status in _TERMINAL_EXECUTION_STATUSES:
+                self._sync_job_to_terminal_execution(
+                    jobs=jobs,
+                    plan=plan,
+                    execution=execution,
+                    job=job,
+                    now=now,
+                    error_code="execution_already_terminal",
+                    error_message="Execution entered terminal state before completion.",
+                )
+                db.commit()
+                outcome = (
+                    "succeeded"
+                    if execution.status == ExecutionStatus.SUCCEEDED.value
+                    else (
+                        "cancelled"
+                        if execution.status == ExecutionStatus.CANCELLED.value
+                        else "already_terminal"
+                    )
+                )
+                return ActionExecutionResult(
+                    outcome=outcome,
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                )
 
             if job is not None and job.status in {
                 IngestionJobStatus.QUEUED.value,
@@ -1682,31 +1911,30 @@ class ActionExecutor:
                     completed_at=now,
                 )
 
-            if execution is not None and execution.status != ExecutionStatus.SUCCEEDED.value:
-                prev_status = ExecutionStatus(execution.status)
-                prev_stage = ExecutionStage(execution.current_stage)
-                execution.status = ExecutionStatus.SUCCEEDED.value
-                execution.current_stage = ExecutionStage.COMPLETED.value
-                execution.failure_code = None
-                execution.failure_message = None
-                execution.completed_at = now
-                execution.last_reconciled_at = now
-                execution.created_pull_request_number = pr.number
-                execution.pull_request_url = pr.html_url
-                execution.remote_verification_json = verification_payload
-                exec_repo.append_audit_event(
-                    execution=execution,
-                    event_type=ExecutionAuditEventType.EXECUTION_SUCCEEDED,
-                    actor_user_id=None,
-                    previous_status=prev_status,
-                    new_status=ExecutionStatus.SUCCEEDED,
-                    previous_stage=prev_stage,
-                    new_stage=ExecutionStage.COMPLETED,
-                    metadata={
-                        "pull_request_number": pr.number,
-                        "pull_request_url": pr.html_url,
-                    },
-                )
+            prev_status = ExecutionStatus(execution.status)
+            prev_stage = ExecutionStage(execution.current_stage)
+            execution.status = ExecutionStatus.SUCCEEDED.value
+            execution.current_stage = ExecutionStage.COMPLETED.value
+            execution.failure_code = None
+            execution.failure_message = None
+            execution.completed_at = now
+            execution.last_reconciled_at = now
+            execution.created_pull_request_number = pr.number
+            execution.pull_request_url = pr.html_url
+            execution.remote_verification_json = verification_payload
+            exec_repo.append_audit_event(
+                execution=execution,
+                event_type=ExecutionAuditEventType.EXECUTION_SUCCEEDED,
+                actor_user_id=None,
+                previous_status=prev_status,
+                new_status=ExecutionStatus.SUCCEEDED,
+                previous_stage=prev_stage,
+                new_stage=ExecutionStage.COMPLETED,
+                metadata={
+                    "pull_request_number": pr.number,
+                    "pull_request_url": pr.html_url,
+                },
+            )
             db.commit()
             return ActionExecutionResult(
                 outcome="succeeded",
@@ -1724,8 +1952,107 @@ class ActionExecutor:
         now = _utcnow()
         with self._session_factory() as db:
             jobs = IngestionJobRepository(db)
-            job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
-            if job is not None and job.attempt_count < job.max_attempts:
+            _, _, execution, job = self._lock_execution_aggregate(db, plan=plan)
+
+            if execution is None:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="ignored",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status="missing_execution",
+                    error_code=error.code,
+                )
+
+            if execution.status in _TERMINAL_EXECUTION_STATUSES:
+                self._sync_job_to_terminal_execution(
+                    jobs=jobs,
+                    plan=plan,
+                    execution=execution,
+                    job=job,
+                    now=now,
+                    error_code=error.code,
+                    error_message=error.message,
+                )
+                db.commit()
+                return ActionExecutionResult(
+                    outcome=(
+                        "cancelled"
+                        if execution.status == ExecutionStatus.CANCELLED.value
+                        else "already_terminal"
+                    ),
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
+
+            if job is None:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="ignored",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
+
+            if job.status == IngestionJobStatus.FAILED.value:
+                updated = jobs.transition_action_execution_on_failure_or_exhaustion(
+                    organization_id=plan.organization_id,
+                    project_id=plan.project_id,
+                    execution_id=plan.execution_id,
+                    error_code=job.error_code or error.code,
+                    error_message=job.error_message or error.message,
+                    now=now,
+                    locked_execution=execution,
+                    remote_absent_confirmed=error.remote_absent_confirmed,
+                )
+                db.commit()
+                final_status = updated.status if updated else execution.status
+                return ActionExecutionResult(
+                    outcome=(
+                        "needs_reconciliation"
+                        if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                        else "failed"
+                    ),
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=final_status,
+                    error_code=error.code,
+                )
+
+            if job.status == IngestionJobStatus.QUEUED.value:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="already_requeued",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
+
+            if job.status == IngestionJobStatus.CANCELLED.value:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="cancelled",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
+
+            if job.status == IngestionJobStatus.COMPLETED.value:
+                db.rollback()
+                return ActionExecutionResult(
+                    outcome="already_terminal",
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
+
+            if job.attempt_count < job.max_attempts:
                 jobs.schedule_retry(
                     plan.organization_id,
                     plan.job_id,
@@ -1741,6 +2068,7 @@ class ActionExecutor:
                     execution_id=plan.execution_id,
                     error_code=error.code,
                     error_message=error.message,
+                    locked_execution=execution,
                 )
                 db.commit()
                 raise RetryableExecutionTaskError(
@@ -1748,15 +2076,14 @@ class ActionExecutor:
                     delay_seconds=error.retry_after_seconds,
                 )
 
-            if job is not None:
-                jobs.mark_terminal(
-                    plan.organization_id,
-                    plan.job_id,
-                    status=IngestionJobStatus.FAILED,
-                    error_code=error.code,
-                    error_message=error.message,
-                    completed_at=now,
-                )
+            jobs.mark_terminal(
+                plan.organization_id,
+                plan.job_id,
+                status=IngestionJobStatus.FAILED,
+                error_code=error.code,
+                error_message=error.message,
+                completed_at=now,
+            )
             updated = jobs.transition_action_execution_on_failure_or_exhaustion(
                 organization_id=plan.organization_id,
                 project_id=plan.project_id,
@@ -1764,13 +2091,20 @@ class ActionExecutor:
                 error_code=error.code,
                 error_message=error.message,
                 now=now,
+                locked_execution=execution,
+                remote_absent_confirmed=error.remote_absent_confirmed,
             )
             db.commit()
+            final_status = updated.status if updated else ExecutionStatus.FAILED.value
             return ActionExecutionResult(
-                outcome="failed",
+                outcome=(
+                    "needs_reconciliation"
+                    if final_status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                    else "failed"
+                ),
                 job_id=plan.job_id,
                 execution_id=plan.execution_id,
-                status=updated.status if updated else ExecutionStatus.FAILED.value,
+                status=final_status,
                 error_code=error.code,
             )
 
@@ -1784,29 +2118,37 @@ class ActionExecutor:
         with self._session_factory() as db:
             jobs = IngestionJobRepository(db)
             approvals = ApprovalRepository(db)
-            repositories = RepositoryRepository(db)
             exec_repo = ExecutionRepository(db)
 
             # Canonical lock order: Repository -> ActionProposal -> ActionExecution -> IngestionJob.
-            _ = repositories.get_by_project_and_id(
-                plan.organization_id,
-                plan.project_id,
-                plan.repository_id,
-                for_update=True,
-            )
-            proposal = approvals.get_by_id(
-                plan.organization_id,
-                plan.project_id,
-                plan.proposal_id,
-                for_update=True,
-            )
-            execution = exec_repo.get_by_id(
-                plan.organization_id,
-                plan.project_id,
-                plan.execution_id,
-                for_update=True,
-            )
-            job = jobs.get_by_id_for_update(plan.organization_id, plan.job_id)
+            _, proposal, execution, job = self._lock_execution_aggregate(db, plan=plan)
+
+            if execution is not None and execution.status in _TERMINAL_EXECUTION_STATUSES:
+                self._sync_job_to_terminal_execution(
+                    jobs=jobs,
+                    plan=plan,
+                    execution=execution,
+                    job=job,
+                    now=now,
+                    error_code=error.code,
+                    error_message=error.message,
+                )
+                db.commit()
+                return ActionExecutionResult(
+                    outcome=(
+                        "cancelled"
+                        if execution.status == ExecutionStatus.CANCELLED.value
+                        else (
+                            "needs_reconciliation"
+                            if execution.status == ExecutionStatus.NEEDS_RECONCILIATION.value
+                            else "already_terminal"
+                        )
+                    ),
+                    job_id=plan.job_id,
+                    execution_id=plan.execution_id,
+                    status=execution.status,
+                    error_code=error.code,
+                )
 
             if job is not None and job.status in {
                 IngestionJobStatus.QUEUED.value,
@@ -1828,11 +2170,10 @@ class ActionExecutor:
             }:
                 prev_status = ExecutionStatus(execution.status)
                 prev_stage = ExecutionStage(execution.current_stage)
-                use_reconcile = error.needs_reconciliation or prev_stage in {
-                    ExecutionStage.BRANCH_CREATED,
-                    ExecutionStage.PULL_REQUEST_CREATED,
-                    ExecutionStage.REMOTE_VERIFIED,
-                }
+                use_reconcile = error.needs_reconciliation or (
+                    not error.remote_absent_confirmed
+                    and execution_has_ambiguous_remote_state(prev_stage, execution)
+                )
                 target_status = (
                     ExecutionStatus.NEEDS_RECONCILIATION
                     if use_reconcile

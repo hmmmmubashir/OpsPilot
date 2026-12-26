@@ -14,8 +14,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.integrations.github import GitHubAppClient
+from app.models.approval import ActionProposal
 from app.models.document import DocumentStatus
-from app.models.execution import ActionExecution
+from app.models.execution import ActionExecution, ExecutionStatus
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.investigation import (
     Investigation,
@@ -75,6 +76,18 @@ def _record_task_failure(
         job_ref = jobs.get_by_id(organization_id, job_id)
         if job_ref is None:
             return
+        exec_proposal_id: uuid.UUID | None = None
+        if (
+            job_ref.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and job_ref.action_execution_id is not None
+        ):
+            exec_proposal_id = db.scalar(
+                select(ActionExecution.proposal_id).where(
+                    ActionExecution.organization_id == organization_id,
+                    ActionExecution.project_id == job_ref.project_id,
+                    ActionExecution.id == job_ref.action_execution_id,
+                )
+            )
         locked_repo: Repository | None = None
         if (
             job_ref.job_type
@@ -95,9 +108,23 @@ def _record_task_failure(
             )
         if (
             job_ref.job_type == IngestionJobType.ACTION_EXECUTE.value
-            and job_ref.action_execution_id is not None
+            and exec_proposal_id is not None
         ):
             _ = db.scalar(
+                select(ActionProposal)
+                .where(
+                    ActionProposal.organization_id == organization_id,
+                    ActionProposal.project_id == job_ref.project_id,
+                    ActionProposal.id == exec_proposal_id,
+                )
+                .with_for_update()
+            )
+        locked_exec: ActionExecution | None = None
+        if (
+            job_ref.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and job_ref.action_execution_id is not None
+        ):
+            locked_exec = db.scalar(
                 select(ActionExecution)
                 .where(
                     ActionExecution.organization_id == organization_id,
@@ -114,6 +141,65 @@ def _record_task_failure(
             )
             .with_for_update()
         )
+        if (
+            job is not None
+            and job.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and locked_exec is not None
+            and locked_exec.status
+            in {
+                ExecutionStatus.CANCELLED.value,
+                ExecutionStatus.SUCCEEDED.value,
+                ExecutionStatus.FAILED.value,
+                ExecutionStatus.NEEDS_RECONCILIATION.value,
+            }
+        ):
+            if job.status in {
+                IngestionJobStatus.QUEUED.value,
+                IngestionJobStatus.RUNNING.value,
+            }:
+                if locked_exec.status == ExecutionStatus.CANCELLED.value:
+                    jobs.mark_terminal(
+                        organization_id,
+                        job_id,
+                        status=IngestionJobStatus.CANCELLED,
+                        error_code=error_code,
+                        error_message="Execution cancelled before task failure recording.",
+                    )
+                elif locked_exec.status == ExecutionStatus.SUCCEEDED.value:
+                    jobs.mark_terminal(
+                        organization_id,
+                        job_id,
+                        status=IngestionJobStatus.COMPLETED,
+                    )
+                else:
+                    jobs.mark_terminal(
+                        organization_id,
+                        job_id,
+                        status=IngestionJobStatus.FAILED,
+                        error_code=locked_exec.failure_code or error_code,
+                        error_message=locked_exec.failure_message or final_message,
+                    )
+                db.commit()
+            else:
+                db.rollback()
+            return
+        if (
+            job is not None
+            and job.job_type == IngestionJobType.ACTION_EXECUTE.value
+            and job.status == IngestionJobStatus.FAILED.value
+            and locked_exec is not None
+            and locked_exec.status in {ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value}
+        ):
+            jobs.transition_action_execution_on_failure_or_exhaustion(
+                organization_id=organization_id,
+                project_id=job.project_id,
+                execution_id=locked_exec.id,
+                error_code=job.error_code or error_code,
+                error_message=job.error_message or final_message,
+                locked_execution=locked_exec,
+            )
+            db.commit()
+            return
         if job is not None and job.status == IngestionJobStatus.RUNNING.value:
             if job.attempt_count < job.max_attempts:
                 jobs.schedule_retry(
@@ -134,6 +220,7 @@ def _record_task_failure(
                         execution_id=job.action_execution_id,
                         error_code=error_code,
                         error_message=retry_message,
+                        locked_execution=locked_exec,
                     )
                 if (
                     job.job_type == IngestionJobType.INVESTIGATION.value
@@ -228,6 +315,7 @@ def _record_task_failure(
                         execution_id=job.action_execution_id,
                         error_code=error_code,
                         error_message=final_message,
+                        locked_execution=locked_exec,
                     )
             db.commit()
 
