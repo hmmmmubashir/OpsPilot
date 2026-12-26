@@ -100,6 +100,13 @@ export interface EvidenceReferenceSnapshot {
   git_blob_sha: string | null;
 }
 
+export interface ProposalFindingSummary {
+  id: string;
+  title: string;
+  support_status: string;
+  finding_type: string;
+}
+
 export interface ActionProposalCounts {
   added: number;
   modified: number;
@@ -117,6 +124,9 @@ export interface ActionProposalSummary {
   requester_email: string | null;
   requester_full_name: string | null;
   source_investigation_id: string | null;
+  source_investigation_question?: string | null;
+  source_investigation_status?: string | null;
+  linked_findings_count?: number;
   source_snapshot_id: string | null;
   source_snapshot_branch: string | null;
   source_snapshot_status: string | null;
@@ -228,6 +238,7 @@ export interface ActionProposalDetail extends ActionProposalSummary {
   file_operations: ProposedFileOperation[];
   pull_request: PullRequestProposalSpec | null;
   finding_ids: string[];
+  linked_findings?: ProposalFindingSummary[];
   evidence_references: EvidenceReferenceSnapshot[];
   canonical_payload_snapshot: string | null;
   integrity_error: string | null;
@@ -268,6 +279,7 @@ export interface ProposalAuditEventListResponse {
 export interface ProposalListParams {
   project_id?: string;
   repository_id?: string;
+  source_investigation_id?: string;
   status?: ProposalStatus;
   action_type?: ProposalActionType;
   limit?: number;

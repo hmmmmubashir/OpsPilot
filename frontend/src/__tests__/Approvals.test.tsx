@@ -283,6 +283,12 @@ describe("Task 10 Milestone 1 Approval Governance Workspace", () => {
       limit: 5,
       offset: 0,
     });
+    vi.spyOn(investigationService, "listInvestigations").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
   });
 
   it("displays proposal detail, payload SHA-256 verification, evidence refs, and executes hash-bound approval showing Approved — execution has not occurred.", async () => {

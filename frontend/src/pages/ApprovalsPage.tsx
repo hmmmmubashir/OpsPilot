@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { CheckSquare, Plus, RefreshCw, ShieldAlert } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { AlertTriangle, CheckSquare, Plus, RefreshCw, ShieldAlert } from "lucide-react";
 
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +18,7 @@ import {
 import { NoOrganizationState } from "@/features/organizations/NoOrganizationState";
 import { useOrganizationProposals } from "@/hooks/useApprovals";
 import { useCurrentUser } from "@/hooks/useAuth";
+import { useProjectInvestigations } from "@/hooks/useInvestigations";
 import { useActiveOrganization } from "@/hooks/useOrganizations";
 import { useProjects } from "@/hooks/useProjects";
 import { cn } from "@/lib/utils";
@@ -40,8 +42,16 @@ export function ApprovalsPage() {
   const currentUserQuery = useCurrentUser();
   const orgId = activeOrganization?.id ?? null;
 
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlCreate = searchParams.get("create") === "1" || searchParams.get("create") === "true";
+  const urlProjectId = searchParams.get("projectId") ?? "";
+  const urlInvestigationId = searchParams.get("investigationId") ?? "";
+  const urlFindingId = searchParams.get("findingId") ?? "";
+  const urlProposalId = searchParams.get("proposalId") ?? "";
+
   const [statusFilter, setStatusFilter] = useState<ProposalStatus | undefined>(undefined);
-  const [projectFilter, setProjectFilter] = useState<string>("");
+  const [projectFilter, setProjectFilter] = useState<string>(urlProjectId);
+  const [investigationFilter, setInvestigationFilter] = useState<string>(urlInvestigationId);
   const [offset, setOffset] = useState(0);
   const [selectedProposal, setSelectedProposal] = useState<{
     id: string;
@@ -49,35 +59,122 @@ export function ApprovalsPage() {
   } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
+  const prevOrgRef = useRef<string | null>(null);
+  const handledUrlCreateRef = useRef<string | null>(null);
+
   const projectsQuery = useProjects(orgId, { status: "active", limit: 100 });
   const projects = projectsQuery.data?.items ?? [];
+  const projectInvestigationsQuery = useProjectInvestigations(
+    orgId,
+    projectFilter || undefined,
+    { limit: 100 },
+  );
+
+  const canCreateProposal =
+    activeOrganization?.role === "owner" ||
+    activeOrganization?.role === "admin" ||
+    activeOrganization?.role === "member";
+
+  const validProjectFilter =
+    !projectFilter || projectsQuery.isLoading || projects.some((p) => p.id === projectFilter);
+  const queryProjectId = projectFilter && validProjectFilter ? projectFilter : undefined;
 
   const proposalsQuery = useOrganizationProposals(orgId, {
-    project_id: projectFilter || undefined,
+    project_id: queryProjectId,
+    source_investigation_id: investigationFilter || undefined,
     status: statusFilter,
     limit: PAGE_SIZE,
     offset,
   });
 
+  // Reset filters & stale URL context ONLY when switching from one org to another
   useEffect(() => {
-    setStatusFilter(undefined);
-    setProjectFilter("");
-    setOffset(0);
-    setSelectedProposal(null);
-  }, [orgId]);
+    if (!orgId) {
+      prevOrgRef.current = null;
+      return;
+    }
+    if (prevOrgRef.current !== null && prevOrgRef.current !== orgId) {
+      setStatusFilter(undefined);
+      setProjectFilter("");
+      setInvestigationFilter("");
+      setOffset(0);
+      setSelectedProposal(null);
+      setCreateOpen(false);
+      handledUrlCreateRef.current = null;
+      if (searchParams.toString()) {
+        setSearchParams({}, { replace: true });
+      }
+    }
+    prevOrgRef.current = orgId;
+  }, [orgId, searchParams, setSearchParams]);
+
+  // Open CreateProposalDialog automatically on ?create=1 when authorized
+  useEffect(() => {
+    if (!orgId || orgLoading || projectsQuery.isLoading) return;
+    if (!urlCreate) {
+      handledUrlCreateRef.current = null;
+      return;
+    }
+    const signature = `${orgId}:${urlProjectId}:${urlInvestigationId}:${urlFindingId}`;
+    if (handledUrlCreateRef.current === signature) return;
+    handledUrlCreateRef.current = signature;
+
+    if (canCreateProposal && projects.length > 0) {
+      setCreateOpen(true);
+    }
+  }, [
+    orgId,
+    orgLoading,
+    projectsQuery.isLoading,
+    projects.length,
+    canCreateProposal,
+    urlCreate,
+    urlProjectId,
+    urlInvestigationId,
+    urlFindingId,
+  ]);
 
   const proposals = proposalsQuery.data?.items ?? [];
   const total = proposalsQuery.data?.total ?? 0;
+
+  // Build available investigation filter options from project investigations + loaded proposals
+  const investigationOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const inv of projectInvestigationsQuery.data?.items ?? []) {
+      if (inv.status === "completed" || inv.status === "partial" || inv.id === investigationFilter) {
+        map.set(inv.id, inv.question);
+      }
+    }
+    for (const p of proposals) {
+      if (p.source_investigation_id && !map.has(p.source_investigation_id)) {
+        map.set(
+          p.source_investigation_id,
+          p.source_investigation_question ?? `Investigation ${p.source_investigation_id.slice(0, 8)}`,
+        );
+      }
+    }
+    if (investigationFilter && !map.has(investigationFilter)) {
+      map.set(investigationFilter, `Investigation ${investigationFilter.slice(0, 8)}`);
+    }
+    return Array.from(map.entries()).map(([id, question]) => ({ id, question }));
+  }, [projectInvestigationsQuery.data, proposals, investigationFilter]);
 
   useEffect(() => {
     if (proposals.length === 0) {
       setSelectedProposal(null);
       return;
     }
+    if (urlProposalId) {
+      const requested = proposals.find((p) => p.id === urlProposalId);
+      if (requested && selectedProposal?.id !== requested.id) {
+        setSelectedProposal({ id: requested.id, projectId: requested.project_id });
+        return;
+      }
+    }
     if (!selectedProposal || !proposals.some((p) => p.id === selectedProposal.id)) {
       setSelectedProposal({ id: proposals[0].id, projectId: proposals[0].project_id });
     }
-  }, [proposals, selectedProposal]);
+  }, [proposals, selectedProposal, urlProposalId]);
 
   if (orgLoading || currentUserQuery.isLoading) {
     return (
@@ -102,11 +199,20 @@ export function ApprovalsPage() {
     );
   }
 
-  const canCreateProposal =
-    activeOrganization.role === "owner" ||
-    activeOrganization.role === "admin" ||
-    activeOrganization.role === "member";
   const currentUserId = currentUserQuery.data?.id ?? "";
+  const invalidProjectUrlWarning =
+    Boolean(projectFilter) && !projectsQuery.isLoading && !projects.some((p) => p.id === projectFilter);
+  const viewerUrlCreateWarning = Boolean(urlCreate && !canCreateProposal);
+
+  const handleClearCreateParams = (nextOpen: boolean) => {
+    setCreateOpen(nextOpen);
+    if (!nextOpen && urlCreate) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("create");
+      next.delete("findingId");
+      setSearchParams(next, { replace: true });
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -155,9 +261,39 @@ export function ApprovalsPage() {
         </CardHeader>
       </Card>
 
+      {(invalidProjectUrlWarning || viewerUrlCreateWarning) && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {viewerUrlCreateWarning
+              ? `Your current role (${activeOrganization.role}) is read-only and cannot create action proposals.`
+              : "The project referenced in the URL was not found or is inaccessible in this organization."}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setProjectFilter("");
+              setInvestigationFilter("");
+              setSearchParams({}, { replace: true });
+            }}
+          >
+            Clear URL filters
+          </Button>
+        </div>
+      )}
+
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Proposal status filters">
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Proposal status filters"
+        >
           {STATUS_FILTERS.map((filter) => {
             const active = statusFilter === filter.value;
             return (
@@ -181,24 +317,46 @@ export function ApprovalsPage() {
           })}
         </div>
 
-        {projects.length > 0 && (
-          <select
-            aria-label="Filter proposals by project"
-            value={projectFilter}
-            onChange={(e) => {
-              setProjectFilter(e.target.value);
-              setOffset(0);
-            }}
-            className="h-8 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)]"
-          >
-            <option value="">All Projects</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {projects.length > 0 && (
+            <select
+              aria-label="Filter proposals by project"
+              value={validProjectFilter ? projectFilter : ""}
+              onChange={(e) => {
+                setProjectFilter(e.target.value);
+                setInvestigationFilter("");
+                setOffset(0);
+              }}
+              className="h-8 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="">All Projects</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {(investigationOptions.length > 0 || investigationFilter) && (
+            <select
+              aria-label="Filter proposals by investigation"
+              value={investigationFilter}
+              onChange={(e) => {
+                setInvestigationFilter(e.target.value);
+                setOffset(0);
+              }}
+              className="h-8 max-w-xs rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="">All Provenance (Investigations & Standalone)</option>
+              {investigationOptions.map((inv) => (
+                <option key={inv.id} value={inv.id}>
+                  Inv: {inv.question.slice(0, 64)}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
       </div>
 
       {/* Content states */}
@@ -236,7 +394,7 @@ export function ApprovalsPage() {
             <CardHeader>
               <CardTitle className="text-sm">Proposal Queue ({total})</CardTitle>
               <CardDescription>
-                Select a proposal to inspect its diffs, hash integrity, and audit log.
+                Select a proposal to inspect its diffs, investigation provenance, and audit log.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-2.5">
@@ -262,12 +420,25 @@ export function ApprovalsPage() {
                         {item.execution_status !== "NOT_EXECUTED" && (
                           <ExecutionStatusBadge status={item.execution_status} />
                         )}
+                        {item.source_investigation_id ? (
+                          <Badge variant="info">Linked Investigation</Badge>
+                        ) : (
+                          <Badge variant="secondary">Standalone</Badge>
+                        )}
                       </div>
                       <ProposalActionBadge actionType={item.action_type} />
                     </div>
                     <p className="mt-2 truncate text-sm font-medium text-[var(--text-primary)]">
                       {item.title}
                     </p>
+                    {item.source_investigation_question && (
+                      <p className="mt-0.5 truncate text-[11px] text-sky-300/90">
+                        Inv: {item.source_investigation_question}
+                        {(item.linked_findings_count ?? 0) > 0
+                          ? ` · ${item.linked_findings_count} finding(s)`
+                          : ""}
+                      </p>
+                    )}
                     <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
                       {item.repository_full_name ?? item.repository_id}
                     </p>
@@ -326,13 +497,15 @@ export function ApprovalsPage() {
         </div>
       )}
 
-      {orgId && projects.length > 0 && (
+      {orgId && projects.length > 0 && canCreateProposal && (
         <CreateProposalDialog
           open={createOpen}
-          onOpenChange={setCreateOpen}
+          onOpenChange={handleClearCreateParams}
           orgId={orgId}
           projects={projects}
-          initialProjectId={projectFilter || projects[0].id}
+          initialProjectId={urlProjectId || projectFilter || projects[0].id}
+          initialInvestigationId={urlCreate ? urlInvestigationId : undefined}
+          initialFindingId={urlCreate ? urlFindingId : undefined}
           onCreated={(created) => {
             setSelectedProposal({ id: created.id, projectId: created.project_id });
           }}

@@ -34,6 +34,7 @@ export function listOrganizationProposals(
   const query = buildQuery({
     project_id: params.project_id,
     repository_id: params.repository_id,
+    source_investigation_id: params.source_investigation_id,
     status: params.status,
     action_type: params.action_type,
     limit: params.limit,
@@ -53,6 +54,7 @@ export function listProjectProposals(
 ): Promise<ActionProposalListResponse> {
   const query = buildQuery({
     repository_id: params.repository_id,
+    source_investigation_id: params.source_investigation_id,
     status: params.status,
     action_type: params.action_type,
     limit: params.limit,

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Code2,
   FileText,
+  GitPullRequest,
   HelpCircle,
   Info,
   ShieldAlert,
@@ -25,18 +26,23 @@ interface InvestigationReportViewProps {
   report: InvestigationReportResponse;
   activeEvidenceRef: string | null;
   onSelectEvidenceRef: (ref: string) => void;
+  onProposeFix?: (finding: InvestigationFinding) => void;
 }
 
 function FindingCard({
   finding,
   activeEvidenceRef,
   onSelectEvidenceRef,
+  onProposeFix,
 }: {
   finding: InvestigationFinding;
   activeEvidenceRef: string | null;
   onSelectEvidenceRef: (ref: string) => void;
+  onProposeFix?: (finding: InvestigationFinding) => void;
 }) {
   const isVerified = finding.support_status === "supported";
+  const isActionable =
+    finding.support_status === "supported" || finding.support_status === "partially_supported";
   const isRejected =
     finding.support_status === "unsupported" || finding.support_status === "contradicted";
 
@@ -59,9 +65,22 @@ function FindingCard({
           </div>
           <h4 className="text-sm font-semibold text-[var(--text-primary)]">{finding.title}</h4>
         </div>
-        <span className="font-mono text-xs text-[var(--text-secondary)]">
-          Confidence {Math.round(finding.confidence_score * 100)}%
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-xs text-[var(--text-secondary)]">
+            Confidence {Math.round(finding.confidence_score * 100)}%
+          </span>
+          {onProposeFix && isActionable && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => onProposeFix(finding)}
+            >
+              <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
+              Propose Fix
+            </Button>
+          )}
+        </div>
       </div>
 
       <p className="text-xs leading-relaxed text-[var(--text-primary)]">{finding.statement}</p>
@@ -142,6 +161,7 @@ export function InvestigationReportView({
   report,
   activeEvidenceRef,
   onSelectEvidenceRef,
+  onProposeFix,
 }: InvestigationReportViewProps) {
   const [showMarkdown, setShowMarkdown] = useState(false);
 
@@ -242,6 +262,7 @@ export function InvestigationReportView({
                     finding={finding}
                     activeEvidenceRef={activeEvidenceRef}
                     onSelectEvidenceRef={onSelectEvidenceRef}
+                    onProposeFix={onProposeFix}
                   />
                 ))
               )}
@@ -268,6 +289,7 @@ export function InvestigationReportView({
                     finding={finding}
                     activeEvidenceRef={activeEvidenceRef}
                     onSelectEvidenceRef={onSelectEvidenceRef}
+                    onProposeFix={onProposeFix}
                   />
                 ))}
               </CardContent>
@@ -293,6 +315,7 @@ export function InvestigationReportView({
                     finding={finding}
                     activeEvidenceRef={activeEvidenceRef}
                     onSelectEvidenceRef={onSelectEvidenceRef}
+                    onProposeFix={onProposeFix}
                   />
                 ))}
               </CardContent>

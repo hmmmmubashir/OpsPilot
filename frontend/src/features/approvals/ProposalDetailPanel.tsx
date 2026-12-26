@@ -7,6 +7,7 @@ import {
   FileCode2,
   GitBranch,
   History,
+  Link2,
   Loader2,
   Lock,
   Send,
@@ -31,6 +32,10 @@ import {
   ProposalActionBadge,
   ProposalStatusBadge,
 } from "@/features/approvals/ProposalStatusBadge";
+import {
+  InvestigationStatusBadge,
+  SupportStatusBadge,
+} from "@/features/investigations/InvestigationStatusBadge";
 import {
   useApproveProposal,
   useCancelProposal,
@@ -392,6 +397,24 @@ export function ProposalDetailPanel({
                       {op.source_metadata.summary}
                     </p>
                   )}
+                  {(op.source_metadata?.finding_ref ||
+                    (op.source_metadata?.evidence_refs?.length ?? 0) > 0) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {op.source_metadata?.finding_ref && (
+                        <Badge variant="secondary" className="font-mono">
+                          finding{" "}
+                          {proposal.linked_findings?.find(
+                            (f) => f.id === op.source_metadata?.finding_ref,
+                          )?.title ?? op.source_metadata.finding_ref.slice(0, 8)}
+                        </Badge>
+                      )}
+                      {op.source_metadata?.evidence_refs?.map((ref) => (
+                        <Badge key={ref} variant="info" className="font-mono">
+                          {ref}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                   {op.unified_diff && (
                     <pre className="mt-2 max-h-56 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] text-sky-200">
                       {op.unified_diff}
@@ -407,23 +430,84 @@ export function ProposalDetailPanel({
             </div>
           </div>
 
-          {/* Investigation and evidence provenance */}
-          {(proposal.source_investigation_id || proposal.evidence_references.length > 0) && (
-            <div className="space-y-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                  Observed Investigation Evidence (Distinct from Proposed Modification)
+          {/* Investigation, linked findings, and evidence provenance */}
+          <div className="space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <Link2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  Investigation & Evidence Provenance
                 </h3>
-                {proposal.source_investigation_id && (
-                  <Link
-                    to={`/projects/${proposal.project_id}/investigations/${proposal.source_investigation_id}`}
-                    className="font-mono text-xs text-sky-400 hover:underline"
-                  >
-                    View Investigation {proposal.source_investigation_id.slice(0, 8)}
-                  </Link>
+                {proposal.source_investigation_id ? (
+                  <>
+                    <Badge variant="info">Linked Investigation</Badge>
+                    {proposal.source_investigation_status && (
+                      <InvestigationStatusBadge status={proposal.source_investigation_status} />
+                    )}
+                  </>
+                ) : (
+                  <Badge variant="secondary">Standalone Proposal</Badge>
                 )}
               </div>
-              {proposal.evidence_references.length > 0 && (
+              {proposal.source_investigation_id && (
+                <Link
+                  to={`/projects/${proposal.project_id}/investigations/${proposal.source_investigation_id}`}
+                  className="font-mono text-xs text-sky-400 hover:underline"
+                >
+                  View Investigation {proposal.source_investigation_id.slice(0, 8)}
+                </Link>
+              )}
+            </div>
+
+            {proposal.source_investigation_id ? (
+              <>
+                {proposal.source_investigation_question && (
+                  <p className="text-xs font-medium text-[var(--text-primary)]">
+                    {proposal.source_investigation_question}
+                  </p>
+                )}
+
+                {proposal.linked_findings && proposal.linked_findings.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                      Linked Findings ({proposal.linked_findings.length})
+                    </p>
+                    <ul className="space-y-1.5">
+                      {proposal.linked_findings.map((finding) => (
+                        <li
+                          key={finding.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <SupportStatusBadge status={finding.support_status} />
+                            <span className="font-medium text-[var(--text-primary)]">
+                              {finding.title}
+                            </span>
+                          </div>
+                          <Badge variant="secondary">
+                            {finding.finding_type.replace(/_/g, " ")}
+                          </Badge>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : proposal.finding_ids.length > 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {proposal.finding_ids.length} linked finding(s) anchored to this proposal.
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <p className="text-xs text-[var(--text-muted)]">
+                Created independently without a linked repository investigation.
+              </p>
+            )}
+
+            {proposal.evidence_references.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  Supporting Evidence ({proposal.evidence_references.length})
+                </p>
                 <ul className="space-y-1.5 text-xs">
                   {proposal.evidence_references.map((ev) => (
                     <li
@@ -441,9 +525,9 @@ export function ProposalDetailPanel({
                     </li>
                   ))}
                 </ul>
-              )}
-            </div>
-          )}
+              </div>
+            )}
+          </div>
 
           {/* Review Controls + Separation of Duties Messaging */}
           <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">

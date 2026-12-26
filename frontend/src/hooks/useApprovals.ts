@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import * as approvalService from "@/services/approvalService";
 import type {
@@ -13,6 +13,7 @@ import type {
   ActionProposalExecutePayload,
   ActionProposalListResponse,
   ActionProposalMarkStalePayload,
+  ActionProposalSummary,
   ProposalAuditEventListResponse,
   ProposalListParams,
 } from "@/types/approval";
@@ -21,6 +22,8 @@ export const approvalKeys = {
   orgAll: (orgId: string) => ["organizations", orgId, "proposals"] as const,
   orgList: (orgId: string, params: ProposalListParams) =>
     ["organizations", orgId, "proposals", "list", params] as const,
+  projectList: (orgId: string, projectId: string, params: Omit<ProposalListParams, "project_id">) =>
+    ["organizations", orgId, "projects", projectId, "proposals", "list", params] as const,
   detail: (orgId: string, projectId: string, proposalId: string) =>
     ["organizations", orgId, "projects", projectId, "proposals", proposalId] as const,
   audit: (orgId: string, projectId: string, proposalId: string) =>
@@ -58,6 +61,50 @@ export function useOrganizationProposals(
     enabled: Boolean(orgId),
     staleTime: 10_000,
   });
+}
+
+export function useProjectProposals(
+  orgId: string | null,
+  projectId: string | null | undefined,
+  params: Omit<ProposalListParams, "project_id"> = {},
+  enabled = true,
+) {
+  return useQuery<ActionProposalListResponse, Error>({
+    queryKey: approvalKeys.projectList(orgId ?? "none", projectId ?? "none", params),
+    queryFn: ({ signal }) =>
+      approvalService.listProjectProposals(orgId!, projectId!, params, signal),
+    enabled: Boolean(orgId && projectId && enabled),
+    staleTime: 10_000,
+  });
+}
+
+export function useProposalExecutionsForList(
+  orgId: string | null,
+  projectId: string | null | undefined,
+  proposals: ActionProposalSummary[],
+): Record<string, ActionExecution> {
+  const executedProposals = proposals.filter(
+    (item) => item.execution_status !== "NOT_EXECUTED",
+  );
+  const queries = useQueries({
+    queries: executedProposals.map((item) => ({
+      queryKey: approvalKeys.execution(orgId ?? "none", projectId ?? item.project_id, item.id),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        approvalService.getProposalExecution(orgId!, projectId ?? item.project_id, item.id, signal),
+      enabled: Boolean(orgId && (projectId ?? item.project_id)),
+      staleTime: 10_000,
+      retry: false,
+    })),
+  });
+
+  const executionMap: Record<string, ActionExecution> = {};
+  executedProposals.forEach((item, index) => {
+    const data = queries[index]?.data;
+    if (data) {
+      executionMap[item.id] = data;
+    }
+  });
+  return executionMap;
 }
 
 export function useProposalDetail(

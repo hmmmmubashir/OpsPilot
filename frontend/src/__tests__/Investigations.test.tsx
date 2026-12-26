@@ -9,6 +9,7 @@ import { AppShell } from "@/components/layout/AppShell";
 import { InvestigationDetailPage } from "@/pages/InvestigationDetailPage";
 import { InvestigationsPage } from "@/pages/InvestigationsPage";
 import { ProjectDetailPage } from "@/pages/ProjectDetailPage";
+import * as approvalService from "@/services/approvalService";
 import * as authService from "@/services/authService";
 import * as documentService from "@/services/documentService";
 import * as ingestionService from "@/services/ingestionService";
@@ -461,6 +462,12 @@ describe("Task 09 Milestone 2 Frontend Investigation Workspace & Live Progress",
       return { items: [PROJECT_B], total: 1, limit: 100, offset: 0 };
     });
     vi.spyOn(projectService, "getProject").mockResolvedValue(PROJECT_A);
+    vi.spyOn(approvalService, "listProjectProposals").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 20,
+      offset: 0,
+    });
     vi.spyOn(repositoryService, "listProjectRepositories").mockResolvedValue({
       items: [REPO_A],
       total: 1,
