@@ -17,6 +17,7 @@ from app.ai.llm.base import (
     LLMResponseValidationError,
     LLMTimeoutError,
 )
+from app.ai.rag.embeddings import estimate_token_count, ollama_model_matches
 from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ class OllamaLLMProvider:
         temperature: float = 0.1,
         max_output_tokens: int = 1024,
         max_input_chars: int = 14_000,
+        keep_alive: str | int | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -59,6 +61,7 @@ class OllamaLLMProvider:
         self._temperature = temperature
         self._max_output_tokens = max_output_tokens
         self._max_input_chars = max_input_chars
+        self._keep_alive = keep_alive
         self._client = httpx.Client(
             base_url=self._base_url,
             timeout=httpx.Timeout(timeout_seconds),
@@ -97,12 +100,18 @@ class OllamaLLMProvider:
     def context_window(self) -> int:
         return self._context_window
 
+    @property
+    def max_prompt_tokens(self) -> int:
+        """Conservative prompt token ceiling leaving headroom for output & schema overhead."""
+        overhead = min(512, max(192, self._context_window // 8))
+        return max(256, self._context_window - self._max_output_tokens - overhead)
+
     def close(self) -> None:
         """Close the underlying HTTP client cleanly."""
         self._client.close()
 
     def is_available(self) -> bool:
-        """Probe Ollama `/api/tags` to verify the daemon and configured model exist locally."""
+        """Probe Ollama `/api/tags` to verify the daemon and exact model tag exist locally."""
         try:
             resp = self._client.get("/api/tags", timeout=min(self._timeout_seconds, 2.5))
         except httpx.HTTPError:
@@ -113,11 +122,10 @@ class OllamaLLMProvider:
             models = resp.json().get("models", [])
         except ValueError:
             return False
-        base_tag = self._model_name.split(":", 1)[0]
         return any(
             isinstance(item, dict)
             and isinstance(item.get("name"), str)
-            and (item["name"] == self._model_name or item["name"].startswith(f"{base_tag}:"))
+            and ollama_model_matches(item["name"], self._model_name)
             for item in models
         )
 
@@ -137,8 +145,17 @@ class OllamaLLMProvider:
                 f"Prompt length ({total_chars} chars) for agent '{agent_name}' exceeds "
                 f"configured bound ({self._max_input_chars} chars)."
             )
+        est_prompt_tokens = (
+            estimate_token_count(system_prompt) + estimate_token_count(user_prompt) + 64
+        )
+        if est_prompt_tokens > self.max_prompt_tokens:
+            raise LLMResponseValidationError(
+                f"Prompt estimated tokens ({est_prompt_tokens}) for agent '{agent_name}' "
+                f"exceed safe context budget ({self.max_prompt_tokens} for "
+                f"num_ctx={self._context_window}, num_predict={self._max_output_tokens})."
+            )
 
-        payload = {
+        payload: dict[str, object] = {
             "model": self._model_name,
             "stream": False,
             "format": response_schema.model_json_schema(),
@@ -152,6 +169,8 @@ class OllamaLLMProvider:
                 "num_predict": self._max_output_tokens,
             },
         }
+        if self._keep_alive is not None:
+            payload["keep_alive"] = self._keep_alive
 
         last_error: Exception | None = None
         for attempt in range(self._max_retries + 1):
@@ -227,6 +246,13 @@ class OllamaLLMProvider:
                 completion_tokens=max(0, int(body.get("eval_count") or 0)),
                 duration_ms=duration_ms,
             )
+            if meta.prompt_tokens >= max(1, self._context_window - 64):
+                logger.warning(
+                    "Ollama prompt_eval_count=%d approached/hit num_ctx=%d for agent=%s",
+                    meta.prompt_tokens,
+                    self._context_window,
+                    agent_name,
+                )
             return validated, meta
 
         assert last_error is not None

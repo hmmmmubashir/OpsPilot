@@ -180,6 +180,23 @@ def test_ollama_provider_structured_output_retries_and_unavailable_handling() ->
     )
     try:
         assert provider.is_available() is True
+
+        # Exact tag matching rejects unrelated tags in same model family (e.g. qwen3:8b)
+        wrong_tag_provider = OllamaLLMProvider(
+            base_url="http://127.0.0.1:11434",
+            model_name="qwen3:4b-instruct",
+            transport=httpx.MockTransport(
+                lambda req: (
+                    httpx.Response(200, json={"models": [{"name": "qwen3:8b"}]})
+                    if req.url.path == "/api/tags"
+                    else httpx.Response(404)
+                )
+            ),
+        )
+        try:
+            assert wrong_tag_provider.is_available() is False
+        finally:
+            wrong_tag_provider.close()
         out, meta = provider.generate_structured(
             system_prompt="sys",
             user_prompt="usr",
@@ -192,14 +209,32 @@ def test_ollama_provider_structured_output_retries_and_unavailable_handling() ->
         assert meta.completion_tokens == 48
         assert calls[0]["options"] == {"num_ctx": 4096, "temperature": 0.1, "num_predict": 1024}
 
-        # Oversized prompt must be rejected without calling Ollama
-        with pytest.raises(LLMResponseValidationError, match="exceeds configured bound"):
+        # Oversized prompt must be rejected without calling Ollama (char & token bounds)
+        with pytest.raises(LLMResponseValidationError, match="exceed"):
             provider.generate_structured(
                 system_prompt="x" * 2100,
                 user_prompt="y",
                 response_schema=PlannerOutput,
                 agent_name="planner",
             )
+        with pytest.raises(LLMResponseValidationError, match="exceed safe context budget"):
+            tok_bounded = OllamaLLMProvider(
+                base_url="http://127.0.0.1:11434",
+                model_name="qwen3:4b-instruct",
+                context_window=1024,
+                max_output_tokens=512,
+                max_input_chars=50_000,
+                transport=httpx.MockTransport(_handler),
+            )
+            try:
+                tok_bounded.generate_structured(
+                    system_prompt="sys",
+                    user_prompt="word " * 500,
+                    response_schema=PlannerOutput,
+                    agent_name="evidence_verifier",
+                )
+            finally:
+                tok_bounded.close()
     finally:
         provider.close()
 
@@ -628,3 +663,106 @@ def test_graph_fails_loudly_when_llm_unavailable_or_persistently_malformed() -> 
     assert bad_exc.value.error_code == "llm_output_invalid"
     assert bad_exc.value.retryable is False
     assert len(malformed_llm.recorded_calls) == 2
+
+
+def test_agent_suite_deterministically_tightens_oversized_evidence_preserving_question() -> None:
+    """Verify evidence verifier trims evidence deterministically without dropping question."""
+    org = Organization(id=uuid.uuid4(), name="Acme", slug="acme", created_at=datetime.now(UTC))
+    proj_id = uuid.uuid4()
+    scope = InvestigationScope(organization_id=org.id, project_id=proj_id)
+    ev1 = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="src/critical.py",
+        content=("def important_guard():\n    return True\n" * 60),
+    )
+    ev2 = _make_evidence(
+        org_id=org.id,
+        project_id=proj_id,
+        file_path="src/secondary.py",
+        content=("def secondary_helper():\n    return False\n" * 60),
+    )
+    retrieval_res = RetrievalResult(
+        query="important_guard",
+        limit=6,
+        evidence=[ev1, ev2],
+        scope=ResolvedRetrievalScope(
+            organization_id=org.id,
+            project_id=proj_id,
+            repository_id=None,
+            snapshot_id=None,
+            source_scope="all",
+            language=None,
+            path_prefix=None,
+            eligible_versions={},
+            eligible_version_ids=(ev1.document_version_id, ev2.document_version_id),
+            selected_snapshots=(),
+            usable_analysis_runs=(),
+            structural_unavailable_repos=(),
+        ),
+        lane_results=[
+            LaneResult(lane="lexical", status=LaneStatus.AVAILABLE.value, candidate_count=2)
+        ],
+        rrf_k=60,
+        embedding_model="nomic-embed-text:v1.5",
+        embedding_model_revision="v1.5",
+        chunker_version="v1",
+        warnings=[],
+        elapsed_ms=5,
+    )
+    stub_retrieval = _StubRetrievalService(lambda **_: retrieval_res)
+
+    huge_hypothesis_text = "Detailed root-cause trace " * 80
+    llm = FakeLLMProvider(
+        context_window=2048,
+        responses_by_agent={
+            "planner": PlannerOutput(
+                problem_summary="Inspect important_guard failure",
+                search_queries=[PlannedSearchQuery(query="important_guard", rationale="trace")],
+            ),
+            "hypothesis_analyst": AnalystOutput(
+                hypotheses=[
+                    CandidateHypothesis(
+                        hypothesis_id="h1",
+                        title="Guard check returns wrong state",
+                        explanation=huge_hypothesis_text[:1950],
+                        cited_evidence=[],
+                    )
+                ]
+            ),
+            "evidence_verifier": VerifierOutput(
+                reviews=[
+                    VerifiedHypothesisReview(
+                        hypothesis_id="h1",
+                        title="Guard check returns wrong state",
+                        support_status=SupportClassification.UNSUPPORTED,
+                        critique="Needs direct line proof.",
+                    )
+                ],
+                needs_additional_research=False,
+            ),
+            "report_composer": InvestigationReportDraft(
+                executive_summary="Bounded context verification succeeded.",
+                findings=[],
+            ),
+        },
+    )
+    bounds = InvestigationBounds(
+        max_research_iterations=1,
+        max_retrieval_calls=2,
+        max_planner_queries=1,
+        max_context_chars=10_000,
+    )
+    outcome = run_investigation_graph(
+        question="UNIQUE_QUESTION_SENTINEL: Why did important_guard fail?",
+        organization=org,
+        retrieval_service=stub_retrieval,  # type: ignore[arg-type]
+        llm_provider=llm,
+        scope=scope,
+        bounds=bounds,
+    )
+    assert outcome.status == "completed"
+    verifier_calls = [c for c in llm.recorded_calls if c.agent_name == "evidence_verifier"]
+    assert len(verifier_calls) == 1
+    assert "UNIQUE_QUESTION_SENTINEL" in verifier_calls[0].user_prompt
+    assert any("context" in w.lower() for w in outcome.warnings)

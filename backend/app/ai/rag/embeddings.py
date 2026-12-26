@@ -92,6 +92,21 @@ def compute_sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def ollama_model_matches(installed_name: str, target_name: str) -> bool:
+    """Return True only when an installed Ollama model matches the exact requested tag."""
+    clean_installed = installed_name.strip()
+    clean_target = target_name.strip()
+    if not clean_installed or not clean_target:
+        return False
+    if clean_installed == clean_target:
+        return True
+    if ":" not in clean_target and clean_installed == f"{clean_target}:latest":
+        return True
+    if clean_target.endswith(":latest") and clean_installed == clean_target.removesuffix(":latest"):
+        return True
+    return False
+
+
 def estimate_token_count(text: str) -> int:
     """Conservative zero-dependency token estimator for code and documentation."""
     total = 0
@@ -352,6 +367,7 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
         concurrency: int = 1,
         max_input_chars: int = 24_000,
         max_input_tokens: int = 8192,
+        keep_alive: str | int | None = None,
         http_client: httpx.Client | None = None,
     ) -> None:
         super().__init__(
@@ -368,6 +384,7 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
         )
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._keep_alive = keep_alive
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             base_url=self._base_url,
@@ -380,15 +397,46 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
             self._client.close()
 
     def is_available(self) -> bool:
-        """Return whether the configured Ollama HTTP endpoint responds cleanly."""
+        """Return whether Ollama responds cleanly AND the exact configured model is installed."""
         try:
             response = self._client.get("/api/tags", timeout=min(self._timeout_seconds, 3.0))
-            return response.status_code == 200
-        except httpx.HTTPError:
+            if response.status_code != 200:
+                return False
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
             return False
+        models = payload.get("models", []) if isinstance(payload, dict) else []
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and ollama_model_matches(item["name"], self._metadata.model_name)
+            for item in models
+        )
+
+    def _fetch_tag_digest(self) -> str | None:
+        """Inspect `/api/tags` for the exact matching model's immutable SHA-256 digest."""
+        try:
+            response = self._client.get("/api/tags", timeout=min(self._timeout_seconds, 3.0))
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        models = payload.get("models", []) if isinstance(payload, dict) else []
+        for item in models:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and ollama_model_matches(item["name"], self._metadata.model_name)
+                and isinstance(item.get("digest"), str)
+                and item["digest"].strip()
+            ):
+                return item["digest"].strip()
+        return None
 
     def fetch_model_revision(self) -> str:
-        """Attempt to inspect Ollama `/api/show` metadata for an immutable digest/revision."""
+        """Inspect Ollama `/api/show` and `/api/tags` for immutable digest/revision provenance."""
+        payload: Any = None
         try:
             response = self._client.post(
                 "/api/show",
@@ -398,7 +446,7 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError):
-            return self._metadata.model_revision
+            payload = None
 
         if isinstance(payload, dict):
             model_info = payload.get("model_info")
@@ -407,6 +455,12 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
                 arch = model_info.get("general.architecture")
                 if arch and file_type is not None:
                     return f"{self._metadata.model_revision}:{arch}:q{file_type}"
+
+        digest = self._fetch_tag_digest()
+        if digest:
+            return f"{self._metadata.model_revision}@sha256:{digest[:16]}"
+
+        if isinstance(payload, dict):
             modified_at = payload.get("modified_at")
             if isinstance(modified_at, str) and modified_at:
                 return f"{self._metadata.model_revision}@{modified_at}"
@@ -418,6 +472,8 @@ class OllamaEmbeddingProvider(_BaseEmbeddingProvider):
             "input": batch,
             "truncate": False,
         }
+        if self._keep_alive is not None:
+            request_payload["keep_alive"] = self._keep_alive
         try:
             response = self._client.post(
                 "/api/embed",

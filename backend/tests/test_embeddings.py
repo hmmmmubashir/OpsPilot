@@ -52,10 +52,7 @@ def test_canonical_prefixes_and_embedding_input_hash_reproducibility() -> None:
         "def verify_jwt(token: str) -> dict:"
     )
     assert (
-        first.chunk_hash
-        == second.chunk_hash
-        == changed_prefix.chunk_hash
-        == no_prefix.chunk_hash
+        first.chunk_hash == second.chunk_hash == changed_prefix.chunk_hash == no_prefix.chunk_hash
     )
     assert first.embedding_input_hash == second.embedding_input_hash
     assert first.embedding_input_hash != changed_prefix.embedding_input_hash
@@ -132,6 +129,57 @@ def test_ollama_provider_request_construction_batching_and_prefixes() -> None:
     query_vec = provider.embed_query("refresh token grace period")
     assert len(query_vec) == DEFAULT_EMBEDDING_DIM
     assert recorded_batches[2]["input"] == ["search_query: refresh token grace period"]
+
+    # Also verify immutable /api/tags digest provenance and exact tag checks
+    expected_digest = "0a109f422b47e3a30ba2b10eca18548e" + "944e8a23073ee3f3e947efcf3c45e59f"
+
+    def tag_only_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "nomic-embed-text:v1.5",
+                            "digest": expected_digest,
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/show":
+            return httpx.Response(
+                200,
+                json={
+                    "modified_at": "2026-12-26T00:00:00Z",
+                    "model_info": {"general.file_type": 1},
+                },
+            )
+        return httpx.Response(404)
+
+    digest_provider = OllamaEmbeddingProvider(
+        base_url="http://127.0.0.1:11434",
+        http_client=httpx.Client(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx.MockTransport(tag_only_handler),
+        ),
+    )
+    assert digest_provider.is_available() is True
+    assert digest_provider.fetch_model_revision() == "v1.5@sha256:0a109f422b47e3a3"
+
+    wrong_tag_provider = OllamaEmbeddingProvider(
+        base_url="http://127.0.0.1:11434",
+        http_client=httpx.Client(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx.MockTransport(
+                lambda req: (
+                    httpx.Response(200, json={"models": [{"name": "nomic-embed-text:latest"}]})
+                    if req.url.path == "/api/tags"
+                    else httpx.Response(404)
+                )
+            ),
+        ),
+    )
+    assert wrong_tag_provider.is_available() is False
 
 
 def test_ollama_provider_validates_dimensions_timeouts_and_unavailable_errors() -> None:

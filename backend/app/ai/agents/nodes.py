@@ -38,6 +38,7 @@ from app.ai.prompts.investigation_prompts import (
     format_evidence_catalog_for_prompt,
     sanitize_untrusted_text,
 )
+from app.ai.rag.embeddings import estimate_token_count
 from app.ai.retrieval.models import (
     RetrievalAllLanesFailedError,
     RetrievalError,
@@ -304,6 +305,58 @@ class InvestigationAgentSuite:
                 f"Investigation exceeded {self._bounds.max_duration_seconds}s budget at {phase}.",
                 retryable=True,
             )
+
+    def _safe_prompt_token_budget(self) -> int:
+        """Conservative prompt token limit keeping system instructions & output headroom safe."""
+        ctx = max(1024, self._llm.context_window)
+        reserved = min(1600, max(512, int(ctx * 0.39)))
+        return max(384, ctx - reserved)
+
+    def _fit_prompt_with_evidence(
+        self,
+        *,
+        system_prompt: str,
+        prompt_builder: Callable[[str], str],
+        initial_chars: int,
+    ) -> tuple[str, bool]:
+        """Deterministically shrink evidence context if needed without clipping instructions."""
+        budget = self._safe_prompt_token_budget()
+        items = self._catalog.to_prompt_dicts()
+        ctx_chars = max(512, initial_chars)
+        trimmed = False
+
+        # Step 1: reduce character budget monotonically down to 512 chars.
+        while True:
+            evidence_block = format_evidence_catalog_for_prompt(items, max_context_chars=ctx_chars)
+            candidate = prompt_builder(evidence_block)
+            est = estimate_token_count(system_prompt) + estimate_token_count(candidate) + 64
+            if est <= budget:
+                return candidate, trimmed
+            if ctx_chars <= 512:
+                break
+            next_chars = max(512, int(ctx_chars * 0.65))
+            if next_chars >= ctx_chars:
+                next_chars = max(512, ctx_chars - 256)
+            ctx_chars = next_chars
+            trimmed = True
+
+        # Step 2: reduce trailing evidence items while keeping highest-ranked items first.
+        for count in range(len(items) - 1, -1, -1):
+            trimmed = True
+            subset = items[:count]
+            evidence_block = (
+                format_evidence_catalog_for_prompt(subset, max_context_chars=512)
+                if subset
+                else "(Evidence omitted deterministically to preserve prompt instruction budget.)"
+            )
+            candidate = prompt_builder(evidence_block)
+            est = estimate_token_count(system_prompt) + estimate_token_count(candidate) + 64
+            if est <= budget:
+                return candidate, True
+
+        return prompt_builder(
+            "(Evidence omitted deterministically to preserve prompt instruction budget.)"
+        ), True
 
     def _call_llm_bounded(
         self,
@@ -649,10 +702,6 @@ class InvestigationAgentSuite:
         step_idx = state.get("step_counter", 3)
         iteration = state.get("research_iterations", 1)
 
-        evidence_block = format_evidence_catalog_for_prompt(
-            self._catalog.to_prompt_dicts(),
-            max_context_chars=self._bounds.max_context_chars,
-        )
         prior_critiques = state.get("verified_reviews_json") or []
         critique_text = (
             "\n".join(
@@ -663,15 +712,28 @@ class InvestigationAgentSuite:
             else "None (initial analysis pass)."
         )
 
-        user_prompt = (
-            f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
-            f"PLANNER PROBLEM SUMMARY:\n{state['plan'].problem_summary}\n\n"
-            f"PRIOR VERIFIER CRITIQUE:\n{critique_text}\n\n"
-            f"RETRIEVED EVIDENCE CATALOGUE ({len(self._catalog.items)} items):\n"
-            f"{evidence_block}\n\n"
-            "Synthesize candidate hypotheses. Explicitly distinguish observed facts from "
-            "inferences, and cite ONLY evidence_ref IDs ('E1', 'E2', ...)."
+        def _build_analyst_prompt(evidence_block: str) -> str:
+            return (
+                f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
+                f"PLANNER PROBLEM SUMMARY:\n{state['plan'].problem_summary}\n\n"
+                f"PRIOR VERIFIER CRITIQUE:\n{critique_text}\n\n"
+                f"RETRIEVED EVIDENCE CATALOGUE ({len(self._catalog.items)} items):\n"
+                f"{evidence_block}\n\n"
+                "Synthesize candidate hypotheses. Explicitly distinguish observed facts from "
+                "inferences, and cite ONLY evidence_ref IDs ('E1', 'E2', ...)."
+            )
+
+        user_prompt, was_trimmed = self._fit_prompt_with_evidence(
+            system_prompt=ANALYST_SYSTEM_PROMPT,
+            prompt_builder=_build_analyst_prompt,
+            initial_chars=self._bounds.max_context_chars,
         )
+        warnings = list(state.get("warnings", []))
+        if was_trimmed:
+            note = "Analyst prompt context deterministically tightened to fit LLM context budget."
+            if note not in warnings:
+                warnings.append(note)
+
         out, meta = self._call_llm_bounded(
             agent_name="hypothesis_analyst",
             step_order=step_idx,
@@ -693,6 +755,7 @@ class InvestigationAgentSuite:
         )
         return {
             "analyst_output": out,
+            "warnings": warnings,
             "step_counter": step_idx + 1,
             "agent_steps": [*state.get("agent_steps", []), step],
             "total_prompt_tokens": state.get("total_prompt_tokens", 0) + meta.prompt_tokens,
@@ -721,25 +784,57 @@ class InvestigationAgentSuite:
         iteration = state.get("research_iterations", 1)
         warnings = list(state.get("warnings", []))
 
-        evidence_block = format_evidence_catalog_for_prompt(
-            self._catalog.to_prompt_dicts(),
-            max_context_chars=self._bounds.max_context_chars,
-        )
         analyst_out = state["analyst_output"]
-        hyp_summary = analyst_out.model_dump_json(indent=2)
-        if len(hyp_summary) > 3500:
-            hyp_summary = hyp_summary[:3480] + "\n...[truncated]"
-
+        raw_hyp = analyst_out.model_dump_json(indent=2)
         rem_iters = max(0, self._bounds.max_research_iterations - iteration)
         rem_calls = max(0, self._bounds.max_retrieval_calls - state.get("retrieval_calls_used", 0))
-        user_prompt = (
-            f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
-            f"CANDIDATE HYPOTHESES JSON:\n{hyp_summary}\n\n"
-            f"RETRIEVED EVIDENCE CATALOGUE:\n{evidence_block}\n\n"
-            f"REMAINING RESEARCH BUDGET: iterations={rem_iters}, retrieval_calls={rem_calls}.\n"
-            "Verify every claim strictly against the evidence blocks. Set "
-            "needs_additional_research=true with follow_up_queries only if critical gaps remain."
-        )
+        budget = self._safe_prompt_token_budget()
+
+        hyp_cap = 3500
+        user_prompt = ""
+        was_trimmed = False
+        for cap in (3500, 1800, 900):
+            hyp_summary = (
+                raw_hyp if len(raw_hyp) <= cap else raw_hyp[: cap - 20] + "\n...[truncated]"
+            )
+            if len(raw_hyp) > cap:
+                was_trimmed = True
+
+            def _build_verifier_prompt(evidence_block: str, hs: str = hyp_summary) -> str:
+                return (
+                    f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
+                    f"CANDIDATE HYPOTHESES JSON:\n{hs}\n\n"
+                    f"RETRIEVED EVIDENCE CATALOGUE:\n{evidence_block}\n\n"
+                    f"REMAINING RESEARCH BUDGET: iterations={rem_iters}, "
+                    f"retrieval_calls={rem_calls}.\n"
+                    "Verify every claim strictly against the evidence blocks. Set "
+                    "needs_additional_research=true with follow_up_queries only if critical "
+                    "gaps remain."
+                )
+
+            candidate_prompt, ev_trimmed = self._fit_prompt_with_evidence(
+                system_prompt=VERIFIER_SYSTEM_PROMPT,
+                prompt_builder=_build_verifier_prompt,
+                initial_chars=self._bounds.max_context_chars,
+            )
+            est = (
+                estimate_token_count(VERIFIER_SYSTEM_PROMPT)
+                + estimate_token_count(candidate_prompt)
+                + 64
+            )
+            user_prompt = candidate_prompt
+            was_trimmed = was_trimmed or ev_trimmed
+            hyp_cap = cap
+            if est <= budget:
+                break
+
+        if was_trimmed:
+            note = (
+                f"Evidence verifier prompt context tightened (hyp_cap={hyp_cap}) "
+                "to preserve instructions inside LLM context budget."
+            )
+            if note not in warnings:
+                warnings.append(note)
         out, meta = self._call_llm_bounded(
             agent_name="evidence_verifier",
             step_order=step_idx,
@@ -851,21 +946,31 @@ class InvestigationAgentSuite:
         iteration = state.get("research_iterations", 1)
         warnings = list(state.get("warnings", []))
 
-        evidence_block = format_evidence_catalog_for_prompt(
-            self._catalog.to_prompt_dicts(),
-            max_context_chars=min(self._bounds.max_context_chars, 6000),
-        )
         verifier_out = state["verifier_output"]
         verified_summary = state.get("verified_reviews_json") or []
-        user_prompt = (
-            f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
-            f"VERIFIED CLAIMS:\n{verified_summary}\n\n"
-            f"CONTRADICTIONS DETECTED:\n{verifier_out.contradictions_detected}\n\n"
-            f"RETRIEVED EVIDENCE CATALOGUE:\n{evidence_block}\n\n"
-            "Compose the final structured investigation report. Present verified supported "
-            "findings first, preserve hypotheses/inferences distinctly, do NOT promote "
-            "unsupported claims to verified conclusions, and cite only E# refs."
+
+        def _build_composer_prompt(evidence_block: str) -> str:
+            return (
+                f"INVESTIGATION QUESTION:\n{state['question']}\n\n"
+                f"VERIFIED CLAIMS:\n{verified_summary}\n\n"
+                f"CONTRADICTIONS DETECTED:\n{verifier_out.contradictions_detected}\n\n"
+                f"RETRIEVED EVIDENCE CATALOGUE:\n{evidence_block}\n\n"
+                "Compose the final structured investigation report. Present verified supported "
+                "findings first, preserve hypotheses/inferences distinctly, do NOT promote "
+                "unsupported claims to verified conclusions, and cite only E# refs."
+            )
+
+        user_prompt, was_trimmed = self._fit_prompt_with_evidence(
+            system_prompt=REPORT_COMPOSER_SYSTEM_PROMPT,
+            prompt_builder=_build_composer_prompt,
+            initial_chars=min(self._bounds.max_context_chars, 6000),
         )
+        if was_trimmed:
+            note = (
+                "Report composer evidence block tightened deterministically to fit context budget."
+            )
+            if note not in warnings:
+                warnings.append(note)
         draft, meta = self._call_llm_bounded(
             agent_name="report_composer",
             step_order=step_idx,

@@ -38,6 +38,7 @@ from app.ai.rag.embeddings import (
     EmbeddingProvider,
     OllamaEmbeddingProvider,
     build_document_embedding_input,
+    ollama_model_matches,
 )
 from app.ai.retrieval.orchestrator import RetrievalOrchestrator
 from app.core.config import Settings, get_settings
@@ -533,11 +534,8 @@ def probe_local_ollama_status(settings: Settings) -> OllamaSmokeCheckResult:
     except httpx.HTTPError:
         reachable = False
 
-    embed_installed = any(
-        m == embed_target or m.startswith(f"{embed_target.split(':', 1)[0]}:") for m in installed
-    )
-    gen_base = gen_target.split(":", 1)[0]
-    gen_installed = any(m == gen_target or m.startswith(f"{gen_base}:") for m in installed)
+    embed_installed = any(ollama_model_matches(m, embed_target) for m in installed)
+    gen_installed = any(ollama_model_matches(m, gen_target) for m in installed)
 
     smoke_executed = False
     smoke_passed: bool | None = None
@@ -557,6 +555,7 @@ def probe_local_ollama_status(settings: Settings) -> OllamaSmokeCheckResult:
             timeout_seconds=settings.ai_embedding_timeout_seconds,
         )
         try:
+            resolved_rev = provider.fetch_model_revision()
             t_q = time.perf_counter()
             q_vec = provider.embed_query("SignatureVerifier verify_request")
             query_ms = round((time.perf_counter() - t_q) * 1000.0, 2)
@@ -569,7 +568,7 @@ def probe_local_ollama_status(settings: Settings) -> OllamaSmokeCheckResult:
             doc_ms = round((time.perf_counter() - t_d) * 1000.0, 2)
             observed_dims = len(q_vec)
             smoke_passed = len(q_vec) == 768 and len(d_vec) == 768
-            notes = "Live local Ollama embedding smoke check succeeded."
+            notes = f"Live local Ollama embedding smoke check succeeded ({resolved_rev})."
         except Exception as exc:  # pragma: no cover
             smoke_passed = False
             notes = f"Ollama reachable but embedding smoke check failed: {type(exc).__name__}"
@@ -665,6 +664,15 @@ def run_evaluation_suite(
     ollama_status = probe_local_ollama_status(settings)
     categories = sorted({c.category for c in loaded.dataset.cases})
 
+    provider_note = (
+        f"Live local-model benchmark uses OllamaEmbeddingProvider "
+        f"({provider.metadata.model_name}, revision {provider.metadata.model_revision}) "
+        "on local Ollama."
+        if provider.metadata.provider_name == "ollama"
+        else "Offline benchmark uses DeterministicTestEmbeddingProvider (token + character "
+        "trigram hashing) rather than live neural embeddings."
+    )
+
     return EvaluationReport(
         generated_at=datetime.now(UTC).isoformat(),
         dataset_name=loaded.dataset.dataset_name,
@@ -678,11 +686,7 @@ def run_evaluation_suite(
         tuning_experiments=tuning,
         ollama_verification=ollama_status,
         limitations=[
-            (
-                "Offline benchmark uses DeterministicTestEmbeddingProvider (token + character "
-                "trigram hashing) rather than live neural embeddings because Ollama is not "
-                "installed locally."
-            ),
+            provider_note,
             (
                 "Dense retrieval returns top-K cosine neighbors without a similarity threshold, "
                 "so ungrounded abstention queries are left to Milestone 6/Task 09 verification."

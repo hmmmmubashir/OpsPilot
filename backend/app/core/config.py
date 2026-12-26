@@ -140,7 +140,7 @@ class Settings(BaseSettings):
     ai_embedding_batch_size: int = Field(default=16, ge=1, le=256)
     ai_embedding_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     ai_embedding_concurrency: int = Field(default=1, ge=1, le=8)
-    ai_embedding_cpu_fallback_enabled: bool = True
+    ai_embedding_cpu_fallback_enabled: bool = False
     ai_embedding_max_input_chars: int = Field(default=24_000, ge=256, le=128_000)
     ai_embedding_max_input_tokens: int = Field(default=8192, ge=128, le=8192)
     ai_chunker_version: str = "v1"
