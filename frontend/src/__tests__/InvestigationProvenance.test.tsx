@@ -694,7 +694,7 @@ describe("Task 13 Milestone 2 Frontend Investigation-to-Proposal & Bidirectional
     expect(within(e3Label!).getByRole("checkbox")).toBeDisabled();
     expect(within(e3Label!).getByText(/Different repository/i)).toBeInTheDocument();
 
-    // Select finding 1 and evidence E1 + E2, then attach ONLY E1 to file operation
+    // Select finding 1 and evidence E1 + E2, then explicitly attach finding 1 + ONLY E1 to Operation #1
     const findingLabel = screen
       .getByText("calculate_retry_delay omits 30s upper bound")
       .closest("label")!;
@@ -705,8 +705,11 @@ describe("Task 13 Milestone 2 Frontend Investigation-to-Proposal & Bidirectional
     fireEvent.click(within(e1Label).getByRole("checkbox"));
     fireEvent.click(within(e2Label).getByRole("checkbox"));
 
-    // Explicit per-operation toggle attaches E1 (does NOT auto-attach E2 unless toggled)
-    fireEvent.click(screen.getByRole("button", { name: "E1 · main.py" }));
+    fireEvent.change(screen.getByLabelText("File operation finding reference"), {
+      target: { value: FINDING_SUP_ID },
+    });
+    // Explicit per-operation checkbox attaches E1 (does NOT auto-attach E2 unless checked)
+    fireEvent.click(screen.getByLabelText("Attach E1 to operation 1"));
 
     fireEvent.change(screen.getByPlaceholderText("40-char git blob SHA"), {
       target: { value: "5".repeat(40) },
@@ -1005,12 +1008,298 @@ describe("Task 13 Milestone 2 Frontend Investigation-to-Proposal & Bidirectional
     // 4. Viewer visiting ?create=1 sees read-only warning instead of create dialog
     vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(makeUser("viewer"));
     vi.spyOn(organizationService, "listOrganizations").mockResolvedValue(makeOrgs("viewer"));
-    renderApp([
+    const viewerView = renderApp([
       `/approvals?create=1&projectId=${PROJ_A_ID}&investigationId=${INV_DONE_ID}`,
     ]);
     expect(
       await screen.findByText(/Your current role \(viewer\) is read-only and cannot create action proposals/i),
     ).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "New Action Proposal" })).not.toBeInTheDocument();
+    viewerView.unmount();
+  });
+
+  it("keeps Operation Provenance Links, Provenance Review summary, and POST payload synchronized across selection, removal, and multiple operations", async () => {
+    const REPRO_INV_ID = "52ea25c7-58bf-4261-bcc9-e367d2df353b";
+    const REPRO_FINDING_ID = "f0000000-0000-0000-0000-000000000001";
+    const REPRO_INV = makeInvestigation({
+      id: REPRO_INV_ID,
+      status: "completed",
+      repository_id: REPO_A_ID,
+      snapshot_id: SNAP_NEW_ID,
+      resolved_snapshot_id: SNAP_NEW_ID,
+      resolved_commit_sha: COMMIT_NEW,
+      question: "Why does retry delay exceed 30s?",
+    });
+    const reproReport: InvestigationReportResponse = {
+      ...makeReport(REPRO_INV, SNAP_NEW_ID),
+      findings: [
+        {
+          id: REPRO_FINDING_ID,
+          finding_order: 1,
+          title: "Implementation vs. policy discrepancy",
+          finding_type: "verified_finding",
+          support_status: "supported",
+          severity: "high",
+          confidence_score: 0.95,
+          statement: "main.py omits min(..., 30) cap required by docs/retry-policy.md.",
+          observed_facts: ["No cap in main.py"],
+          inferred_explanations: [],
+          verification_notes: "Verified against E1 and E2.",
+          citations: [],
+        },
+      ],
+      evidence: [
+        {
+          id: EV_1_ID,
+          evidence_ref: "E1",
+          document_id: "doc-1",
+          document_version_id: "ver-1",
+          document_chunk_id: "chk-1",
+          repository_id: null,
+          repository_snapshot_id: null,
+          file_path: "docs/retry-policy.md",
+          source_type: "uploaded_doc",
+          language: "Markdown",
+          start_line: 1,
+          end_line: 12,
+          commit_sha: null,
+          git_blob_sha: null,
+          excerpt: "Max delay is 30 seconds.",
+          rrf_score: 0.9,
+          retrieval_lanes: ["dense"],
+        },
+        {
+          id: EV_2_ID,
+          evidence_ref: "E2",
+          document_id: "doc-2",
+          document_version_id: "ver-2",
+          document_chunk_id: "chk-2",
+          repository_id: REPO_A_ID,
+          repository_snapshot_id: SNAP_NEW_ID,
+          file_path: "main.py",
+          source_type: "repo_file",
+          language: "Python",
+          start_line: 5,
+          end_line: 11,
+          commit_sha: COMMIT_NEW,
+          git_blob_sha: "5".repeat(40),
+          excerpt: "return BASE_DELAY_SECONDS * (2 ** attempt)",
+          rrf_score: 0.95,
+          retrieval_lanes: ["dense", "lexical"],
+        },
+        {
+          id: EV_3_ID,
+          evidence_ref: "E3",
+          document_id: "doc-3",
+          document_version_id: "ver-3",
+          document_chunk_id: "chk-3",
+          repository_id: REPO_A_ID,
+          repository_snapshot_id: SNAP_OLD_ID,
+          file_path: "legacy.py",
+          source_type: "repo_file",
+          language: "Python",
+          start_line: 1,
+          end_line: 5,
+          commit_sha: COMMIT_OLD,
+          git_blob_sha: "6".repeat(40),
+          excerpt: "OLD_CAP = 10",
+          rrf_score: 0.6,
+          retrieval_lanes: ["lexical"],
+        },
+      ],
+    };
+
+    vi.spyOn(investigationService, "getInvestigation").mockResolvedValue(REPRO_INV);
+    vi.spyOn(investigationService, "listInvestigations").mockResolvedValue({
+      items: [REPRO_INV],
+      total: 1,
+      limit: 100,
+      offset: 0,
+    });
+    vi.spyOn(investigationService, "getInvestigationSteps").mockResolvedValue({
+      investigation_id: REPRO_INV_ID,
+      status: "completed",
+      job_id: null,
+      job_status: "completed",
+      attempt_count: 1,
+      max_attempts: 2,
+      execution_metadata: {},
+      steps: [],
+      events: [],
+    });
+    vi.spyOn(investigationService, "getInvestigationReport").mockResolvedValue(reproReport);
+    vi.spyOn(approvalService, "listProjectProposals").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 20,
+      offset: 0,
+    });
+
+    const createdResult = makeLinkedProposalDetail({
+      id: "repro-prop-1",
+      source_investigation_id: REPRO_INV_ID,
+      status: "DRAFT",
+    });
+    const createSpy = vi
+      .spyOn(approvalService, "createDraftProposal")
+      .mockResolvedValue(createdResult);
+    vi.spyOn(approvalService, "submitProposal").mockResolvedValue({
+      ...createdResult,
+      status: "PENDING_APPROVAL",
+    });
+
+    renderApp([`/projects/${PROJ_A_ID}/investigations/${REPRO_INV_ID}`]);
+
+    const createButtons = await screen.findAllByRole("button", { name: "Create Action Proposal" });
+    fireEvent.click(createButtons[0]);
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: "New Action Proposal" }),
+    ).toBeInTheDocument();
+
+    // 1. Select finding & evidence E1, E2 globally; verify E3 from SNAP_OLD is disabled
+    const findingLabel = (
+      await within(dialog).findByText("Implementation vs. policy discrepancy")
+    ).closest("label")!;
+    fireEvent.click(within(findingLabel).getByRole("checkbox"));
+
+    const e1Label = within(dialog).getByText(/docs\/retry-policy\.md:1-12/i).closest("label")!;
+    const e2Label = within(dialog).getByText(/main\.py:5-11/i).closest("label")!;
+    const e3Label = within(dialog).getByText(/legacy\.py:1-5/i).closest("label")!;
+    fireEvent.click(within(e1Label).getByRole("checkbox"));
+    fireEvent.click(within(e2Label).getByRole("checkbox"));
+    expect(within(e3Label).getByRole("checkbox")).toBeDisabled();
+    expect(within(e3Label).getByText(/Different snapshot/i)).toBeInTheDocument();
+
+    // Before attaching to Operation #1, both Operation #1 & Review Summary show 0 operation provenance
+    const op1Panel = within(dialog).getByTestId("file-operation-1");
+    expect(within(op1Panel).getByText("No operation provenance attached")).toBeInTheDocument();
+    expect(within(op1Panel).getByLabelText("Attach E1 to operation 1")).not.toBeChecked();
+    expect(within(op1Panel).getByLabelText("Attach E2 to operation 1")).not.toBeChecked();
+
+    const summary = within(dialog).getByTestId("provenance-review-summary");
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 2 linked evidence items · 0 operations with provenance references/i,
+    );
+
+    // 2. Assign primary finding + E1 & E2 to Operation #1
+    fireEvent.change(within(op1Panel).getByLabelText("File operation finding reference"), {
+      target: { value: REPRO_FINDING_ID },
+    });
+    fireEvent.click(within(op1Panel).getByLabelText("Attach E1 to operation 1"));
+    fireEvent.click(within(op1Panel).getByLabelText("Attach E2 to operation 1"));
+
+    expect(within(op1Panel).getByText("Attached: finding + E1, E2")).toBeInTheDocument();
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 2 linked evidence items · 1 operation with provenance references/i,
+    );
+    expect(summary).toHaveTextContent(
+      /Finding: Implementation vs\. policy discrepancy · Evidence: E1, E2/i,
+    );
+
+    // 3. Removing global evidence E2 synchronously removes E2 from Operation #1 & updates summary
+    fireEvent.click(within(e2Label).getByRole("checkbox"));
+    expect(within(op1Panel).getByText("Attached: finding + E1")).toBeInTheDocument();
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 1 linked evidence item · 1 operation with provenance references/i,
+    );
+    expect(summary).toHaveTextContent(
+      /Finding: Implementation vs\. policy discrepancy · Evidence: E1/i,
+    );
+
+    // Re-enable global E2 and attach it again
+    fireEvent.click(within(e2Label).getByRole("checkbox"));
+    fireEvent.click(within(op1Panel).getByLabelText("Attach E2 to operation 1"));
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 2 linked evidence items · 1 operation with provenance references/i,
+    );
+
+    // 4. Add a second file operation & verify independent multi-op provenance + removal cascade
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add File Operation" }));
+    const op2Panel = within(dialog).getByTestId("file-operation-2");
+    fireEvent.change(within(op2Panel).getByLabelText("Operation 2 type"), {
+      target: { value: "CREATE_FILE" },
+    });
+    fireEvent.change(within(op2Panel).getByLabelText("Operation 2 path"), {
+      target: { value: "tests/test_retry.py" },
+    });
+    fireEvent.change(within(op2Panel).getByLabelText("Operation 2 proposed content"), {
+      target: { value: "def test_cap():\n    assert True\n" },
+    });
+    fireEvent.change(within(op2Panel).getByLabelText("File operation 2 finding reference"), {
+      target: { value: REPRO_FINDING_ID },
+    });
+    fireEvent.click(within(op2Panel).getByLabelText("Attach E1 to operation 2"));
+
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 2 linked evidence items · 2 operations with provenance references/i,
+    );
+
+    // Unchecking global finding synchronously clears findingRef from BOTH operations
+    fireEvent.click(within(findingLabel).getByRole("checkbox"));
+    expect(within(op1Panel).getByText("Attached: E1, E2")).toBeInTheDocument();
+    expect(within(op2Panel).getByText("Attached: E1")).toBeInTheDocument();
+
+    // Re-check finding and attach to Operation #1 only (leave Operation #2 with E1 only)
+    fireEvent.click(within(findingLabel).getByRole("checkbox"));
+    fireEvent.change(within(op1Panel).getByLabelText("File operation finding reference"), {
+      target: { value: REPRO_FINDING_ID },
+    });
+
+    // Switch Operation #1 to MODIFY_FILE with valid path/blob/content and submit
+    fireEvent.change(within(op1Panel).getByLabelText("Operation 1 type"), {
+      target: { value: "MODIFY_FILE" },
+    });
+    fireEvent.change(within(op1Panel).getByLabelText("Operation 1 path"), {
+      target: { value: "main.py" },
+    });
+    fireEvent.change(within(op1Panel).getByLabelText("Operation 1 expected blob sha"), {
+      target: { value: "5".repeat(40) },
+    });
+    fireEvent.change(within(op1Panel).getByLabelText("Operation 1 proposed content"), {
+      target: { value: "return min(BASE_DELAY_SECONDS * (2 ** attempt), 30)\n" },
+    });
+
+    expect(summary).toHaveTextContent(
+      /1 linked finding · 2 linked evidence items · 2 operations with provenance references/i,
+    );
+    expect(summary).toHaveTextContent(
+      /Op #1 \(main\.py · MODIFY_FILE\):.*Finding: Implementation vs\. policy discrepancy · Evidence: E1, E2/i,
+    );
+    expect(summary).toHaveTextContent(
+      /Op #2 \(tests\/test_retry\.py · CREATE_FILE\):.*Finding: None · Evidence: E1/i,
+    );
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create & Submit" }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        ORG_A_ID,
+        PROJ_A_ID,
+        expect.objectContaining({
+          source_investigation_id: REPRO_INV_ID,
+          finding_ids: [REPRO_FINDING_ID],
+          evidence_ids: [EV_1_ID, EV_2_ID],
+          file_operations: [
+            expect.objectContaining({
+              path: "main.py",
+              operation_type: "MODIFY_FILE",
+              source_metadata: expect.objectContaining({
+                finding_ref: REPRO_FINDING_ID,
+                evidence_refs: ["E1", "E2"],
+              }),
+            }),
+            expect.objectContaining({
+              path: "tests/test_retry.py",
+              operation_type: "CREATE_FILE",
+              source_metadata: expect.objectContaining({
+                finding_ref: null,
+                evidence_refs: ["E1"],
+              }),
+            }),
+          ],
+        }),
+      );
+    });
   });
 });

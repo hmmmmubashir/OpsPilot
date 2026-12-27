@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -9,6 +9,7 @@ import {
   Loader2,
   Plus,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -36,7 +37,11 @@ import { useProjectRepositories } from "@/hooks/useRepositories";
 import { useRepositorySyncJobs } from "@/hooks/useRepositorySync";
 import { cn } from "@/lib/utils";
 import { ApiClientError } from "@/types/api";
-import type { ActionProposalDetail, ProposalActionType } from "@/types/approval";
+import type {
+  ActionProposalDetail,
+  ProposalActionType,
+  ProposedFileOperation,
+} from "@/types/approval";
 import { isActiveIngestionStatus } from "@/types/ingestion";
 import type { InvestigationEvidenceItem } from "@/types/investigation";
 import type { Project } from "@/types/project";
@@ -58,12 +63,330 @@ export interface CreateProposalDialogProps {
   onCreated: (proposal: ActionProposalDetail) => void;
 }
 
+type FileOperationType = "CREATE_FILE" | "MODIFY_FILE" | "DELETE_FILE";
+
+interface FileOperationDraft {
+  id: string;
+  path: string;
+  operationType: FileOperationType;
+  expectedBlobSha: string;
+  proposedContent: string;
+  unifiedDiff: string;
+  findingRef: string;
+  evidenceRefs: string[];
+}
+
+interface ProposalDraftState {
+  actionType: ProposalActionType;
+  selectedFindingIds: string[];
+  selectedEvidenceIds: string[];
+  fileOperations: FileOperationDraft[];
+}
+
+type ProposalDraftAction =
+  | {
+      type: "RESET";
+      actionType: ProposalActionType;
+      initialFindingId?: string;
+      initialFilePath?: string;
+    }
+  | {
+      type: "HYDRATE_PROVENANCE";
+      findingIds: string[];
+      evidenceIds: string[];
+      initialFindingRef: string;
+      initialEvidenceRefs: string[];
+      suggestedFilePath?: string;
+      suggestedOpType?: FileOperationType;
+    }
+  | { type: "CLEAR_PROVENANCE" }
+  | { type: "SET_ACTION_TYPE"; actionType: ProposalActionType }
+  | { type: "TOGGLE_FINDING"; findingId: string }
+  | { type: "TOGGLE_EVIDENCE"; evidence: InvestigationEvidenceItem }
+  | {
+      type: "PRUNE_INCOMPATIBLE_EVIDENCE";
+      allowedEvidenceIds: Set<string>;
+      allowedEvidenceRefs: Set<string>;
+    }
+  | { type: "ADD_OPERATION" }
+  | { type: "REMOVE_OPERATION"; id: string }
+  | {
+      type: "UPDATE_OPERATION";
+      id: string;
+      patch: Partial<Omit<FileOperationDraft, "id" | "evidenceRefs">>;
+    }
+  | {
+      type: "TOGGLE_OP_EVIDENCE";
+      opId: string;
+      evidenceRef: string;
+      allowedEvidenceRefs: Set<string>;
+    }
+  | {
+      type: "ATTACH_ALL_EVIDENCE_TO_OP";
+      opId: string;
+      evidenceRefs: string[];
+    }
+  | { type: "CLEAR_OP_PROVENANCE"; opId: string };
+
 const ACTION_TYPES: Array<{ value: ProposalActionType; label: string }> = [
   { value: "CREATE_FILE", label: "Create File (CREATE_FILE)" },
   { value: "MODIFY_FILE", label: "Modify File (MODIFY_FILE)" },
   { value: "DELETE_FILE", label: "Delete File (DELETE_FILE)" },
   { value: "CREATE_PULL_REQUEST", label: "Create Pull Request (CREATE_PULL_REQUEST)" },
 ];
+
+function toFileOperationType(actionType: ProposalActionType): FileOperationType {
+  return actionType === "CREATE_PULL_REQUEST" ? "MODIFY_FILE" : actionType;
+}
+
+function makeOperationDraft(
+  id: string,
+  overrides: Partial<FileOperationDraft> = {},
+): FileOperationDraft {
+  return {
+    id,
+    path: "",
+    operationType: "CREATE_FILE",
+    expectedBlobSha: "",
+    proposedContent: "",
+    unifiedDiff: "",
+    findingRef: "",
+    evidenceRefs: [],
+    ...overrides,
+  };
+}
+
+function createInitialDraftState(
+  actionType: ProposalActionType,
+  initialFindingId?: string,
+  initialFilePath?: string,
+): ProposalDraftState {
+  return {
+    actionType,
+    selectedFindingIds: initialFindingId ? [initialFindingId] : [],
+    selectedEvidenceIds: [],
+    fileOperations: [
+      makeOperationDraft("op-1", {
+        path: initialFilePath || "",
+        operationType: toFileOperationType(actionType),
+        findingRef: initialFindingId || "",
+        evidenceRefs: [],
+      }),
+    ],
+  };
+}
+
+function proposalDraftReducer(
+  state: ProposalDraftState,
+  action: ProposalDraftAction,
+): ProposalDraftState {
+  switch (action.type) {
+    case "RESET":
+      return createInitialDraftState(
+        action.actionType,
+        action.initialFindingId,
+        action.initialFilePath,
+      );
+
+    case "CLEAR_PROVENANCE":
+      return {
+        ...state,
+        selectedFindingIds: [],
+        selectedEvidenceIds: [],
+        fileOperations: state.fileOperations.map((op) => ({
+          ...op,
+          findingRef: "",
+          evidenceRefs: [],
+        })),
+      };
+
+    case "HYDRATE_PROVENANCE": {
+      const nextActionType: ProposalActionType =
+        action.suggestedOpType && state.actionType === "CREATE_FILE"
+          ? action.suggestedOpType
+          : state.actionType;
+      return {
+        ...state,
+        actionType: nextActionType,
+        selectedFindingIds: action.findingIds,
+        selectedEvidenceIds: action.evidenceIds,
+        fileOperations: state.fileOperations.map((op, index) =>
+          index === 0
+            ? {
+                ...op,
+                path: op.path || action.suggestedFilePath || "",
+                operationType:
+                  action.suggestedOpType && op.operationType === "CREATE_FILE"
+                    ? action.suggestedOpType
+                    : op.operationType,
+                findingRef: action.initialFindingRef,
+                evidenceRefs: action.initialEvidenceRefs,
+              }
+            : {
+                ...op,
+                findingRef: action.findingIds.includes(op.findingRef) ? op.findingRef : "",
+                evidenceRefs: op.evidenceRefs.filter((r) =>
+                  action.initialEvidenceRefs.includes(r.toUpperCase()),
+                ),
+              },
+        ),
+      };
+    }
+
+    case "SET_ACTION_TYPE": {
+      const mappedOpType = toFileOperationType(action.actionType);
+      return {
+        ...state,
+        actionType: action.actionType,
+        fileOperations:
+          state.fileOperations.length === 1
+            ? [{ ...state.fileOperations[0], operationType: mappedOpType }]
+            : state.fileOperations,
+      };
+    }
+
+    case "TOGGLE_FINDING": {
+      const exists = state.selectedFindingIds.includes(action.findingId);
+      const nextFindingIds = exists
+        ? state.selectedFindingIds.filter((id) => id !== action.findingId)
+        : [...state.selectedFindingIds, action.findingId];
+
+      // Removing a finding synchronously clears any operation findingRef referencing it
+      const nextOps = exists
+        ? state.fileOperations.map((op) =>
+            op.findingRef === action.findingId ? { ...op, findingRef: "" } : op,
+          )
+        : state.fileOperations;
+
+      return {
+        ...state,
+        selectedFindingIds: nextFindingIds,
+        fileOperations: nextOps,
+      };
+    }
+
+    case "TOGGLE_EVIDENCE": {
+      const exists = state.selectedEvidenceIds.includes(action.evidence.id);
+      const upperRef = action.evidence.evidence_ref.toUpperCase();
+      const nextEvidenceIds = exists
+        ? state.selectedEvidenceIds.filter((id) => id !== action.evidence.id)
+        : [...state.selectedEvidenceIds, action.evidence.id];
+
+      // Removing an evidence item synchronously strips its evidence_ref from every operation
+      const nextOps = exists
+        ? state.fileOperations.map((op) => ({
+            ...op,
+            evidenceRefs: op.evidenceRefs.filter((ref) => ref.toUpperCase() !== upperRef),
+          }))
+        : state.fileOperations;
+
+      return {
+        ...state,
+        selectedEvidenceIds: nextEvidenceIds,
+        fileOperations: nextOps,
+      };
+    }
+
+    case "PRUNE_INCOMPATIBLE_EVIDENCE": {
+      const nextEvidenceIds = state.selectedEvidenceIds.filter((id) =>
+        action.allowedEvidenceIds.has(id),
+      );
+      const nextOps = state.fileOperations.map((op) => ({
+        ...op,
+        evidenceRefs: op.evidenceRefs.filter((ref) =>
+          action.allowedEvidenceRefs.has(ref.toUpperCase()),
+        ),
+      }));
+      const unchangedIds =
+        nextEvidenceIds.length === state.selectedEvidenceIds.length &&
+        nextEvidenceIds.every((id, i) => id === state.selectedEvidenceIds[i]);
+      const unchangedOps = nextOps.every(
+        (op, i) =>
+          op.evidenceRefs.length === state.fileOperations[i].evidenceRefs.length &&
+          op.evidenceRefs.every((ref, j) => ref === state.fileOperations[i].evidenceRefs[j]),
+      );
+      if (unchangedIds && unchangedOps) {
+        return state;
+      }
+      return {
+        ...state,
+        selectedEvidenceIds: nextEvidenceIds,
+        fileOperations: nextOps,
+      };
+    }
+
+    case "ADD_OPERATION": {
+      if (state.fileOperations.length >= 20) return state;
+      const nextId = `op-${Date.now()}-${state.fileOperations.length + 1}`;
+      return {
+        ...state,
+        fileOperations: [
+          ...state.fileOperations,
+          makeOperationDraft(nextId, {
+            operationType: toFileOperationType(state.actionType),
+          }),
+        ],
+      };
+    }
+
+    case "REMOVE_OPERATION": {
+      if (state.fileOperations.length <= 1) return state;
+      return {
+        ...state,
+        fileOperations: state.fileOperations.filter((op) => op.id !== action.id),
+      };
+    }
+
+    case "UPDATE_OPERATION":
+      return {
+        ...state,
+        fileOperations: state.fileOperations.map((op) =>
+          op.id === action.id ? { ...op, ...action.patch } : op,
+        ),
+      };
+
+    case "TOGGLE_OP_EVIDENCE": {
+      const upperRef = action.evidenceRef.toUpperCase();
+      if (!action.allowedEvidenceRefs.has(upperRef)) {
+        return state;
+      }
+      return {
+        ...state,
+        fileOperations: state.fileOperations.map((op) => {
+          if (op.id !== action.opId) return op;
+          const exists = op.evidenceRefs.includes(upperRef);
+          const nextRefs = exists
+            ? op.evidenceRefs.filter((r) => r !== upperRef)
+            : [...op.evidenceRefs, upperRef].sort();
+          return { ...op, evidenceRefs: nextRefs };
+        }),
+      };
+    }
+
+    case "ATTACH_ALL_EVIDENCE_TO_OP": {
+      const uniqueSorted = Array.from(
+        new Set(action.evidenceRefs.map((r) => r.toUpperCase())),
+      ).sort();
+      return {
+        ...state,
+        fileOperations: state.fileOperations.map((op) =>
+          op.id === action.opId ? { ...op, evidenceRefs: uniqueSorted } : op,
+        ),
+      };
+    }
+
+    case "CLEAR_OP_PROVENANCE":
+      return {
+        ...state,
+        fileOperations: state.fileOperations.map((op) =>
+          op.id === action.opId ? { ...op, findingRef: "", evidenceRefs: [] } : op,
+        ),
+      };
+
+    default:
+      return state;
+  }
+}
 
 function isEligibleInvestigationStatus(status: string | null | undefined): boolean {
   return status === "completed" || status === "partial";
@@ -111,25 +434,22 @@ export function CreateProposalDialog({
   const [pinnedInvestigationSnapshotId, setPinnedInvestigationSnapshotId] = useState<string | null>(
     initialSnapshotId || null,
   );
-  const [actionType, setActionType] = useState<ProposalActionType>("CREATE_FILE");
+
+  const initialDialogAction: ProposalActionType =
+    initialFindingId || initialFilePath ? "MODIFY_FILE" : "CREATE_FILE";
+  const [draft, dispatch] = useReducer(
+    proposalDraftReducer,
+    createInitialDraftState(initialDialogAction, initialFindingId, initialFilePath),
+  );
+
   const [title, setTitle] = useState(initialTitle || "");
   const [description, setDescription] = useState(initialDescription || "");
   const [targetBranch, setTargetBranch] = useState("main");
   const [baseCommitSha, setBaseCommitSha] = useState("");
-  const [filePath, setFilePath] = useState(initialFilePath || "");
-  const [expectedBlobSha, setExpectedBlobSha] = useState("");
-  const [proposedContent, setProposedContent] = useState("");
-  const [unifiedDiff, setUnifiedDiff] = useState("");
   const [prTitle, setPrTitle] = useState("");
   const [prBody, setPrBody] = useState("");
   const [prHeadBranch, setPrHeadBranch] = useState("fix/proposal");
   const [autoSubmit, setAutoSubmit] = useState(true);
-  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>(
-    initialFindingId ? [initialFindingId] : [],
-  );
-  const [primaryFindingRef, setPrimaryFindingRef] = useState<string>(initialFindingId || "");
-  const [selectedEvidenceIds, setSelectedEvidenceIds] = useState<string[]>([]);
-  const [opEvidenceRefs, setOpEvidenceRefs] = useState<string[]>([]);
   const [provenanceExpanded, setProvenanceExpanded] = useState(Boolean(initialInvestigationId));
   const [multiRepoNotice, setMultiRepoNotice] = useState<string | null>(null);
   const [contextWarning, setContextWarning] = useState<string | null>(prefillNotice ?? null);
@@ -169,23 +489,22 @@ export function CreateProposalDialog({
       setSnapshotId(projectMissing ? "" : initialSnapshotId || "");
       setPinnedInvestigationSnapshotId(projectMissing ? null : initialSnapshotId || null);
       hasExplicitRepoRef.current = Boolean(!projectMissing && initialRepositoryId);
-      setActionType(initialFindingId || initialFilePath ? "MODIFY_FILE" : "CREATE_FILE");
+
+      dispatch({
+        type: "RESET",
+        actionType: initialFindingId || initialFilePath ? "MODIFY_FILE" : "CREATE_FILE",
+        initialFindingId: !projectMissing ? initialFindingId : undefined,
+        initialFilePath: initialFilePath || "",
+      });
+
       setTitle(initialTitle || "");
       setDescription(initialDescription || "");
       setTargetBranch("main");
       setBaseCommitSha("");
-      setFilePath(initialFilePath || "");
-      setExpectedBlobSha("");
-      setProposedContent("");
-      setUnifiedDiff("");
       setPrTitle("");
       setPrBody("");
       setPrHeadBranch("fix/proposal");
       setAutoSubmit(true);
-      setSelectedFindingIds(!projectMissing && initialFindingId ? [initialFindingId] : []);
-      setPrimaryFindingRef(!projectMissing && initialFindingId ? initialFindingId : "");
-      setSelectedEvidenceIds([]);
-      setOpEvidenceRefs([]);
       setProvenanceExpanded(Boolean(!projectMissing && initialInvestigationId));
       setMultiRepoNotice(null);
       setFormError(null);
@@ -362,8 +681,6 @@ export function CreateProposalDialog({
 
     if (initialFindingId && !requestedFinding) {
       setContextWarning("Requested finding from URL was not found in this investigation.");
-      setSelectedFindingIds([]);
-      setPrimaryFindingRef("");
     }
 
     let resolvedRepoId = initialRepositoryId || inv.repository_id || "";
@@ -373,7 +690,9 @@ export function CreateProposalDialog({
     if (!resolvedRepoId) {
       const candidateItems = requestedFinding ? requestedFinding.citations : report.evidence;
       const distinctRepoIds = Array.from(
-        new Set(candidateItems.map((item) => item.repository_id).filter((id): id is string => Boolean(id))),
+        new Set(
+          candidateItems.map((item) => item.repository_id).filter((id): id is string => Boolean(id)),
+        ),
       );
       if (distinctRepoIds.length === 1) {
         resolvedRepoId = distinctRepoIds[0];
@@ -419,23 +738,30 @@ export function CreateProposalDialog({
     }
 
     if (requestedFinding) {
-      setSelectedFindingIds([requestedFinding.id]);
-      setPrimaryFindingRef(requestedFinding.id);
-
       const compatCites = requestedFinding.citations.filter((cite) => {
         if (cite.repository_id === null) return true;
         if (!resolvedRepoId || cite.repository_id !== resolvedRepoId) return false;
-        if (resolvedSnapId && cite.repository_snapshot_id && cite.repository_snapshot_id !== resolvedSnapId) {
+        if (
+          resolvedSnapId &&
+          cite.repository_snapshot_id &&
+          cite.repository_snapshot_id !== resolvedSnapId
+        ) {
           return false;
         }
         return true;
       });
-      setSelectedEvidenceIds(
-        Array.from(new Set(compatCites.map((cite) => cite.evidence_item_id))),
-      );
-      setOpEvidenceRefs(
-        Array.from(new Set(compatCites.map((cite) => cite.evidence_ref.toUpperCase()))),
-      );
+      const firstRepoCite = compatCites.find((c) => c.source_type === "repo_file");
+      dispatch({
+        type: "HYDRATE_PROVENANCE",
+        findingIds: [requestedFinding.id],
+        evidenceIds: Array.from(new Set(compatCites.map((cite) => cite.evidence_item_id))),
+        initialFindingRef: requestedFinding.id,
+        initialEvidenceRefs: Array.from(
+          new Set(compatCites.map((cite) => cite.evidence_ref.toUpperCase())),
+        ).sort(),
+        suggestedFilePath: firstRepoCite?.file_path,
+        suggestedOpType: firstRepoCite ? "MODIFY_FILE" : undefined,
+      });
       setTitle((prev) => prev || `Fix: ${requestedFinding.title}`.slice(0, 200));
       setDescription(
         (prev) =>
@@ -445,11 +771,8 @@ export function CreateProposalDialog({
             2000,
           ),
       );
-      const firstRepoCite = compatCites.find((c) => c.source_type === "repo_file");
-      if (firstRepoCite) {
-        setFilePath((prev) => prev || firstRepoCite.file_path);
-        setActionType((prev) => (prev === "CREATE_FILE" ? "MODIFY_FILE" : prev));
-      }
+    } else if (initialFindingId) {
+      dispatch({ type: "CLEAR_PROVENANCE" });
     } else if (sourceInvestigationId) {
       setTitle((prev) => prev || `Remediation: ${inv.question}`.slice(0, 200));
       setDescription(
@@ -504,7 +827,6 @@ export function CreateProposalDialog({
       if (pinnedMatch && !baseCommitSha) {
         setBaseCommitSha(pinnedMatch.commit_sha);
       }
-      // Preserve pinned snapshot even if stale/missing so mismatch warning is shown explicitly
       return;
     }
     if (!allSnapshots.some((s) => s.id === snapshotId)) {
@@ -514,6 +836,7 @@ export function CreateProposalDialog({
     }
   }, [
     repositoryId,
+    sourceInvestigationId,
     allSnapshots,
     latestEligibleSnapshot,
     snapshotId,
@@ -530,29 +853,29 @@ export function CreateProposalDialog({
     return map;
   }, [report, repositoryId, snapshotId]);
 
-  const pruneIncompatibleEvidence = (nextRepoId: string, nextSnapId: string) => {
+  const pruneForNextContext = (nextRepoId: string, nextSnapId: string) => {
     if (!report) return;
-    const compatIds = new Set(
+    const allowedIds = new Set(
       report.evidence
         .filter((ev) => isEvidenceCompatible(ev, nextRepoId, nextSnapId).compatible)
         .map((ev) => ev.id),
     );
-    const compatRefs = new Set(
+    const allowedRefs = new Set(
       report.evidence
-        .filter((ev) => compatIds.has(ev.id))
+        .filter((ev) => allowedIds.has(ev.id) && draft.selectedEvidenceIds.includes(ev.id))
         .map((ev) => ev.evidence_ref.toUpperCase()),
     );
-    setSelectedEvidenceIds((prev) => prev.filter((id) => compatIds.has(id)));
-    setOpEvidenceRefs((prev) => prev.filter((ref) => compatRefs.has(ref.toUpperCase())));
+    dispatch({
+      type: "PRUNE_INCOMPATIBLE_EVIDENCE",
+      allowedEvidenceIds: allowedIds,
+      allowedEvidenceRefs: allowedRefs,
+    });
   };
 
   const handleInvestigationChange = (nextInvId: string) => {
     appliedReportKeyRef.current = null;
     setSourceInvestigationId(nextInvId);
-    setSelectedFindingIds([]);
-    setPrimaryFindingRef("");
-    setSelectedEvidenceIds([]);
-    setOpEvidenceRefs([]);
+    dispatch({ type: "CLEAR_PROVENANCE" });
     setPinnedInvestigationSnapshotId(null);
     setMultiRepoNotice(null);
     setContextWarning(null);
@@ -570,7 +893,7 @@ export function CreateProposalDialog({
     setPinnedInvestigationSnapshotId(null);
     setSnapshotId("");
     setBaseCommitSha("");
-    pruneIncompatibleEvidence(nextRepoId, "");
+    pruneForNextContext(nextRepoId, "");
   };
 
   const handleSnapshotChange = (nextSnapId: string) => {
@@ -582,79 +905,116 @@ export function CreateProposalDialog({
     if (snap) {
       setBaseCommitSha(snap.commit_sha);
     }
-    pruneIncompatibleEvidence(repositoryId, nextSnapId);
+    pruneForNextContext(repositoryId, nextSnapId);
   };
 
-  const toggleFinding = (findingId: string) => {
-    setSelectedFindingIds((prev) => {
-      const exists = prev.includes(findingId);
-      const next = exists ? prev.filter((id) => id !== findingId) : [...prev, findingId];
-      if (exists && primaryFindingRef === findingId) {
-        setPrimaryFindingRef(next[0] ?? "");
-      } else if (!exists && !primaryFindingRef) {
-        setPrimaryFindingRef(findingId);
-      }
-      return next;
-    });
-  };
+  // Single authoritative validated provenance model driving BOTH Review Summary & POST payload
+  const validatedProvenance = useMemo(() => {
+    const isLinked = Boolean(sourceInvestigationId) && !invInaccessible && !invStatusIneligible;
+    if (!isLinked) {
+      return {
+        isLinked: false,
+        linkedFindings: [],
+        linkedFindingIds: [] as string[],
+        linkedEvidenceItems: [] as InvestigationEvidenceItem[],
+        linkedEvidenceIds: [] as string[],
+        allowedEvidenceRefs: new Set<string>(),
+        operations: draft.fileOperations.map((op) => ({
+          id: op.id,
+          path: op.path.trim(),
+          operationType: op.operationType,
+          findingRef: null as string | null,
+          findingTitle: null as string | null,
+          evidenceRefs: [] as string[],
+          hasProvenance: false,
+        })),
+        operationsWithProvenanceCount: 0,
+      };
+    }
 
-  const toggleEvidence = (ev: InvestigationEvidenceItem) => {
-    const compat = compatibleEvidenceMap.get(ev.id);
-    if (compat && !compat.compatible) return;
-    const upperRef = ev.evidence_ref.toUpperCase();
-    setSelectedEvidenceIds((prev) => {
-      const exists = prev.includes(ev.id);
-      if (exists) {
-        setOpEvidenceRefs((refs) => refs.filter((r) => r !== upperRef));
-        return prev.filter((id) => id !== ev.id);
-      }
-      return [...prev, ev.id];
-    });
-  };
+    const reportFindings = report?.findings ?? [];
+    const findingsById = new Map(reportFindings.map((f) => [f.id, f]));
+    const linkedFindings =
+      reportFindings.length > 0
+        ? reportFindings.filter((f) => draft.selectedFindingIds.includes(f.id))
+        : [];
+    const linkedFindingIds =
+      reportFindings.length > 0
+        ? linkedFindings.map((f) => f.id)
+        : draft.selectedFindingIds;
+    const linkedFindingSet = new Set(linkedFindingIds);
 
-  const toggleOpEvidenceRef = (ref: string) => {
-    const upperRef = ref.toUpperCase();
-    setOpEvidenceRefs((prev) =>
-      prev.includes(upperRef) ? prev.filter((r) => r !== upperRef) : [...prev, upperRef],
+    const linkedEvidenceItems = (report?.evidence ?? []).filter(
+      (ev) =>
+        draft.selectedEvidenceIds.includes(ev.id) &&
+        compatibleEvidenceMap.get(ev.id)?.compatible !== false,
     );
-  };
+    const linkedEvidenceIds = linkedEvidenceItems.map((ev) => ev.id);
+    const allowedEvidenceRefs = new Set(
+      linkedEvidenceItems.map((ev) => ev.evidence_ref.toUpperCase()),
+    );
+
+    const operations = draft.fileOperations.map((op) => {
+      const validFindingRef =
+        op.findingRef && linkedFindingSet.has(op.findingRef) ? op.findingRef : null;
+      const validEvidenceRefs = Array.from(
+        new Set(
+          op.evidenceRefs
+            .map((ref) => ref.toUpperCase())
+            .filter((ref) => allowedEvidenceRefs.has(ref)),
+        ),
+      ).sort();
+      return {
+        id: op.id,
+        path: op.path.trim(),
+        operationType: op.operationType,
+        findingRef: validFindingRef,
+        findingTitle: validFindingRef ? (findingsById.get(validFindingRef)?.title ?? null) : null,
+        evidenceRefs: validEvidenceRefs,
+        hasProvenance: Boolean(validFindingRef) || validEvidenceRefs.length > 0,
+      };
+    });
+
+    return {
+      isLinked: true,
+      linkedFindings,
+      linkedFindingIds,
+      linkedEvidenceItems,
+      linkedEvidenceIds,
+      allowedEvidenceRefs,
+      operations,
+      operationsWithProvenanceCount: operations.filter((op) => op.hasProvenance).length,
+    };
+  }, [
+    sourceInvestigationId,
+    invInaccessible,
+    invStatusIneligible,
+    report,
+    draft.selectedFindingIds,
+    draft.selectedEvidenceIds,
+    draft.fileOperations,
+    compatibleEvidenceMap,
+  ]);
 
   const createMutation = useCreateAndMaybeSubmitProposal(orgId);
 
   const resetForm = () => {
     setTitle("");
     setDescription("");
-    setFilePath("");
-    setExpectedBlobSha("");
-    setProposedContent("");
-    setUnifiedDiff("");
     setPrTitle("");
     setPrBody("");
-    setSelectedFindingIds([]);
-    setPrimaryFindingRef("");
-    setSelectedEvidenceIds([]);
-    setOpEvidenceRefs([]);
     setSourceInvestigationId("");
     setPinnedInvestigationSnapshotId(null);
     setMultiRepoNotice(null);
     setContextWarning(null);
     setFormError(null);
+    dispatch({
+      type: "RESET",
+      actionType: "CREATE_FILE",
+      initialFindingId: undefined,
+      initialFilePath: "",
+    });
   };
-
-  const compatibleSelectedEvidence = useMemo(() => {
-    if (!report) return [];
-    const selectedSet = new Set(selectedEvidenceIds);
-    return report.evidence.filter(
-      (ev) => selectedSet.has(ev.id) && compatibleEvidenceMap.get(ev.id)?.compatible !== false,
-    );
-  }, [report, selectedEvidenceIds, compatibleEvidenceMap]);
-
-  const compatibleOpEvidenceRefs = useMemo(() => {
-    const allowedRefs = new Set(
-      compatibleSelectedEvidence.map((ev) => ev.evidence_ref.toUpperCase()),
-    );
-    return opEvidenceRefs.filter((ref) => allowedRefs.has(ref.toUpperCase()));
-  }, [compatibleSelectedEvidence, opEvidenceRefs]);
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -684,13 +1044,31 @@ export function CreateProposalDialog({
       return;
     }
 
-    const opType =
-      actionType === "CREATE_PULL_REQUEST" ? "MODIFY_FILE" : actionType;
-    const isLinked = Boolean(sourceInvestigationId);
-    const activeFindingRef =
-      isLinked && primaryFindingRef && selectedFindingIds.includes(primaryFindingRef)
-        ? primaryFindingRef
-        : null;
+    const fileOperationsPayload: ProposedFileOperation[] = draft.fileOperations.map((op, index) => {
+      const validatedOp = validatedProvenance.operations[index];
+      const hasOpProvenance =
+        validatedProvenance.isLinked &&
+        validatedOp &&
+        (validatedOp.findingRef !== null || validatedOp.evidenceRefs.length > 0);
+      return {
+        path: op.path.trim(),
+        operation_type: op.operationType,
+        expected_blob_sha:
+          op.operationType === "CREATE_FILE" ? null : op.expectedBlobSha.trim() || null,
+        proposed_content: op.operationType === "DELETE_FILE" ? null : op.proposedContent || null,
+        unified_diff: op.unifiedDiff.trim() || null,
+        ...(hasOpProvenance
+          ? {
+              source_metadata: {
+                summary: null,
+                language: null,
+                finding_ref: validatedOp.findingRef,
+                evidence_refs: validatedOp.evidenceRefs,
+              },
+            }
+          : {}),
+      };
+    });
 
     try {
       const created = await createMutation.mutateAsync({
@@ -698,38 +1076,18 @@ export function CreateProposalDialog({
         autoSubmit,
         payload: {
           repository_id: repositoryId,
-          source_investigation_id: isLinked ? sourceInvestigationId : null,
+          source_investigation_id: validatedProvenance.isLinked ? sourceInvestigationId : null,
           source_snapshot_id: snapshotId,
-          action_type: actionType,
+          action_type: draft.actionType,
           title: title.trim(),
           description: description.trim(),
           target_branch: targetBranch.trim(),
           base_commit_sha: baseCommitSha.trim(),
-          finding_ids: isLinked ? selectedFindingIds : [],
-          evidence_ids: isLinked ? compatibleSelectedEvidence.map((ev) => ev.id) : [],
-          file_operations: [
-            {
-              path: filePath.trim(),
-              operation_type: opType,
-              expected_blob_sha:
-                opType === "CREATE_FILE" ? null : expectedBlobSha.trim() || null,
-              proposed_content:
-                opType === "DELETE_FILE" ? null : proposedContent || null,
-              unified_diff: unifiedDiff.trim() || null,
-              ...(isLinked && (activeFindingRef || compatibleOpEvidenceRefs.length > 0)
-                ? {
-                    source_metadata: {
-                      summary: null,
-                      language: null,
-                      finding_ref: activeFindingRef,
-                      evidence_refs: compatibleOpEvidenceRefs,
-                    },
-                  }
-                : {}),
-            },
-          ],
+          finding_ids: validatedProvenance.isLinked ? validatedProvenance.linkedFindingIds : [],
+          evidence_ids: validatedProvenance.isLinked ? validatedProvenance.linkedEvidenceIds : [],
+          file_operations: fileOperationsPayload,
           pull_request:
-            actionType === "CREATE_PULL_REQUEST"
+            draft.actionType === "CREATE_PULL_REQUEST"
               ? {
                   title: prTitle.trim() || title.trim(),
                   body: prBody.trim() || description.trim(),
@@ -754,7 +1112,6 @@ export function CreateProposalDialog({
     }
   };
 
-  const needsBlobSha = actionType !== "CREATE_FILE";
   const isLinkedInvestigation = Boolean(sourceInvestigationId);
   const pinnedMismatchActive = Boolean(
     pinnedInvestigationSnapshotId &&
@@ -804,10 +1161,7 @@ export function CreateProposalDialog({
                   setBaseCommitSha("");
                   setPinnedInvestigationSnapshotId(null);
                   setSourceInvestigationId("");
-                  setSelectedFindingIds([]);
-                  setPrimaryFindingRef("");
-                  setSelectedEvidenceIds([]);
-                  setOpEvidenceRefs([]);
+                  dispatch({ type: "CLEAR_PROVENANCE" });
                   setMultiRepoNotice(null);
                   setContextWarning(null);
                   hasExplicitRepoRef.current = false;
@@ -886,8 +1240,8 @@ export function CreateProposalDialog({
                     </>
                   ) : (
                     <>
-                      Select findings & evidence ({selectedFindingIds.length} findings ·{" "}
-                      {compatibleSelectedEvidence.length} evidence)
+                      Select findings & evidence ({validatedProvenance.linkedFindingIds.length}{" "}
+                      findings · {validatedProvenance.linkedEvidenceItems.length} evidence)
                       <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                     </>
                   )}
@@ -1031,18 +1385,18 @@ export function CreateProposalDialog({
             )}
           </div>
 
-          {/* Progressive Investigation Findings & Evidence Picker */}
+          {/* Progressive Investigation Findings & Evidence Picker (Global Proposal Provenance) */}
           {isLinkedInvestigation && !invInaccessible && !invStatusIneligible && provenanceExpanded && (
             <div className="space-y-3 rounded-md border border-sky-500/25 bg-[var(--bg-canvas)] p-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                   <FileSearch className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                  Investigation Findings & Supporting Evidence
+                  Investigation Findings & Supporting Evidence (Proposal Scope)
                 </p>
                 {report && (
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    {selectedFindingIds.length} finding(s) · {compatibleSelectedEvidence.length}{" "}
-                    evidence item(s) selected
+                    {validatedProvenance.linkedFindingIds.length} finding(s) ·{" "}
+                    {validatedProvenance.linkedEvidenceItems.length} evidence item(s) selected
                   </span>
                 )}
               </div>
@@ -1068,7 +1422,7 @@ export function CreateProposalDialog({
                     ) : (
                       <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
                         {report.findings.map((finding) => {
-                          const checked = selectedFindingIds.includes(finding.id);
+                          const checked = draft.selectedFindingIds.includes(finding.id);
                           return (
                             <label
                               key={finding.id}
@@ -1082,7 +1436,9 @@ export function CreateProposalDialog({
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                onChange={() => toggleFinding(finding.id)}
+                                onChange={() =>
+                                  dispatch({ type: "TOGGLE_FINDING", findingId: finding.id })
+                                }
                                 className="mt-0.5"
                               />
                               <div className="min-w-0 flex-1 space-y-1">
@@ -1120,7 +1476,7 @@ export function CreateProposalDialog({
                             reason: null,
                           };
                           const checked =
-                            compat.compatible && selectedEvidenceIds.includes(ev.id);
+                            compat.compatible && draft.selectedEvidenceIds.includes(ev.id);
                           return (
                             <label
                               key={ev.id}
@@ -1137,7 +1493,11 @@ export function CreateProposalDialog({
                                 type="checkbox"
                                 checked={checked}
                                 disabled={!compat.compatible}
-                                onChange={() => toggleEvidence(ev)}
+                                onChange={() => {
+                                  if (compat.compatible) {
+                                    dispatch({ type: "TOGGLE_EVIDENCE", evidence: ev });
+                                  }
+                                }}
                                 className="mt-0.5"
                               />
                               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1185,8 +1545,13 @@ export function CreateProposalDialog({
               </label>
               <select
                 aria-label="Proposal action type"
-                value={actionType}
-                onChange={(e) => setActionType(e.target.value as ProposalActionType)}
+                value={draft.actionType}
+                onChange={(e) =>
+                  dispatch({
+                    type: "SET_ACTION_TYPE",
+                    actionType: e.target.value as ProposalActionType,
+                  })
+                }
                 className="h-9 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
               >
                 {ACTION_TYPES.map((item) => (
@@ -1249,130 +1614,298 @@ export function CreateProposalDialog({
             />
           </div>
 
-          {/* File Operation & Per-Operation Provenance Mapping */}
-          <div className="space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-            <p className="text-xs font-semibold text-[var(--text-primary)]">
-              Proposed File Operation
-            </p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs text-[var(--text-secondary)]">
-                  Repository-Relative Path
-                </label>
-                <Input
-                  value={filePath}
-                  onChange={(e) => setFilePath(e.target.value)}
-                  placeholder="backend/app/core/security.py"
-                  className="font-mono text-xs"
-                  required
-                />
-              </div>
-              {needsBlobSha && (
-                <div>
-                  <label className="mb-1 block text-xs text-[var(--text-secondary)]">
-                    Expected Base Blob SHA
-                  </label>
-                  <Input
-                    value={expectedBlobSha}
-                    onChange={(e) => setExpectedBlobSha(e.target.value)}
-                    placeholder="40-char git blob SHA"
-                    className="font-mono text-xs"
-                    required
-                  />
-                </div>
-              )}
+          {/* File Operations & Explicit Per-Operation Provenance Assignment */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[var(--text-primary)]">
+                Proposed File Operations ({draft.fileOperations.length})
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={draft.fileOperations.length >= 20}
+                onClick={() => dispatch({ type: "ADD_OPERATION" })}
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Add File Operation
+              </Button>
             </div>
 
-            {isLinkedInvestigation &&
-              report &&
-              (selectedFindingIds.length > 0 || compatibleSelectedEvidence.length > 0) && (
-                <div className="space-y-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-                  <p className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    Operation Provenance Links (Explicitly attached to this file operation)
-                  </p>
-                  {selectedFindingIds.length > 0 && (
+            {draft.fileOperations.map((op, opIndex) => {
+              const opNeedsBlobSha = op.operationType !== "CREATE_FILE";
+              const validatedOp = validatedProvenance.operations[opIndex];
+              const opNumber = opIndex + 1;
+
+              return (
+                <div
+                  key={op.id}
+                  data-testid={`file-operation-${opNumber}`}
+                  className="space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      {draft.fileOperations.length > 1
+                        ? `File Operation #${opNumber}`
+                        : "Proposed File Operation"}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {draft.fileOperations.length > 1 && (
+                        <>
+                          <select
+                            aria-label={`Operation ${opNumber} type`}
+                            value={op.operationType}
+                            onChange={(e) =>
+                              dispatch({
+                                type: "UPDATE_OPERATION",
+                                id: op.id,
+                                patch: { operationType: e.target.value as FileOperationType },
+                              })
+                            }
+                            className="h-7 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)]"
+                          >
+                            <option value="CREATE_FILE">CREATE_FILE</option>
+                            <option value="MODIFY_FILE">MODIFY_FILE</option>
+                            <option value="DELETE_FILE">DELETE_FILE</option>
+                          </select>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Remove operation ${opNumber}`}
+                            onClick={() => dispatch({ type: "REMOVE_OPERATION", id: op.id })}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
-                      <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
-                        Primary Finding Ref
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        Repository-Relative Path
                       </label>
-                      <select
-                        aria-label="File operation finding reference"
-                        value={primaryFindingRef}
-                        onChange={(e) => setPrimaryFindingRef(e.target.value)}
-                        className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-xs text-[var(--text-primary)]"
-                      >
-                        <option value="">None attached to this file operation</option>
-                        {report.findings
-                          .filter((f) => selectedFindingIds.includes(f.id))
-                          .map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.title} ({f.support_status})
-                            </option>
-                          ))}
-                      </select>
+                      <Input
+                        value={op.path}
+                        aria-label={`Operation ${opNumber} path`}
+                        onChange={(e) =>
+                          dispatch({
+                            type: "UPDATE_OPERATION",
+                            id: op.id,
+                            patch: { path: e.target.value },
+                          })
+                        }
+                        placeholder="backend/app/core/security.py"
+                        className="font-mono text-xs"
+                        required
+                      />
                     </div>
-                  )}
-                  {compatibleSelectedEvidence.length > 0 && (
-                    <div>
-                      <p className="mb-1 text-[11px] text-[var(--text-muted)]">
-                        Supporting Evidence Refs for this File Operation
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {compatibleSelectedEvidence.map((ev) => {
-                          const ref = ev.evidence_ref.toUpperCase();
-                          const active = compatibleOpEvidenceRefs.includes(ref);
-                          return (
-                            <button
-                              key={ev.id}
-                              type="button"
-                              onClick={() => toggleOpEvidenceRef(ref)}
-                              className={cn(
-                                "rounded border px-2 py-0.5 font-mono text-[11px] transition-colors",
-                                active
-                                  ? "border-sky-400 bg-sky-500/20 text-sky-200"
-                                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                              )}
-                            >
-                              {ref} · {ev.file_path}
-                            </button>
-                          );
-                        })}
+                    {opNeedsBlobSha && (
+                      <div>
+                        <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                          Expected Base Blob SHA
+                        </label>
+                        <Input
+                          value={op.expectedBlobSha}
+                          aria-label={`Operation ${opNumber} expected blob sha`}
+                          onChange={(e) =>
+                            dispatch({
+                              type: "UPDATE_OPERATION",
+                              id: op.id,
+                              patch: { expectedBlobSha: e.target.value },
+                            })
+                          }
+                          placeholder="40-char git blob SHA"
+                          className="font-mono text-xs"
+                          required
+                        />
                       </div>
+                    )}
+                  </div>
+
+                  {isLinkedInvestigation &&
+                    !invInaccessible &&
+                    !invStatusIneligible &&
+                    report &&
+                    (validatedProvenance.linkedFindingIds.length > 0 ||
+                      validatedProvenance.linkedEvidenceItems.length > 0) && (
+                      <div className="space-y-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] font-semibold text-[var(--text-primary)]">
+                            Operation #{opNumber} Provenance Links
+                          </p>
+                          <Badge variant={validatedOp?.hasProvenance ? "info" : "secondary"}>
+                            {validatedOp?.hasProvenance
+                              ? `Attached: ${validatedOp.findingRef ? "finding" : ""}${
+                                  validatedOp.findingRef && validatedOp.evidenceRefs.length > 0
+                                    ? " + "
+                                    : ""
+                                }${
+                                  validatedOp.evidenceRefs.length > 0
+                                    ? validatedOp.evidenceRefs.join(", ")
+                                    : ""
+                                }`
+                              : "No operation provenance attached"}
+                          </Badge>
+                        </div>
+
+                        {validatedProvenance.linkedFindingIds.length > 0 && (
+                          <div>
+                            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                              Primary Finding Attached to Operation #{opNumber}
+                            </label>
+                            <select
+                              aria-label={
+                                opNumber === 1
+                                  ? "File operation finding reference"
+                                  : `File operation ${opNumber} finding reference`
+                              }
+                              value={validatedOp?.findingRef ?? ""}
+                              onChange={(e) =>
+                                dispatch({
+                                  type: "UPDATE_OPERATION",
+                                  id: op.id,
+                                  patch: { findingRef: e.target.value },
+                                })
+                              }
+                              className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-xs text-[var(--text-primary)]"
+                            >
+                              <option value="">None attached to this file operation</option>
+                              {validatedProvenance.linkedFindings.map((f) => (
+                                <option key={f.id} value={f.id}>
+                                  {f.title} ({f.support_status})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        {validatedProvenance.linkedEvidenceItems.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-[11px] text-[var(--text-muted)]">
+                                Attach Selected Evidence to Operation #{opNumber} (
+                                {validatedOp?.evidenceRefs.length ?? 0} attached)
+                              </p>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    dispatch({
+                                      type: "ATTACH_ALL_EVIDENCE_TO_OP",
+                                      opId: op.id,
+                                      evidenceRefs: validatedProvenance.linkedEvidenceItems.map(
+                                        (ev) => ev.evidence_ref,
+                                      ),
+                                    })
+                                  }
+                                  className="text-[11px] font-medium text-sky-400 hover:underline"
+                                >
+                                  Attach all selected
+                                </button>
+                                {(validatedOp?.evidenceRefs.length ?? 0) > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      dispatch({ type: "CLEAR_OP_PROVENANCE", opId: op.id })
+                                    }
+                                    className="text-[11px] text-[var(--text-muted)] hover:underline"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {validatedProvenance.linkedEvidenceItems.map((ev) => {
+                                const ref = ev.evidence_ref.toUpperCase();
+                                const active =
+                                  validatedOp?.evidenceRefs.includes(ref) ?? false;
+                                return (
+                                  <label
+                                    key={ev.id}
+                                    className={cn(
+                                      "inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition-colors",
+                                      active
+                                        ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={active}
+                                      aria-label={`Attach ${ref} to operation ${opNumber}`}
+                                      onChange={() =>
+                                        dispatch({
+                                          type: "TOGGLE_OP_EVIDENCE",
+                                          opId: op.id,
+                                          evidenceRef: ref,
+                                          allowedEvidenceRefs:
+                                            validatedProvenance.allowedEvidenceRefs,
+                                        })
+                                      }
+                                    />
+                                    <span>
+                                      {ref} · {ev.file_path}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                  {op.operationType !== "DELETE_FILE" && (
+                    <div>
+                      <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                        Proposed Content
+                      </label>
+                      <textarea
+                        value={op.proposedContent}
+                        aria-label={`Operation ${opNumber} proposed content`}
+                        onChange={(e) =>
+                          dispatch({
+                            type: "UPDATE_OPERATION",
+                            id: op.id,
+                            patch: { proposedContent: e.target.value },
+                          })
+                        }
+                        rows={4}
+                        placeholder="Full normalized UTF-8 file content..."
+                        className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                        required={op.operationType === "CREATE_FILE"}
+                      />
                     </div>
                   )}
+                  <div>
+                    <label className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      Unified Diff (Optional)
+                    </label>
+                    <textarea
+                      value={op.unifiedDiff}
+                      aria-label={`Operation ${opNumber} unified diff`}
+                      onChange={(e) =>
+                        dispatch({
+                          type: "UPDATE_OPERATION",
+                          id: op.id,
+                          patch: { unifiedDiff: e.target.value },
+                        })
+                      }
+                      rows={2}
+                      placeholder="--- a/file.py\n+++ b/file.py"
+                      className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                    />
+                  </div>
                 </div>
-              )}
-
-            {actionType !== "DELETE_FILE" && (
-              <div>
-                <label className="mb-1 block text-xs text-[var(--text-secondary)]">
-                  Proposed Content
-                </label>
-                <textarea
-                  value={proposedContent}
-                  onChange={(e) => setProposedContent(e.target.value)}
-                  rows={4}
-                  placeholder="Full normalized UTF-8 file content..."
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  required={actionType === "CREATE_FILE"}
-                />
-              </div>
-            )}
-            <div>
-              <label className="mb-1 block text-xs text-[var(--text-secondary)]">
-                Unified Diff (Optional)
-              </label>
-              <textarea
-                value={unifiedDiff}
-                onChange={(e) => setUnifiedDiff(e.target.value)}
-                rows={2}
-                placeholder="--- a/file.py\n+++ b/file.py"
-                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </div>
+              );
+            })}
           </div>
 
-          {actionType === "CREATE_PULL_REQUEST" && (
+          {draft.actionType === "CREATE_PULL_REQUEST" && (
             <div className="space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
               <p className="text-xs font-semibold text-[var(--text-primary)]">
                 Pull Request Metadata
@@ -1400,19 +1933,50 @@ export function CreateProposalDialog({
             </div>
           )}
 
-          {/* Provenance Review Summary before Submit */}
-          {isLinkedInvestigation && !invInaccessible && !invStatusIneligible && (
-            <div className="rounded-md border border-sky-500/25 bg-sky-500/[0.04] px-3 py-2 text-xs text-[var(--text-secondary)]">
-              <span className="font-semibold text-[var(--text-primary)]">
-                Provenance Review:{" "}
-              </span>
-              Linking investigation{" "}
-              <span className="font-mono text-sky-300">{sourceInvestigationId.slice(0, 8)}</span> ·{" "}
-              {selectedFindingIds.length} finding(s) · {compatibleSelectedEvidence.length} evidence
-              item(s) · File operation refs:{" "}
-              {compatibleOpEvidenceRefs.length > 0
-                ? compatibleOpEvidenceRefs.join(", ")
-                : "none"}
+          {/* Authoritative Provenance Review Summary before Submit */}
+          {validatedProvenance.isLinked && (
+            <div
+              data-testid="provenance-review-summary"
+              className="space-y-2 rounded-md border border-sky-500/25 bg-sky-500/[0.04] px-3 py-2.5 text-xs text-[var(--text-secondary)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Provenance Review ({sourceInvestigationId.slice(0, 8)})
+                </span>
+                <span className="font-mono text-[11px] text-sky-300">
+                  {validatedProvenance.linkedFindingIds.length} linked finding
+                  {validatedProvenance.linkedFindingIds.length === 1 ? "" : "s"} ·{" "}
+                  {validatedProvenance.linkedEvidenceItems.length} linked evidence item
+                  {validatedProvenance.linkedEvidenceItems.length === 1 ? "" : "s"} ·{" "}
+                  {validatedProvenance.operationsWithProvenanceCount} operation
+                  {validatedProvenance.operationsWithProvenanceCount === 1 ? "" : "s"} with
+                  provenance references
+                </span>
+              </div>
+
+              <div className="space-y-1 border-t border-sky-500/20 pt-1.5 text-[11px]">
+                {validatedProvenance.operations.map((op, index) => (
+                  <div
+                    key={op.id}
+                    className="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="font-mono text-[var(--text-primary)]">
+                      Op #{index + 1} ({op.path || "unset path"} · {op.operationType}):
+                    </span>
+                    <span>
+                      Finding:{" "}
+                      <strong className="text-[var(--text-primary)]">
+                        {op.findingTitle ?? "None"}
+                      </strong>
+                      {" · "}
+                      Evidence:{" "}
+                      <strong className="font-mono text-sky-300">
+                        {op.evidenceRefs.length > 0 ? op.evidenceRefs.join(", ") : "None"}
+                      </strong>
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
